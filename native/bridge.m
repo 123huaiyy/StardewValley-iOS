@@ -21,6 +21,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -210,12 +211,45 @@ static void install_crash_logger(void) {
     sv_blog("crash logger installed");
 }
 
+static _Atomic int g_mem_warning_flag = 0;
+
 static unsigned long long footprint_mb(void) {
     task_vm_info_data_t info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
         return 0;
     return info.phys_footprint >> 20;
+}
+
+__attribute__((visibility("default")))
+int sv_bridge_get_available_memory_mb(void) {
+    return (int)(os_proc_available_memory() >> 20);
+}
+
+__attribute__((visibility("default")))
+void sv_bridge_get_memory_stats(int *out_footprint_mb, int *out_avail_mb, int *out_warning_and_clear) {
+    if (out_footprint_mb)
+        *out_footprint_mb = (int)footprint_mb();
+    if (out_avail_mb)
+        *out_avail_mb = (int)(os_proc_available_memory() >> 20);
+    if (out_warning_and_clear)
+        *out_warning_and_clear = atomic_exchange(&g_mem_warning_flag, 0);
+}
+
+__attribute__((visibility("default")))
+void sv_bridge_get_memory_snapshot(int *out_footprint_mb, int *out_total_mb) {
+    int fp = (int)footprint_mb();
+    int avail = (int)(os_proc_available_memory() >> 20);
+    if (out_footprint_mb)
+        *out_footprint_mb = fp;
+    if (out_total_mb)
+        *out_total_mb = fp + avail;
+}
+
+__attribute__((visibility("default")))
+void sv_bridge_log_line(const char *msg) {
+    if (msg && msg[0])
+        sv_blog("%s", msg);
 }
 
 static void *memory_monitor_thread(void *arg) {
@@ -238,8 +272,22 @@ static void start_diagnostics(void) {
                                                        queue:nil
                                                   usingBlock:^(NSNotification *note) {
         (void)note;
+        atomic_store(&g_mem_warning_flag, 1);
         sv_blog("iOS memory warning: footprint %llu MB, %zu MB left",
                 footprint_mb(), os_proc_available_memory() >> 20);
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillTerminateNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *note) {
+        (void)note;
+        // Intentional user exit (e.g. swipe-up during a long load): clear Crash Sentinel so
+        // whichever innocent mod happened to be loading isn't falsely quarantined on next launch!
+        if (g_dotnet_dir[0]) {
+            char sentinel[PATH_MAX];
+            snprintf(sentinel, sizeof(sentinel), "%s/mod_loading.sentinel", g_dotnet_dir);
+            unlink(sentinel);
+        }
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillResignActiveNotification
                                                       object:nil
@@ -566,12 +614,13 @@ static void stage_runtime_directories(void) {
         if (![fm fileExistsAtPath:dotnetModsLink])
             [fm createSymbolicLinkAtPath:dotnetModsLink withDestinationPath:mods error:nil];
 
-        // Also seed bundled SMAPI default mods (ConsoleCommands, SaveBackup) if Documents/mods is empty.
+        // Seed bundled SMAPI default mods (ConsoleCommands, SaveBackup) if Documents/mods is empty,
+        // AND automatically deduplicate them if the user's PC modpack already provides its own copy.
         NSString *bundleDefaultMods = [bundlePath stringByAppendingPathComponent:@"default_mods"];
         if ([fm fileExistsAtPath:bundleDefaultMods]) {
             NSArray<NSString *> *existingMods = [fm contentsOfDirectoryAtPath:mods error:nil];
+            NSArray<NSString *> *defaults = [fm contentsOfDirectoryAtPath:bundleDefaultMods error:nil];
             if (existingMods.count == 0) {
-                NSArray<NSString *> *defaults = [fm contentsOfDirectoryAtPath:bundleDefaultMods error:nil];
                 for (NSString *item in defaults) {
                     NSString *src = [bundleDefaultMods stringByAppendingPathComponent:item];
                     NSString *dst = [mods stringByAppendingPathComponent:item];
@@ -579,6 +628,36 @@ static void stage_runtime_directories(void) {
                         [fm copyItemAtPath:src toPath:dst error:nil];
                 }
                 sv_blog("seeded default SMAPI mods into Documents/mods");
+            } else {
+                // If both Documents/mods/<default> AND another folder containing <default>.dll exist,
+                // remove our redundant seeded default copy so SMAPI doesn't disable both for duplicates!
+                for (NSString *item in defaults) {
+                    NSString *seededPath = [mods stringByAppendingPathComponent:item];
+                    if (![fm fileExistsAtPath:seededPath]) continue;
+                    NSString *targetDll = [item stringByAppendingString:@".dll"];
+                    NSString *dupFound = nil;
+                    NSDirectoryEnumerator<NSString *> *modEn = [fm enumeratorAtPath:mods];
+                    NSString *relPath;
+                    while ((relPath = [modEn nextObject])) {
+                        if ([relPath hasPrefix:@"."]) {
+                            [modEn skipDescendants];
+                            continue;
+                        }
+                        if ([relPath isEqualToString:item] || [relPath hasPrefix:[item stringByAppendingString:@"/"]]) {
+                            [modEn skipDescendants];
+                            continue;
+                        }
+                        if ([[relPath lastPathComponent] caseInsensitiveCompare:targetDll] == NSOrderedSame) {
+                            dupFound = relPath;
+                            break;
+                        }
+                    }
+                    if (dupFound) {
+                        [fm removeItemAtPath:seededPath error:nil];
+                        sv_blog("deduplicated bundled default mod '%s' (user pack already provides '%s')",
+                                item.UTF8String, dupFound.UTF8String);
+                    }
+                }
             }
         }
 

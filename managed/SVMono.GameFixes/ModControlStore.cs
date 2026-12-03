@@ -23,6 +23,9 @@ public sealed class ModControlConfig
     [JsonPropertyName("autoRepairShaders")]
     public bool AutoRepairShaders { get; set; } = true;
 
+    [JsonPropertyName("lastEngineVersion")]
+    public int LastEngineVersion { get; set; } = 0;
+
     [JsonPropertyName("disabledModIds")]
     public List<string> DisabledModIds { get; set; } = new();
 
@@ -225,6 +228,28 @@ public static class ModControlStore
         ModControlConfig cfg = LoadConfig(reload: true);
         if (cfg.Quarantined.Remove(modId))
             SaveConfig(cfg);
+    }
+
+    /// <summary>
+    /// When the AutoCompat / runtime engine upgrades to a newer version, automatically release
+    /// stale quarantine records from prior engine versions once so previously affected mods get
+    /// a fresh retry under the improved engine.
+    /// </summary>
+    public static int MigrateEngineVersionIfNeeded(int currentEngineVersion)
+    {
+        ModControlConfig cfg = LoadConfig(reload: true);
+        if (cfg.LastEngineVersion >= currentEngineVersion)
+            return 0;
+
+        int released = cfg.Quarantined.Count;
+        if (released > 0)
+        {
+            Console.WriteLine($"[SVMono] Engine upgraded (v{cfg.LastEngineVersion} -> v{currentEngineVersion}): releasing {released} previously quarantined mod(s) for fresh retry");
+            cfg.Quarantined.Clear();
+        }
+        cfg.LastEngineVersion = currentEngineVersion;
+        SaveConfig(cfg);
+        return released;
     }
 
     public static ModCompatReport BeginSessionReport(string? gameVersion = null)

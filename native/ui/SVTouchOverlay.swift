@@ -131,7 +131,9 @@ struct SVRootOverlayView: View {
                 VStack {
                     SVLoadingStatusBanner(
                         status: state.loadingStatus,
-                        elapsedSeconds: state.loadingElapsedSeconds
+                        elapsedSeconds: state.loadingElapsedSeconds,
+                        memoryText: state.loadingMemoryText,
+                        memoryRatio: state.loadingMemoryRatio
                     )
                     .padding(.top, 14)
                     Spacer()
@@ -165,6 +167,8 @@ struct SVRootOverlayView: View {
 private struct SVLoadingStatusBanner: View {
     let status: String
     let elapsedSeconds: Int
+    let memoryText: String
+    let memoryRatio: Double
 
     private var elapsedText: String {
         let mins = elapsedSeconds / 60
@@ -172,8 +176,14 @@ private struct SVLoadingStatusBanner: View {
         return String(format: "%02d:%02d", mins, secs)
     }
 
+    private var memoryColor: Color {
+        if memoryRatio >= 0.86 { return Color(red: 1.0, green: 0.42, blue: 0.38) }
+        if memoryRatio >= 0.72 { return Color(red: 1.0, green: 0.78, blue: 0.34) }
+        return Color(red: 0.65, green: 0.94, blue: 0.68)
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             ProgressView()
                 .progressViewStyle(.circular)
                 .tint(Color(red: 1.0, green: 0.85, blue: 0.42))
@@ -192,6 +202,19 @@ private struct SVLoadingStatusBanner: View {
                     .lineLimit(1)
             }
 
+            if !memoryText.isEmpty {
+                Text(memoryText)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(memoryColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.black.opacity(0.35))
+                    )
+            }
+
             Text(elapsedText)
                 .font(.system(size: 12, weight: .bold, design: .monospaced))
                 .monospacedDigit()
@@ -205,7 +228,7 @@ private struct SVLoadingStatusBanner: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .frame(maxWidth: 480)
+        .frame(maxWidth: 560)
         .background(
             RoundedRectangle(cornerRadius: 14)
                 .fill(Color(red: 0.16, green: 0.10, blue: 0.05).opacity(0.90))

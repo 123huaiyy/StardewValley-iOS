@@ -63,6 +63,29 @@ int main(void) {
           "Desktop #version 330 core upgraded to #version 300 es");
     free(s3);
 
+    // 7. RGBA8/BGRA8 -> RGBA4444 Bayer 2x2 dither packer (VRAM 50% compression)
+    uint8_t src4[2 * 2 * 4] = {
+        0, 0, 0, 0,           // (0,0) transparent black -> 0x0000
+        255, 255, 255, 255,   // (1,0) opaque white      -> 0xFFFF
+        255, 0, 0, 255,       // (0,1) RGBA red          -> 0xF00F
+        128, 128, 128, 255,   // (1,1) mid-gray (bayer=6 -> (128+6)/17 = 7) -> 0x777F
+    };
+    uint16_t dst4[4] = {0};
+    sv_rgba8_to_rgba4444_dither(src4, 2, 2, 0, 0, 0, dst4);
+    check(dst4[0] == 0x0000 && dst4[1] == 0xFFFF && dst4[2] == 0xF00F && dst4[3] == 0x777F,
+          "RGBA8 -> RGBA4444 dither preserves black/white/alpha/red and dithers mid-gray");
+
+    // 8. BGRA swizzle + sub-rect Bayer phase alignment (xoff=1, yoff=0 -> bayer=10 -> (128+10)/17 = 8)
+    uint8_t bgra1[4] = { 255, 0, 0, 255 }; // BGRA blue -> RGBA (0,0,255,255) -> 0x00FF
+    uint16_t dst_bgra = 0;
+    sv_rgba8_to_rgba4444_dither(bgra1, 1, 1, 0, 0, 1, &dst_bgra);
+    check(dst_bgra == 0x00FF, "BGRA8 -> RGBA4444 swizzles B/R channels accurately");
+
+    uint8_t gray1[4] = { 128, 128, 128, 255 };
+    uint16_t dst_sub = 0;
+    sv_rgba8_to_rgba4444_dither(gray1, 1, 1, 1, 0, 0, &dst_sub);
+    check(dst_sub == 0x888F, "RGBA4444 sub-rect Bayer phase (xoff=1,yoff=0) aligns seamlessly");
+
     printf(failures == 0 ? "\nALL GL_SHIM TESTS PASSED!\n" : "\n%d GL_SHIM TEST(S) FAILED!\n", failures);
     return failures == 0 ? 0 : 1;
 }

@@ -161,6 +161,46 @@ void sv_dxt5_decode_rgba(const uint8_t *src, int width, int height, uint8_t *dst
     }
 }
 
+// ---- 32-bit RGBA8/BGRA8 -> 16-bit GL_UNSIGNED_SHORT_4_4_4_4 (2x2 Bayer) ----
+
+static inline uint8_t sv_quantize4_dither(uint8_t c, int bayer) {
+    int q = ((int)c + bayer) / 17;
+    if (q > 15) q = 15;
+    return (uint8_t)q;
+}
+
+void sv_rgba8_to_rgba4444_dither(const uint8_t *src, int width, int height,
+                                 int xoff, int yoff, int is_bgra, uint16_t *dst) {
+    // Bayer 2x2 thresholds in [2, 6, 10, 14] around step/2 (= 8.5 for 255/15 = 17):
+    // preserves exact 0 (pure black / full transparent), exact 255 (pure white / opaque),
+    // and exact multiples of 17 with zero noise while smoothly dithering smooth gradients.
+    static const int kBayer2x2[2][2] = {
+        {  2, 10 },
+        { 14,  6 },
+    };
+    if (!src || !dst || width <= 0 || height <= 0)
+        return;
+
+    for (int y = 0; y < height; y++) {
+        int by = (y + yoff) & 1;
+        const uint8_t *row_src = src + ((size_t)y * (size_t)width) * 4;
+        uint16_t *row_dst = dst + ((size_t)y * (size_t)width);
+        for (int x = 0; x < width; x++) {
+            int b = kBayer2x2[by][(x + xoff) & 1];
+            const uint8_t *p = row_src + (size_t)x * 4;
+            uint8_t r8 = is_bgra ? p[2] : p[0];
+            uint8_t g8 = p[1];
+            uint8_t b8 = is_bgra ? p[0] : p[2];
+            uint8_t a8 = p[3];
+            uint16_t r4 = sv_quantize4_dither(r8, b);
+            uint16_t g4 = sv_quantize4_dither(g8, b);
+            uint16_t b4 = sv_quantize4_dither(b8, b);
+            uint16_t a4 = sv_quantize4_dither(a8, b);
+            row_dst[x] = (uint16_t)((r4 << 12) | (g4 << 8) | (b4 << 4) | a4);
+        }
+    }
+}
+
 // ---- Desktop GLSL -> OpenGL ES GLSL sanitizer -------------------------------
 
 char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
@@ -282,42 +322,75 @@ static int g_drawable_h = 720;
 static void *g_gles_handle = NULL;
 static char *g_cached_extensions = NULL;
 
+// External memory & logging hooks exported by native/bridge.m
+extern int sv_bridge_get_available_memory_mb(void);
+extern void sv_bridge_log_line(const char *msg);
+
 typedef struct {
     GLuint id;
     int width;
     int height;
     GLenum format;
+    uint8_t is_rgba4;
 } SvTexInfo;
 
-#define SV_TEX_SLOTS 8192
+#define SV_TEX_SLOTS 65536
 static SvTexInfo g_tex_table[SV_TEX_SLOTS];
+static uint64_t g_vram_saved_bytes = 0;
+static uint64_t g_vram_last_logged_mb = 0;
+static uint32_t g_vram_compressed_count = 0;
 
-static void tex_table_set(GLuint id, int w, int h, GLenum fmt) {
+static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t is_rgba4) {
     if (!id) return;
     uint32_t slot = id % SV_TEX_SLOTS;
+    uint32_t first_tombstone = SV_TEX_SLOTS;
     for (uint32_t i = 0; i < SV_TEX_SLOTS; i++) {
         uint32_t idx = (slot + i) % SV_TEX_SLOTS;
-        if (g_tex_table[idx].id == id || g_tex_table[idx].id == 0) {
-            g_tex_table[idx].id = id;
+        GLuint cur = g_tex_table[idx].id;
+        if (cur == id) {
             g_tex_table[idx].width = w;
             g_tex_table[idx].height = h;
             g_tex_table[idx].format = fmt;
+            g_tex_table[idx].is_rgba4 = is_rgba4;
+            return;
+        }
+        if (cur == 0xFFFFFFFFu) {
+            if (first_tombstone == SV_TEX_SLOTS)
+                first_tombstone = idx;
+            continue;
+        }
+        if (cur == 0) {
+            uint32_t dst = (first_tombstone != SV_TEX_SLOTS) ? first_tombstone : idx;
+            g_tex_table[dst].id = id;
+            g_tex_table[dst].width = w;
+            g_tex_table[dst].height = h;
+            g_tex_table[dst].format = fmt;
+            g_tex_table[dst].is_rgba4 = is_rgba4;
             return;
         }
     }
+    if (first_tombstone != SV_TEX_SLOTS) {
+        g_tex_table[first_tombstone].id = id;
+        g_tex_table[first_tombstone].width = w;
+        g_tex_table[first_tombstone].height = h;
+        g_tex_table[first_tombstone].format = fmt;
+        g_tex_table[first_tombstone].is_rgba4 = is_rgba4;
+    }
 }
 
-static int tex_table_get(GLuint id, int *w, int *h, GLenum *fmt) {
+static int tex_table_get(GLuint id, int *w, int *h, GLenum *fmt, uint8_t *is_rgba4) {
     if (!id) return 0;
     uint32_t slot = id % SV_TEX_SLOTS;
     for (uint32_t i = 0; i < SV_TEX_SLOTS; i++) {
         uint32_t idx = (slot + i) % SV_TEX_SLOTS;
-        if (g_tex_table[idx].id == 0)
+        GLuint cur = g_tex_table[idx].id;
+        if (cur == 0)
             return 0;
-        if (g_tex_table[idx].id == id) {
+        if (cur == id) {
             if (w) *w = g_tex_table[idx].width;
             if (h) *h = g_tex_table[idx].height;
             if (fmt) *fmt = g_tex_table[idx].format;
+            if (is_rgba4) *is_rgba4 = g_tex_table[idx].is_rgba4;
             return 1;
         }
     }
@@ -332,9 +405,10 @@ static void tex_table_remove(GLuint id) {
         if (g_tex_table[idx].id == 0)
             return;
         if (g_tex_table[idx].id == id) {
-            g_tex_table[idx].id = 0xFFFFFFFFu; // tombstone
+            g_tex_table[idx].id = 0xFFFFFFFFu; // tombstone (reused by tex_table_set)
             g_tex_table[idx].width = 0;
             g_tex_table[idx].height = 0;
+            g_tex_table[idx].is_rgba4 = 0;
             return;
         }
     }
@@ -487,6 +561,10 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                             GLenum format, GLenum type, const void *pixels) {
     uint8_t *swizzled = NULL;
     const void *upload_ptr = pixels;
+    int orig_is_bgra = (format == GL_DESKTOP_BGRA);
+    uint8_t use_rgba4 = 0;
+    GLuint bound_tex = (target == GL_TEXTURE_2D && g_active_tex_unit >= 0 && g_active_tex_unit < 32)
+        ? g_bound_tex_2d[g_active_tex_unit] : 0;
 
     if (internalformat == GL_DESKTOP_ALPHA8)
         internalformat = GL_ALPHA;
@@ -495,7 +573,55 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
     else if (internalformat == GL_DESKTOP_DEPTH_STENCIL)
         internalformat = GL_DEPTH24_STENCIL8;
 
-    if (format == GL_DESKTOP_BGRA) {
+    // Automatic 16-bit GL_RGBA4 compression (50% GPU VRAM reduction) for giant HD mod textures!
+    // Preserves exact pixel (width, height), color-renderable for FBO glGetTexImage readback,
+    // and sub-rect updatable via sv_glTexSubImage2D. Never touches RenderTarget2D (pixels == NULL)
+    // or normal vanilla Stardew textures (< 4 MB).
+    if (target == GL_TEXTURE_2D && pixels != NULL && width > 0 && height > 0 &&
+        type == GL_UNSIGNED_BYTE && (format == GL_RGBA || orig_is_bgra) &&
+        (internalformat == GL_RGBA || internalformat == GL_RGBA8 || internalformat == GL_DESKTOP_BGRA)) {
+        if (level == 0) {
+            size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
+            int avail_mb = sv_bridge_get_available_memory_mb();
+            if (rgba8_bytes >= (16u * 1024u * 1024u) ||
+                (rgba8_bytes >= (4u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4500)) {
+                use_rgba4 = 1;
+            }
+        } else if (bound_tex) {
+            uint8_t base_rgba4 = 0;
+            if (tex_table_get(bound_tex, NULL, NULL, NULL, &base_rgba4) && base_rgba4)
+                use_rgba4 = 1;
+        }
+    }
+
+    if (use_rgba4) {
+        size_t px = (size_t)width * (size_t)height;
+        uint16_t *packed = (uint16_t *)malloc(px * sizeof(uint16_t));
+        if (packed) {
+            sv_rgba8_to_rgba4444_dither((const uint8_t *)pixels, width, height, 0, 0, orig_is_bgra, packed);
+            glTexImage2D(target, level, GL_RGBA4, width, height, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, packed);
+            free(packed);
+            if (level == 0) {
+                if (bound_tex)
+                    tex_table_set(bound_tex, width, height, GL_RGBA, 1);
+                g_vram_saved_bytes += px * 2;
+                g_vram_compressed_count++;
+                uint64_t saved_mb = g_vram_saved_bytes >> 20;
+                if (saved_mb >= g_vram_last_logged_mb + 64 || g_vram_compressed_count == 1) {
+                    g_vram_last_logged_mb = saved_mb;
+                    char msg[160];
+                    snprintf(msg, sizeof(msg),
+                             "gl_shim: RGBA4 auto-compressed %u giant textures (saved ~%llu MB VRAM, latest %dx%d)",
+                             g_vram_compressed_count, (unsigned long long)saved_mb, (int)width, (int)height);
+                    sv_bridge_log_line(msg);
+                }
+            }
+            return;
+        }
+        use_rgba4 = 0;
+    }
+
+    if (orig_is_bgra) {
         format = GL_RGBA;
         if (internalformat == GL_DESKTOP_BGRA)
             internalformat = GL_RGBA;
@@ -506,19 +632,12 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         }
     }
 
-    // GLES3 requires matching sized internalformat or unsized RGBA/RGB.
-    if (internalformat == GL_RGBA8 && format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
-        // valid in GLES 3.0
-    } else if (internalformat == GL_RGBA && format == GL_RGBA) {
-        // valid
-    }
-
     glTexImage2D(target, level, internalformat, width, height, 0, format, type, upload_ptr);
     if (swizzled)
         free(swizzled);
 
-    if (target == GL_TEXTURE_2D && level == 0 && g_active_tex_unit >= 0 && g_active_tex_unit < 32) {
-        tex_table_set(g_bound_tex_2d[g_active_tex_unit], width, height, format);
+    if (target == GL_TEXTURE_2D && level == 0 && bound_tex) {
+        tex_table_set(bound_tex, width, height, format, 0);
     }
 }
 
@@ -526,7 +645,26 @@ static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
                                GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels) {
     uint8_t *swizzled = NULL;
     const void *upload_ptr = pixels;
-    if (format == GL_DESKTOP_BGRA) {
+    int orig_is_bgra = (format == GL_DESKTOP_BGRA);
+
+    if (target == GL_TEXTURE_2D && pixels != NULL && width > 0 && height > 0 &&
+        type == GL_UNSIGNED_BYTE && (format == GL_RGBA || orig_is_bgra) &&
+        g_active_tex_unit >= 0 && g_active_tex_unit < 32) {
+        GLuint bound_tex = g_bound_tex_2d[g_active_tex_unit];
+        uint8_t is_rgba4 = 0;
+        if (bound_tex && tex_table_get(bound_tex, NULL, NULL, NULL, &is_rgba4) && is_rgba4) {
+            size_t px = (size_t)width * (size_t)height;
+            uint16_t *packed = (uint16_t *)malloc(px * sizeof(uint16_t));
+            if (packed) {
+                sv_rgba8_to_rgba4444_dither((const uint8_t *)pixels, width, height, xoffset, yoffset, orig_is_bgra, packed);
+                glTexSubImage2D(target, level, xoffset, yoffset, width, height, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, packed);
+                free(packed);
+                return;
+            }
+        }
+    }
+
+    if (orig_is_bgra) {
         format = GL_RGBA;
         if (pixels && type == GL_UNSIGNED_BYTE && width > 0 && height > 0) {
             swizzled = swizzle_bgra_to_rgba((const uint8_t *)pixels, width, height);
@@ -560,15 +698,13 @@ static void sv_glCompressedTexImage2D(GLenum target, GLint level, GLenum interna
             else
                 sv_dxt5_decode_rgba((const uint8_t *)data, width, height, rgba);
         }
-        glTexImage2D(target, level, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        sv_glTexImage2D(target, level, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
         free(rgba);
-        if (target == GL_TEXTURE_2D && level == 0 && g_active_tex_unit >= 0 && g_active_tex_unit < 32)
-            tex_table_set(g_bound_tex_2d[g_active_tex_unit], width, height, GL_RGBA);
         return;
     }
     glCompressedTexImage2D(target, level, internalformat, width, height, 0, imageSize, data);
     if (target == GL_TEXTURE_2D && level == 0 && g_active_tex_unit >= 0 && g_active_tex_unit < 32)
-        tex_table_set(g_bound_tex_2d[g_active_tex_unit], width, height, GL_RGBA);
+        tex_table_set(g_bound_tex_2d[g_active_tex_unit], width, height, GL_RGBA, 0);
 }
 
 static void sv_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
@@ -590,7 +726,7 @@ static void sv_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffs
             sv_dxt3_decode_rgba((const uint8_t *)data, width, height, rgba);
         else
             sv_dxt5_decode_rgba((const uint8_t *)data, width, height, rgba);
-        glTexSubImage2D(target, level, xoffset, yoffset, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        sv_glTexSubImage2D(target, level, xoffset, yoffset, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
         free(rgba);
         return;
     }
@@ -610,7 +746,7 @@ static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum t
     }
     int w = 0, h = 0;
     GLenum fmt = GL_RGBA;
-    if (!tex_table_get(texId, &w, &h, &fmt) || w <= 0 || h <= 0)
+    if (!tex_table_get(texId, &w, &h, &fmt, NULL) || w <= 0 || h <= 0)
         return;
     int lw = w >> level;
     int lh = h >> level;

@@ -20,6 +20,10 @@ void sv_dxt1_decode_rgba(const uint8_t *src, int width, int height, uint8_t *dst
 void sv_dxt3_decode_rgba(const uint8_t *src, int width, int height, uint8_t *dst_rgba);
 void sv_dxt5_decode_rgba(const uint8_t *src, int width, int height, uint8_t *dst_rgba);
 
+// Pack 32-bit RGBA8/BGRA8 pixels into 16-bit GL_UNSIGNED_SHORT_4_4_4_4 with 2x2 Bayer ordered dithering
+// (cuts live GPU VRAM in half for giant HD mod textures while preserving exact pixel dimensions).
+void sv_rgba8_to_rgba4444_dither(const uint8_t *src, int width, int height, int xoff, int yoff, int is_bgra, uint16_t *dst);
+
 // Returns a newly malloc'd sanitized GLSL ES shader string (caller frees).
 char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader);
 

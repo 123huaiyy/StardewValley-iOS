@@ -50,6 +50,7 @@ public static class SmapiRuntimeHooks
             Directory.CreateDirectory(Path.Combine(ModControlStore.StardewDataDir, "ErrorLogs"));
 
             ModControlStore.BeginSessionReport("1.6.15");
+            ModControlStore.MigrateEngineVersionIfNeeded(ModCompatRewriter.EngineVersion);
             CrashSentinelRecord? crashed = ModCrashSentinel.CheckAndQuarantinePreviousCrash();
             if (crashed != null)
             {

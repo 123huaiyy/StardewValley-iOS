@@ -396,6 +396,24 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             Console.WriteLine("  MonoGame.Framework.dll: Mouse.SetPosition -> no-op");
         }
 
+        // Hook Texture2D.PlatformConstruct(width, height, ...) -> MemoryPressureGuard.OnTextureAllocating(width, height)
+        // Reclaims Mono SGen Large Object Space buffers between giant HD/animated mod textures on iOS!
+        TypeDefinition? tex2dType = mg.MainModule.GetType("Microsoft.Xna.Framework.Graphics.Texture2D");
+        MethodDefinition? texCtor = tex2dType?.Methods.FirstOrDefault(m => m.Name == "PlatformConstruct" && m.Parameters.Count == 6 && m.HasBody);
+        TypeDefinition? memGuardType = fixes.MainModule.GetType("SVMono.GameFixes.MemoryPressureGuard");
+        if (texCtor != null && memGuardType != null)
+        {
+            MethodReference onTexAlloc = mg.MainModule.ImportReference(RequireMethod(memGuardType, "OnTextureAllocating", 2));
+            texCtor.Body.SimplifyMacros();
+            ILProcessor il = texCtor.Body.GetILProcessor();
+            Instruction first = texCtor.Body.Instructions[0];
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_1)); // width
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_2)); // height
+            il.InsertBefore(first, il.Create(OpCodes.Call, onTexAlloc));
+            texCtor.Body.OptimizeMacros();
+            Console.WriteLine("  MonoGame.Framework.dll: Texture2D.PlatformConstruct -> MemoryPressureGuard.OnTextureAllocating");
+        }
+
         mg.Write(mgDst);
     }
 

@@ -45,6 +45,8 @@ final class SVOverlayState: ObservableObject {
     @Published var toastMessage: String? = nil
     @Published var loadingStatus: String = "正在初始化 Mono 与 SMAPI..."
     @Published var loadingElapsedSeconds: Int = 0
+    @Published var loadingMemoryText: String = ""
+    @Published var loadingMemoryRatio: Double = 0.0
 
     private var toastTimer: Timer?
     private var loadingTimer: Timer?
@@ -75,8 +77,21 @@ final class SVOverlayState: ObservableObject {
         }
     }
 
+    private func refreshLoadingMemoryLocked() {
+        var fp: Int32 = 0
+        var total: Int32 = 0
+        sv_bridge_get_memory_snapshot(&fp, &total)
+        if total > 0 {
+            let fpGb = Double(fp) / 1024.0
+            let totalGb = Double(total) / 1024.0
+            loadingMemoryText = String(format: "%.1f/%.1fG", fpGb, totalGb)
+            loadingMemoryRatio = min(1.0, max(0.0, Double(fp) / Double(total)))
+        }
+    }
+
     private func startLoadingTimerLocked() {
         loadingTimer?.invalidate()
+        refreshLoadingMemoryLocked()
         loadingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             if self.loadingStatus.isEmpty {
@@ -85,6 +100,7 @@ final class SVOverlayState: ObservableObject {
                 return
             }
             self.loadingElapsedSeconds = max(0, Int(Date().timeIntervalSince(self.loadingStartDate)))
+            self.refreshLoadingMemoryLocked()
         }
     }
 

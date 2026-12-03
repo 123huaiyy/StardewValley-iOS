@@ -59,13 +59,15 @@ public static class MobileTouchController
             if (game1Type == null)
                 return;
 
-            // 0. Transition loading progress HUD into content-pack phase on tick 1, then dismiss cleanly once Title Screen is rendering.
+            // 0. Transition loading progress HUD into content-pack phase on tick 1, release Cecil cache + GC,
+            //    then dismiss HUD cleanly once Title Screen is rendering.
             if (!startupHudDismissed)
             {
                 startupTickCount++;
                 if (startupTickCount == 1)
                 {
                     ModControlStore.FlushReport();
+                    MemoryPressureGuard.ForceReclaim("post-mod-load");
                     int count = SmapiRuntimeHooks.LoadedModCount;
                     SmapiRuntimeHooks.ReportLoadingStatus(
                         count > 0
@@ -76,8 +78,13 @@ public static class MobileTouchController
                 {
                     startupHudDismissed = true;
                     ModControlStore.FlushReport();
+                    MemoryPressureGuard.ForceReclaim("title-ready");
                     SmapiRuntimeHooks.ReportLoadingStatus("");
                 }
+            }
+            else
+            {
+                MemoryPressureGuard.CheckOnTick();
             }
 
             // 1. Background resign safety: flush reports cleanly when going background.

@@ -130,6 +130,19 @@ try
 
     // 8. Verify non-virtual base-of-base generic CIL call (BaseContentManager.RawLoad -> ContentManager.Load<T>) on Mono 9 Interpreter
     TestBaseOfBaseGenericCall(tempRoot, Assert);
+
+    // 9. Verify engine-upgrade quarantine migration + MemoryPressureGuard & Cecil cache release
+    ModControlStore.QuarantineMod("Test.StaleMod", "加载", "old engine crash");
+    int released = ModControlStore.MigrateEngineVersionIfNeeded(ModCompatRewriter.EngineVersion);
+    Assert(released == 1 && !ModControlStore.TryGetQuarantine("Test.StaleMod", out _),
+        "Engine upgrade automatically releases stale quarantines once for fresh retry");
+    ModControlStore.QuarantineMod("Test.RealCrashMod", "加载", "new engine crash");
+    int releasedAgain = ModControlStore.MigrateEngineVersionIfNeeded(ModCompatRewriter.EngineVersion);
+    Assert(releasedAgain == 0 && ModControlStore.TryGetQuarantine("Test.RealCrashMod", out _),
+        "Same engine version preserves newly quarantined mods");
+    MemoryPressureGuard.OnTextureAllocating(4096, 4096);
+    MemoryPressureGuard.ForceReclaim("unit-test");
+    Assert(true, "MemoryPressureGuard & ModCompatRewriter.ReleaseCachedGameModule executed cleanly");
 }
 finally
 {

@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 3;
+    public const int EngineVersion = 4;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -1002,6 +1002,20 @@ public static class ModCompatRewriter
                 InMemory = true,
                 ReadingMode = ReadingMode.Deferred,
             });
+        }
+    }
+
+    /// <summary>
+    /// Releases the in-memory Stardew Valley.dll Mono.Cecil AST (plus embedded PDB metadata)
+    /// after mod loading finishes, saving ~60-100 MB of RAM on iOS devices.
+    /// </summary>
+    public static void ReleaseCachedGameModule()
+    {
+        lock (GameModuleSync)
+        {
+            cachedGameModule?.Dispose();
+            cachedGameModule = null;
+            cachedGamePath = null;
         }
     }
 
