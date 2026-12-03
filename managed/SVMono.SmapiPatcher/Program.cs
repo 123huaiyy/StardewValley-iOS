@@ -197,15 +197,8 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
     }
 
     Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
-    try
-    {
-        smapi.Write(outputPath);
-    }
-    catch (ResolutionException)
-    {
-        resolver.SynthesizeMissing(mod);
-        smapi.Write(outputPath);
-    }
+    resolver.SynthesizeMissing(mod);
+    smapi.Write(outputPath);
     Console.WriteLine($"Successfully wrote patched SMAPI -> {outputPath}");
     return 0;
 }
@@ -366,8 +359,8 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             Console.WriteLine("  Stardew Valley.dll: GameRunner.Update -> MobileTouchController.OnGameTick()");
         }
 
-        try { sv.Write(svDst); }
-        catch (ResolutionException) { resolver.SynthesizeMissing(mod); sv.Write(svDst); }
+        resolver.SynthesizeMissing(mod);
+        sv.Write(svDst);
     }
 
     // 3. Copy remaining managed game assemblies (unmodified)

@@ -207,7 +207,7 @@ public static class ModCompatRewriter
                     {
                         modModule.Write(tempOut);
                     }
-                    catch (ResolutionException)
+                    catch (Exception ex) when (ex is ResolutionException || ex is AssemblyResolutionException)
                     {
                         resolver.SynthesizeMissingStubsForWrite(modModule);
                         modModule.Write(tempOut);

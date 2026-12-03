@@ -288,7 +288,7 @@ struct SVModManagerView: View {
                 if selectedTab == 0 {
                     modManagerTab
                 } else if selectedTab == 1 {
-                    SVNexusBrowserTab(store: store)
+                    SVWorkshopTabView(store: store)
                 } else {
                     diagnosticsAndTouchTab
                 }
@@ -618,7 +618,7 @@ struct SVNexusBrowserTab: View {
                     .background(Color.blue.opacity(0.85))
             }
 
-            SVNexusWebView(url: $currentURL) { fileURL in
+            SVNexusWebViewPublic(url: $currentURL) { fileURL in
                 downloadStatus = "正在解压安装 \(fileURL.lastPathComponent)..."
                 DispatchQueue.global(qos: .userInitiated).async {
                     var errBuf = [CChar](repeating: 0, count: 512)
@@ -656,7 +656,7 @@ struct SVNexusBrowserTab: View {
     }
 }
 
-private struct SVNexusWebView: UIViewRepresentable {
+struct SVNexusWebViewPublic: UIViewRepresentable {
     @Binding var url: URL
     var onDownloadedZip: (URL) -> Void
     var onProgress: (String) -> Void
@@ -680,10 +680,10 @@ private struct SVNexusWebView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKDownloadDelegate {
-        let parent: SVNexusWebView
+        let parent: SVNexusWebViewPublic
         private var destURL: URL?
 
-        init(parent: SVNexusWebView) { self.parent = parent }
+        init(parent: SVNexusWebViewPublic) { self.parent = parent }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {

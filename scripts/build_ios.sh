@@ -140,7 +140,8 @@ echo "::group::Compile native C / ObjC / SwiftUI"
     -emit-object -o "$WORK/sv_ui.o" \
     "$ROOT/native/ui/SVOverlayHost.swift" \
     "$ROOT/native/ui/SVTouchOverlay.swift" \
-    "$ROOT/native/ui/SVModManagerView.swift"
+    "$ROOT/native/ui/SVModManagerView.swift" \
+    "$ROOT/native/ui/SVWorkshopView.swift"
 echo "::endgroup::"
 
 # ---- 5. Link native StardewValley iOS arm64 executable -----------------------
