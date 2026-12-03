@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using SVMono.GameFixes;
 
 namespace SVMono.Bootstrap;
@@ -13,12 +14,14 @@ public static class EntryPoint
 {
     private static readonly Dictionary<string, string> AssemblyIndex = new(StringComparer.OrdinalIgnoreCase);
 
+    [UnmanagedCallersOnly]
     public static int Run()
     {
         try
         {
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
             Console.WriteLine("[SVMono.Bootstrap] Starting Stardew Valley iOS (Mono 9 Interpreter)");
+            Console.Out.Flush();
 
             IndexDotnetAssemblies();
             AppDomain.CurrentDomain.AssemblyResolve += ResolveAssembly;
@@ -37,6 +40,7 @@ public static class EntryPoint
             if (!File.Exists(disableSmapiFlag) && File.Exists(smapiPath))
             {
                 Console.WriteLine($"[SVMono.Bootstrap] Launching SMAPI from {smapiPath} (mods={ModControlStore.ModsDir})");
+                Console.Out.Flush();
                 Assembly smapiAsm = Assembly.LoadFrom(smapiPath);
                 Type? prog = smapiAsm.GetType("StardewModdingAPI.Program");
                 MethodInfo? main = prog?.GetMethod("Main", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
@@ -45,6 +49,7 @@ public static class EntryPoint
 
                 string[] args = new[] { "--no-terminal", "--mods-path", ModControlStore.ModsDir };
                 main.Invoke(null, new object[] { args });
+                Console.Out.Flush();
                 return 0;
             }
 
@@ -53,6 +58,7 @@ public static class EntryPoint
                 throw new FileNotFoundException("Stardew Valley.dll not found in Documents/dotnet", gamePath);
 
             Console.WriteLine($"[SVMono.Bootstrap] Launching vanilla Stardew Valley from {gamePath}");
+            Console.Out.Flush();
             Assembly gameAsm = Assembly.LoadFrom(gamePath);
             Type? svProg = gameAsm.GetType("StardewValley.Program");
             MethodInfo? svMain = svProg?.GetMethod("Main", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
@@ -60,17 +66,20 @@ public static class EntryPoint
                 throw new InvalidOperationException("StardewValley.Program.Main not found");
 
             svMain.Invoke(null, new object[] { Array.Empty<string>() });
+            Console.Out.Flush();
             return 0;
         }
         catch (TargetInvocationException tie)
         {
             Console.WriteLine($"[SVMono.Bootstrap] FATAL inner exception: {tie.InnerException ?? tie}");
+            Console.Out.Flush();
             ModControlStore.FlushReport();
             return 1;
         }
         catch (Exception ex)
         {
             Console.WriteLine($"[SVMono.Bootstrap] FATAL exception: {ex}");
+            Console.Out.Flush();
             ModControlStore.FlushReport();
             return 1;
         }

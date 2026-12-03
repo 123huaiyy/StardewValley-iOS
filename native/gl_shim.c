@@ -769,6 +769,7 @@ static const GlShimEntry g_gl_shims[] = {
     { "glActiveTexture", (void *)sv_glActiveTexture },
     { "glBindFramebuffer", (void *)sv_glBindFramebuffer },
     { "glBindFramebufferEXT", (void *)sv_glBindFramebuffer },
+    { "glBindFramebufferOES", (void *)sv_glBindFramebuffer },
     { "glBindTexture", (void *)sv_glBindTexture },
     { "glClearDepth", (void *)sv_glClearDepth },
     { "glClearDepthf", (void *)glClearDepthf },
@@ -787,6 +788,7 @@ static const GlShimEntry g_gl_shims[] = {
     { "glReadBuffer", (void *)sv_glReadBuffer },
     { "glRenderbufferStorage", (void *)sv_glRenderbufferStorage },
     { "glRenderbufferStorageEXT", (void *)sv_glRenderbufferStorage },
+    { "glRenderbufferStorageOES", (void *)sv_glRenderbufferStorage },
     { "glRenderbufferStorageMultisample", (void *)sv_glRenderbufferStorageMultisample },
     { "glShaderSource", (void *)sv_glShaderSource },
     { "glTexImage2D", (void *)sv_glTexImage2D },
@@ -808,14 +810,20 @@ void *sv_gl_get_proc_address(const char *proc_name) {
     void *sym = g_gles_handle ? dlsym(g_gles_handle, proc_name) : NULL;
     if (!sym)
         sym = dlsym(RTLD_DEFAULT, proc_name);
-    // Fallback for EXT suffix (e.g., glGenFramebuffersEXT -> glGenFramebuffers).
+    // Fallback for EXT / OES / ARB suffixes (e.g., glGenFramebuffersOES -> glGenFramebuffers).
     if (!sym) {
         size_t len = strlen(proc_name);
-        if (len > 3 && strcmp(proc_name + len - 3, "EXT") == 0) {
+        if (len > 3 && (strcmp(proc_name + len - 3, "EXT") == 0 ||
+                        strcmp(proc_name + len - 3, "OES") == 0 ||
+                        strcmp(proc_name + len - 3, "ARB") == 0)) {
             char stripped[128];
             if (len - 3 < sizeof(stripped)) {
                 memcpy(stripped, proc_name, len - 3);
                 stripped[len - 3] = '\0';
+                for (size_t i = 0; i < sizeof(g_gl_shims) / sizeof(g_gl_shims[0]); i++) {
+                    if (strcmp(stripped, g_gl_shims[i].name) == 0)
+                        return g_gl_shims[i].fn;
+                }
                 sym = g_gles_handle ? dlsym(g_gles_handle, stripped) : dlsym(RTLD_DEFAULT, stripped);
             }
         }
