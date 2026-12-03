@@ -626,11 +626,14 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
 
 static void ClearDebugInfo(MethodDefinition m)
 {
-    if (m.HasDebugInformation)
+    if (m.DebugInformation != null)
     {
         m.DebugInformation.SequencePoints.Clear();
         m.DebugInformation.Scope = null;
+        m.DebugInformation.CustomDebugInformations.Clear();
     }
+    if (m.HasCustomDebugInformations)
+        m.CustomDebugInformations.Clear();
 }
 
 static void MakeVoidNoOp(MethodDefinition m)
