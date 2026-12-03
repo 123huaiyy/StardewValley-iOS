@@ -126,6 +126,20 @@ struct SVRootOverlayView: View {
                 .padding(.trailing, 10)
             }
 
+            // Live startup & mod-loading progress banner (non-blocking)
+            if !state.loadingStatus.isEmpty {
+                VStack {
+                    SVLoadingStatusBanner(
+                        status: state.loadingStatus,
+                        elapsedSeconds: state.loadingElapsedSeconds
+                    )
+                    .padding(.top, 14)
+                    Spacer()
+                }
+                .transition(.opacity)
+                .allowsHitTesting(false)
+            }
+
             // Toast notification banner
             if let toast = state.toastMessage {
                 VStack {
@@ -135,7 +149,7 @@ struct SVRootOverlayView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(Capsule().fill(Color.black.opacity(0.78)))
-                        .padding(.top, 14)
+                        .padding(.top, state.loadingStatus.isEmpty ? 14 : 74)
                     Spacer()
                 }
                 .transition(.opacity)
@@ -145,6 +159,62 @@ struct SVRootOverlayView: View {
         .onPreferenceChange(SVHudHitRectsKey.self) { rects in
             SVOverlayHost.shared.updateHudHitRects(rects)
         }
+    }
+}
+
+private struct SVLoadingStatusBanner: View {
+    let status: String
+    let elapsedSeconds: Int
+
+    private var elapsedText: String {
+        let mins = elapsedSeconds / 60
+        let secs = elapsedSeconds % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ProgressView()
+                .progressViewStyle(.circular)
+                .tint(Color(red: 1.0, green: 0.85, blue: 0.42))
+                .scaleEffect(0.88)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(status)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Color(red: 1.0, green: 0.96, blue: 0.86))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text("大型模组包首次加载需 2~5 分钟，请勿切出应用")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(Color(red: 0.92, green: 0.82, blue: 0.62).opacity(0.86))
+                    .lineLimit(1)
+            }
+
+            Text(elapsedText)
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.42))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.black.opacity(0.35))
+                )
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(maxWidth: 480)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(Color(red: 0.16, green: 0.10, blue: 0.05).opacity(0.90))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color(red: 0.90, green: 0.70, blue: 0.30).opacity(0.82), lineWidth: 1.2)
+                )
+                .shadow(color: .black.opacity(0.50), radius: 8, x: 0, y: 3)
+        )
     }
 }
 

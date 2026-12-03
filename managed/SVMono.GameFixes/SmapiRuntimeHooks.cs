@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.InteropServices;
 
 namespace SVMono.GameFixes;
 
@@ -8,15 +9,40 @@ namespace SVMono.GameFixes;
 /// </summary>
 public static class SmapiRuntimeHooks
 {
+    [DllImport("__Internal", EntryPoint = "sv_overlay_set_loading_status")]
+    private static extern void NativeSetLoadingStatus([MarshalAs(UnmanagedType.LPUTF8Str)] string status);
+
     public static string? ActiveModId { get; private set; }
     public static string? ActiveModName { get; private set; }
     public static string? ActiveModDir { get; private set; }
     public static string? ActiveModEntryDll { get; private set; }
+    public static int LoadedModCount { get; private set; }
+
+    private static long lastStatusTickMs;
+    private static int pendingReportWrites;
+
+    public static void ReportLoadingStatus(string status)
+    {
+        if (!OperatingSystem.IsIOS())
+            return;
+        try
+        {
+            NativeSetLoadingStatus(status ?? "");
+        }
+        catch
+        {
+            // Never disrupt startup if native overlay is unavailable.
+        }
+    }
 
     public static void InitializeSession()
     {
         try
         {
+            LoadedModCount = 0;
+            pendingReportWrites = 0;
+            lastStatusTickMs = 0;
+
             Directory.CreateDirectory(ModControlStore.DocumentsDir);
             Directory.CreateDirectory(ModControlStore.ModsDir);
             Directory.CreateDirectory(ModControlStore.StardewDataDir);
@@ -66,7 +92,7 @@ public static class SmapiRuntimeHooks
         {
             entry.Status = "disabled";
             entry.Summary = "已在模组管理器中手动关闭";
-            ModControlStore.FlushReport();
+            FlushReportThrottled(force: false);
             skipReason = "disabled in SVMono Mod Manager";
             Console.WriteLine($"[SVMono] Skipping disabled mod: {id}");
             return true;
@@ -78,7 +104,7 @@ public static class SmapiRuntimeHooks
             entry.Summary = q.Reason;
             if (!entry.Errors.Contains(q.Reason))
                 entry.Errors.Add(q.Reason);
-            ModControlStore.FlushReport();
+            FlushReportThrottled(force: true);
             skipReason = $"quarantined after crash: {q.Reason}";
             Console.WriteLine($"[SVMono] Skipping quarantined mod: {id} ({q.Reason})");
             return true;
@@ -94,12 +120,21 @@ public static class SmapiRuntimeHooks
         ActiveModName = string.IsNullOrWhiteSpace(modName) ? id : modName!;
         ActiveModDir = directoryPath;
         ActiveModEntryDll = entryDll;
+        LoadedModCount++;
 
         ModCompatEntry entry = ModControlStore.GetOrCreateReportEntry(id);
         entry.Name = ActiveModName;
         entry.Path = directoryPath ?? "";
         entry.Status = "loading";
         ModCrashSentinel.Enter(id, ActiveModName, "加载与初始化");
+
+        long now = Environment.TickCount64;
+        if (LoadedModCount <= 5 || now - lastStatusTickMs >= 100)
+        {
+            lastStatusTickMs = now;
+            string shortName = ActiveModName.Length > 28 ? ActiveModName.Substring(0, 27) + "…" : ActiveModName;
+            ReportLoadingStatus($"正在加载模组 (第 {LoadedModCount} 个): {shortName}");
+        }
     }
 
     /// <summary>
@@ -234,13 +269,23 @@ public static class SmapiRuntimeHooks
                         entry.Errors.Add(errorPhrase!);
                 }
             }
-            ModControlStore.FlushReport();
+            FlushReportThrottled(force: !succeeded);
         }
 
         ActiveModId = null;
         ActiveModName = null;
         ActiveModDir = null;
         ActiveModEntryDll = null;
+    }
+
+    private static void FlushReportThrottled(bool force)
+    {
+        pendingReportWrites++;
+        if (force || pendingReportWrites >= 25)
+        {
+            pendingReportWrites = 0;
+            ModControlStore.FlushReport();
+        }
     }
 
     /// <summary>

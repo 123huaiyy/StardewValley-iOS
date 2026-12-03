@@ -43,13 +43,49 @@ final class SVOverlayState: ObservableObject {
     @Published var hudOpacity: Double = 0.72 { didSet { saveConfig() } }
     @Published var hudScale: Double = 1.0 { didSet { saveConfig() } }
     @Published var toastMessage: String? = nil
+    @Published var loadingStatus: String = "正在初始化 Mono 与 SMAPI..."
+    @Published var loadingElapsedSeconds: Int = 0
 
     private var toastTimer: Timer?
+    private var loadingTimer: Timer?
+    private var loadingStartDate: Date = Date()
 
     private init() {
         loadConfig()
         sv_touch_set_control_mode(Int32(controlMode))
         sv_touch_set_auto_attack(autoAttackEnabled ? 1 : 0)
+        DispatchQueue.main.async {
+            if !self.loadingStatus.isEmpty {
+                self.startLoadingTimerLocked()
+            }
+        }
+    }
+
+    func setLoadingStatus(_ status: String) {
+        DispatchQueue.main.async {
+            self.loadingStatus = status
+            if status.isEmpty {
+                self.loadingTimer?.invalidate()
+                self.loadingTimer = nil
+            } else if self.loadingTimer == nil {
+                self.loadingStartDate = Date()
+                self.loadingElapsedSeconds = 0
+                self.startLoadingTimerLocked()
+            }
+        }
+    }
+
+    private func startLoadingTimerLocked() {
+        loadingTimer?.invalidate()
+        loadingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.loadingStatus.isEmpty {
+                self.loadingTimer?.invalidate()
+                self.loadingTimer = nil
+                return
+            }
+            self.loadingElapsedSeconds = max(0, Int(Date().timeIntervalSince(self.loadingStartDate)))
+        }
     }
 
     func showToast(_ message: String, duration: TimeInterval = 2.6) {
@@ -240,4 +276,10 @@ public func sv_overlay_prompt_text_input(_ titlePtr: UnsafePointer<CChar>?, _ in
     let title = titlePtr.map { String(cString: $0) } ?? "输入文本"
     let initial = initialPtr.map { String(cString: $0) } ?? ""
     SVOverlayHost.shared.promptTextInput(title: title, initialText: initial)
+}
+
+@_cdecl("sv_overlay_set_loading_status")
+public func sv_overlay_set_loading_status(_ statusPtr: UnsafePointer<CChar>?) {
+    let status = statusPtr.map { String(cString: $0) } ?? ""
+    SVOverlayState.shared.setLoadingStatus(status)
 }

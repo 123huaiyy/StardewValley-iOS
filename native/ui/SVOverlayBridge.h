@@ -22,6 +22,9 @@ void sv_overlay_set_text_input_active(int active);
 // Request an interactive text input alert/sheet from managed code (returns immediately; sends SDL_TEXTINPUT).
 void sv_overlay_prompt_text_input(const char *title, const char *initial_text);
 
+// Update the non-blocking startup / mod-loading progress banner (pass "" to hide).
+void sv_overlay_set_loading_status(const char *status_utf8);
+
 // Helper exports for SwiftUI to query app directories.
 const char *sv_bridge_get_documents_dir(void);
 const char *sv_bridge_get_mods_dir(void);

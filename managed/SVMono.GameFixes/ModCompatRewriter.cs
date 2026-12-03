@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 2;
+    public const int EngineVersion = 3;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -786,14 +786,25 @@ public static class ModCompatRewriter
 
     private static IEnumerable<MethodDefinition> CollectAbstractMethods(TypeDefinition start, ModuleDefinition gameModule)
     {
+        var implemented = new List<MethodDefinition>();
         var result = new List<MethodDefinition>();
         TypeDefinition? cur = start;
         while (cur != null)
         {
             foreach (MethodDefinition m in cur.Methods)
             {
-                if (m.IsAbstract && !result.Any(r => r.Name == m.Name && ParametersMatchRough(r.Parameters, m.Parameters)))
-                    result.Add(m);
+                if (!m.IsAbstract)
+                {
+                    if (m.IsVirtual)
+                        implemented.Add(m);
+                }
+                else
+                {
+                    bool alreadyImpl = implemented.Any(impl => impl.Name == m.Name && ParametersMatchRough(impl.Parameters, m.Parameters));
+                    bool alreadyAdded = result.Any(r => r.Name == m.Name && ParametersMatchRough(r.Parameters, m.Parameters));
+                    if (!alreadyImpl && !alreadyAdded)
+                        result.Add(m);
+                }
             }
             cur = cur.BaseType != null ? gameModule.GetType(cur.BaseType.FullName) : null;
         }

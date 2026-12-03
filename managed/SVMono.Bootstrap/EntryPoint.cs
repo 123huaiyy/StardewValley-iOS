@@ -39,6 +39,7 @@ public static class EntryPoint
 
             if (!File.Exists(disableSmapiFlag) && File.Exists(smapiPath))
             {
+                SmapiRuntimeHooks.ReportLoadingStatus("正在启动 SMAPI 4.5.2...");
                 Console.WriteLine($"[SVMono.Bootstrap] Launching SMAPI from {smapiPath} (mods={ModControlStore.ModsDir})");
                 Console.Out.Flush();
                 Assembly smapiAsm = Assembly.LoadFrom(smapiPath);
@@ -49,6 +50,7 @@ public static class EntryPoint
 
                 string[] args = new[] { "--no-terminal", "--mods-path", ModControlStore.ModsDir };
                 main.Invoke(null, new object[] { args });
+                SmapiRuntimeHooks.ReportLoadingStatus("");
                 Console.Out.Flush();
                 return 0;
             }
@@ -57,6 +59,7 @@ public static class EntryPoint
             if (!File.Exists(gamePath))
                 throw new FileNotFoundException("Stardew Valley.dll not found in Documents/dotnet", gamePath);
 
+            SmapiRuntimeHooks.ReportLoadingStatus("正在初始化星露谷物语...");
             Console.WriteLine($"[SVMono.Bootstrap] Launching vanilla Stardew Valley from {gamePath}");
             Console.Out.Flush();
             Assembly gameAsm = Assembly.LoadFrom(gamePath);
@@ -66,11 +69,13 @@ public static class EntryPoint
                 throw new InvalidOperationException("StardewValley.Program.Main not found");
 
             svMain.Invoke(null, new object[] { Array.Empty<string>() });
+            SmapiRuntimeHooks.ReportLoadingStatus("");
             Console.Out.Flush();
             return 0;
         }
         catch (TargetInvocationException tie)
         {
+            SmapiRuntimeHooks.ReportLoadingStatus("启动异常，请点击右侧齿轮查看日志");
             Console.WriteLine($"[SVMono.Bootstrap] FATAL inner exception: {tie.InnerException ?? tie}");
             Console.Out.Flush();
             ModControlStore.FlushReport();
@@ -78,6 +83,7 @@ public static class EntryPoint
         }
         catch (Exception ex)
         {
+            SmapiRuntimeHooks.ReportLoadingStatus("启动异常，请点击右侧齿轮查看日志");
             Console.WriteLine($"[SVMono.Bootstrap] FATAL exception: {ex}");
             Console.Out.Flush();
             ModControlStore.FlushReport();

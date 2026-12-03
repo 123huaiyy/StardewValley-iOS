@@ -228,6 +228,24 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
     PatchBaseContentManagerRawLoad(mod, rawLoad);
     Console.WriteLine("  Patched BaseContentManager.RawLoad<T> (direct CIL call ContentManager::Load<T>, zero GetFunctionPointer)");
 
+    // 8. Force SConfig.UseCaseInsensitivePaths -> true on iOS APFS!
+    //    macOS APFS is usually case-insensitive so SMAPI disables CaseInsensitiveFileLookup for Platform.Mac,
+    //    but iOS APFS is strictly case-sensitive — forcing true fixes hundreds of Windows ContentPatcher FromFile errors!
+    TypeDefinition? sconfigType = mod.GetType("StardewModdingAPI.Framework.Models.SConfig");
+    MethodDefinition? getCaseInsensitive = sconfigType?.Methods.FirstOrDefault(m => m.Name == "get_UseCaseInsensitivePaths" && m.Parameters.Count == 0);
+    if (getCaseInsensitive != null && getCaseInsensitive.HasBody)
+    {
+        var b = getCaseInsensitive.Body;
+        b.Instructions.Clear();
+        b.ExceptionHandlers.Clear();
+        b.Variables.Clear();
+        b.InitLocals = false;
+        ILProcessor il = b.GetILProcessor();
+        il.Emit(OpCodes.Ldc_I4_1);
+        il.Emit(OpCodes.Ret);
+        Console.WriteLine("  Forced SConfig.UseCaseInsensitivePaths = true (iOS APFS case-insensitive mod asset lookup)");
+    }
+
     Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
     resolver.SynthesizeMissing(mod);
     smapi.Write(outputPath);
@@ -381,10 +399,29 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
         mg.Write(mgDst);
     }
 
-    // 2. Patch Stardew Valley.dll: NullSDKHelper, iOS AppData path, KeyboardInput no-op, Vanilla touch hook
+    // 2. Patch Stardew Valley.dll: preserve EmbeddedPortablePdb (required by SpaceCore.GatherLocals!),
+    //    NullSDKHelper, iOS AppData path, KeyboardInput no-op, UIPasteboard clipboard, Vanilla touch hook.
     string svSrc = Path.Combine(pcGameDir, "Stardew Valley.dll");
     string svDst = Path.Combine(outDir, "Stardew Valley.dll");
-    using (var sv = AssemblyDefinition.ReadAssembly(svSrc, new ReaderParameters { AssemblyResolver = resolver, InMemory = true }))
+    bool preserveEmbeddedPdb = false;
+    var svReadParams = new ReaderParameters { AssemblyResolver = resolver, InMemory = true };
+    try
+    {
+        using var probe = AssemblyDefinition.ReadAssembly(svSrc, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+        if (probe.MainModule.HasDebugHeader &&
+            probe.MainModule.GetDebugHeader().Entries.Any(e => e.Directory.Type == ImageDebugType.EmbeddedPortablePdb))
+        {
+            preserveEmbeddedPdb = true;
+            svReadParams.ReadSymbols = true;
+            svReadParams.SymbolReaderProvider = new EmbeddedPortablePdbReaderProvider();
+        }
+    }
+    catch
+    {
+        preserveEmbeddedPdb = false;
+    }
+
+    using (var sv = AssemblyDefinition.ReadAssembly(svSrc, svReadParams))
     {
         ModuleDefinition mod = sv.MainModule;
         TypeDefinition prog = mod.GetType("StardewValley.Program")
@@ -397,6 +434,7 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
         MethodDefinition? nullSdkCtor = nullSdk?.Methods.FirstOrDefault(m => m.Name == ".ctor" && m.Parameters.Count == 0);
         if (getSdk != null && sdkField != null && nullSdkCtor != null)
         {
+            ClearDebugInfo(getSdk);
             var body = getSdk.Body;
             body.Instructions.Clear();
             body.ExceptionHandlers.Clear();
@@ -465,6 +503,7 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             MethodDefinition? getClip = desktopClip.Methods.FirstOrDefault(m => m.Name == "GetText" && m.Parameters.Count == 1);
             if (getClip != null && getClip.HasBody)
             {
+                ClearDebugInfo(getClip);
                 MethodReference target = mod.ImportReference(RequireMethod(compatStubs, "DesktopGetClipboardText", 1));
                 getClip.Body.Instructions.Clear();
                 getClip.Body.ExceptionHandlers.Clear();
@@ -479,6 +518,7 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             MethodDefinition? setClip = desktopClip.Methods.FirstOrDefault(m => m.Name == "SetText" && m.Parameters.Count == 1);
             if (setClip != null && setClip.HasBody)
             {
+                ClearDebugInfo(setClip);
                 MethodReference target = mod.ImportReference(RequireMethod(compatStubs, "DesktopSetClipboardText", 1));
                 setClip.Body.Instructions.Clear();
                 setClip.Body.ExceptionHandlers.Clear();
@@ -543,7 +583,19 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
         }
 
         resolver.SynthesizeMissing(mod);
-        sv.Write(svDst);
+        if (preserveEmbeddedPdb && mod.HasSymbols)
+        {
+            sv.Write(svDst, new WriterParameters
+            {
+                WriteSymbols = true,
+                SymbolWriterProvider = new EmbeddedPortablePdbWriterProvider(),
+            });
+            Console.WriteLine("  Stardew Valley.dll: preserved EmbeddedPortablePdb debug symbols (SpaceCore compatible)");
+        }
+        else
+        {
+            sv.Write(svDst);
+        }
     }
 
     // 3. Copy remaining managed game assemblies (unmodified), including xxHash & TextCopy deps!
@@ -572,8 +624,18 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
     return 0;
 }
 
+static void ClearDebugInfo(MethodDefinition m)
+{
+    if (m.HasDebugInformation)
+    {
+        m.DebugInformation.SequencePoints.Clear();
+        m.DebugInformation.Scope = null;
+    }
+}
+
 static void MakeVoidNoOp(MethodDefinition m)
 {
+    ClearDebugInfo(m);
     m.Body.Instructions.Clear();
     m.Body.ExceptionHandlers.Clear();
     m.Body.Variables.Clear();

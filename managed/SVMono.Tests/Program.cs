@@ -101,6 +101,13 @@ try
     object? consoleRes = entryType.GetMethod("TestIosConsoleAndApt")!.Invoke(null, null);
     Assert(consoleRes is string cs && cs == "ok", $"Rewritten Console/SetApartmentState executed safely (got '{consoleRes}')");
 
+    // 5g. Verify intermediate concrete override of an ancestor abstract method is NOT clobbered by empty AutoCompat stub!
+    Type? derivedObjType = loadedMod.GetType("BrokenWinMod.ModDerivedObject");
+    Assert(derivedObjType != null, "ModDerivedObject loaded cleanly");
+    object derivedInst = Activator.CreateInstance(derivedObjType!)!;
+    object? labelRes = derivedObjType!.GetMethod("GetLabel")!.Invoke(derivedInst, null);
+    Assert(labelRes as string == "ConcreteObject", $"Intermediate base concrete override preserved (got '{labelRes}')");
+
     // 6. Test Harmony 2.4.2 interpreter detour if 0Harmony is loaded
     Assembly? harmonyAsm = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "0Harmony");
     if (harmonyAsm == null)
@@ -150,6 +157,37 @@ static void CreateSyntheticGameDll(string outPath)
     il.Emit(OpCodes.Add);
     il.Emit(OpCodes.Ret);
     api.Methods.Add(m);
+
+    // Hierarchy for CollectAbstractMethods regression test:
+    //   abstract class AbstractBaseItem { public abstract string GetLabel(); }
+    //   class ConcreteGameObject : AbstractBaseItem { public override string GetLabel() => "ConcreteObject"; }
+    var baseItem = new TypeDefinition("StardewValley", "AbstractBaseItem", TypeAttributes.Public | TypeAttributes.Class | TypeAttributes.Abstract, mod.TypeSystem.Object);
+    mod.Types.Add(baseItem);
+    var objCtor = mod.ImportReference(typeof(object).GetConstructor(Type.EmptyTypes)!);
+    var baseItemCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+    var biIl = baseItemCtor.Body.GetILProcessor();
+    biIl.Emit(OpCodes.Ldarg_0);
+    biIl.Emit(OpCodes.Call, objCtor);
+    biIl.Emit(OpCodes.Ret);
+    baseItem.Methods.Add(baseItemCtor);
+
+    var abstractGetLabel = new MethodDefinition("GetLabel", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.NewSlot | MethodAttributes.Abstract | MethodAttributes.Virtual, mod.TypeSystem.String);
+    baseItem.Methods.Add(abstractGetLabel);
+
+    var concreteObj = new TypeDefinition("StardewValley", "ConcreteGameObject", TypeAttributes.Public | TypeAttributes.Class, baseItem);
+    mod.Types.Add(concreteObj);
+    var concreteCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+    var cIl = concreteCtor.Body.GetILProcessor();
+    cIl.Emit(OpCodes.Ldarg_0);
+    cIl.Emit(OpCodes.Call, baseItemCtor);
+    cIl.Emit(OpCodes.Ret);
+    concreteObj.Methods.Add(concreteCtor);
+
+    var concreteGetLabel = new MethodDefinition("GetLabel", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.Virtual, mod.TypeSystem.String);
+    var cgIl = concreteGetLabel.Body.GetILProcessor();
+    cgIl.Emit(OpCodes.Ldstr, "ConcreteObject");
+    cgIl.Emit(OpCodes.Ret);
+    concreteObj.Methods.Add(concreteGetLabel);
 
     asm.Write(outPath);
 }
@@ -250,6 +288,18 @@ static void CreateSyntheticBrokenModDll(string outPath, string fakeGamePath)
     il6.Emit(OpCodes.Ldstr, "ok");
     il6.Emit(OpCodes.Ret);
     tester.Methods.Add(testConsole);
+
+    // 7. Subclass of ConcreteGameObject (inherits concrete override of AbstractBaseItem.GetLabel)
+    var concreteObjRef = new TypeReference("StardewValley", "ConcreteGameObject", mod, gameRef);
+    var concreteCtorRef = new MethodReference(".ctor", mod.TypeSystem.Void, concreteObjRef) { HasThis = true };
+    var modDerived = new TypeDefinition("BrokenWinMod", "ModDerivedObject", TypeAttributes.Public | TypeAttributes.Class, concreteObjRef);
+    mod.Types.Add(modDerived);
+    var mdCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+    var mdIl = mdCtor.Body.GetILProcessor();
+    mdIl.Emit(OpCodes.Ldarg_0);
+    mdIl.Emit(OpCodes.Call, concreteCtorRef);
+    mdIl.Emit(OpCodes.Ret);
+    modDerived.Methods.Add(mdCtor);
 
     asm.Write(outPath);
 }

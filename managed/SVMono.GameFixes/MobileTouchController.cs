@@ -44,6 +44,8 @@ public static class MobileTouchController
     private static object? lastTextSubscriber;
     private static int autoAttackCooldown;
     private static bool wasResigning;
+    private static int startupTickCount;
+    private static bool startupHudDismissed;
 
     public static void OnGameTick()
     {
@@ -56,6 +58,27 @@ public static class MobileTouchController
                 InitializeReflection();
             if (game1Type == null)
                 return;
+
+            // 0. Transition loading progress HUD into content-pack phase on tick 1, then dismiss cleanly once Title Screen is rendering.
+            if (!startupHudDismissed)
+            {
+                startupTickCount++;
+                if (startupTickCount == 1)
+                {
+                    ModControlStore.FlushReport();
+                    int count = SmapiRuntimeHooks.LoadedModCount;
+                    SmapiRuntimeHooks.ReportLoadingStatus(
+                        count > 0
+                            ? $"已载入 {count} 个模组 · 正在应用内容包与贴图..."
+                            : "正在初始化游戏资源...");
+                }
+                else if (startupTickCount >= 6)
+                {
+                    startupHudDismissed = true;
+                    ModControlStore.FlushReport();
+                    SmapiRuntimeHooks.ReportLoadingStatus("");
+                }
+            }
 
             // 1. Background resign safety: flush reports cleanly when going background.
             bool resigning = NativeIsResigningActive() != 0;
