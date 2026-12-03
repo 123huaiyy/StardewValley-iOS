@@ -201,7 +201,7 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
     {
         smapi.Write(outputPath);
     }
-    catch (AssemblyResolutionException)
+    catch (ResolutionException)
     {
         resolver.SynthesizeMissing(mod);
         smapi.Write(outputPath);
@@ -367,7 +367,7 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
         }
 
         try { sv.Write(svDst); }
-        catch (AssemblyResolutionException) { resolver.SynthesizeMissing(mod); sv.Write(svDst); }
+        catch (ResolutionException) { resolver.SynthesizeMissing(mod); sv.Write(svDst); }
     }
 
     // 3. Copy remaining managed game assemblies (unmodified)
@@ -425,35 +425,129 @@ sealed class TolerantResolver : DefaultAssemblyResolver
 
     public override AssemblyDefinition Resolve(AssemblyNameReference name, ReaderParameters parameters)
     {
-        if (stubs.TryGetValue(name.Name, out AssemblyDefinition? s))
-            return s;
-        try { return base.Resolve(name, parameters); }
-        catch { return MakeStub(name); }
+        try
+        {
+            return base.Resolve(name, parameters);
+        }
+        catch (AssemblyResolutionException)
+        {
+            if (stubs.TryGetValue(name.Name, out AssemblyDefinition? s))
+                return s;
+            throw;
+        }
     }
 
     public void SynthesizeMissing(ModuleDefinition mod)
     {
-        foreach (AssemblyNameReference ar in mod.AssemblyReferences)
+        var constantSamples = new Dictionary<(string Asm, string FullName), object?>();
+        var missingRefs = new List<(string Asm, TypeReference Ref)>();
+
+        void RecordConstant(TypeReference tr, object? constant)
         {
-            try { base.Resolve(ar); }
-            catch { MakeStub(ar); }
+            TypeReference elem = tr.GetElementType();
+            if (elem.Scope is AssemblyNameReference anr)
+            {
+                var key = (anr.Name, elem.FullName);
+                if (!constantSamples.ContainsKey(key) || constant != null)
+                    constantSamples[key] = constant;
+            }
         }
+
+        foreach (TypeDefinition t in AllTypes(mod))
+        {
+            foreach (FieldDefinition f in t.Fields)
+                if (f.HasConstant) RecordConstant(f.FieldType, f.Constant);
+            foreach (PropertyDefinition p in t.Properties)
+                if (p.HasConstant) RecordConstant(p.PropertyType, p.Constant);
+            foreach (MethodDefinition m in t.Methods)
+                foreach (ParameterDefinition p in m.Parameters)
+                    if (p.HasConstant) RecordConstant(p.ParameterType, p.Constant);
+        }
+
         foreach (TypeReference tr in mod.GetTypeReferences())
         {
-            if (tr.Scope is AssemblyNameReference ar && stubs.TryGetValue(ar.Name, out AssemblyDefinition? s))
+            if (tr.Scope is not AssemblyNameReference anr)
+                continue;
+            if (stubs.ContainsKey(anr.Name))
             {
-                if (s.MainModule.GetType(tr.Namespace, tr.Name) == null)
-                    s.MainModule.Types.Add(new TypeDefinition(tr.Namespace, tr.Name, TypeAttributes.Public | TypeAttributes.Class, s.MainModule.TypeSystem.Object));
+                missingRefs.Add((anr.Name, tr));
+                continue;
             }
+            try
+            {
+                base.Resolve(anr, new ReaderParameters());
+            }
+            catch (AssemblyResolutionException)
+            {
+                stubs[anr.Name] = AssemblyDefinition.CreateAssembly(
+                    new AssemblyNameDefinition(anr.Name, anr.Version ?? new Version(1, 0, 0, 0)),
+                    anr.Name,
+                    ModuleKind.Dll);
+                missingRefs.Add((anr.Name, tr));
+            }
+        }
+
+        foreach ((string asmName, TypeReference tr) in missingRefs)
+        {
+            ModuleDefinition stubMod = stubs[asmName].MainModule;
+            bool isEnum = constantSamples.TryGetValue((asmName, tr.FullName), out object? sample);
+            EnsureStubType(stubMod, tr, isEnum, sample);
         }
     }
 
-    private AssemblyDefinition MakeStub(AssemblyNameReference name)
+    private static TypeDefinition EnsureStubType(ModuleDefinition stubMod, TypeReference tr, bool isEnum, object? sample)
     {
-        if (stubs.TryGetValue(name.Name, out AssemblyDefinition? existing))
+        TypeDefinition? existing = stubMod.GetType(tr.FullName);
+        if (existing != null)
             return existing;
-        var asm = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition(name.Name, name.Version ?? new Version(1, 0, 0, 0)), name.Name, ModuleKind.Dll);
-        stubs[name.Name] = asm;
-        return asm;
+
+        TypeReference baseType = isEnum
+            ? stubMod.ImportReference(typeof(Enum))
+            : (tr.IsValueType ? stubMod.ImportReference(typeof(ValueType)) : stubMod.TypeSystem.Object);
+
+        TypeAttributes attrs = tr.IsNested ? TypeAttributes.NestedPublic : TypeAttributes.Public;
+        if (isEnum || tr.IsValueType)
+            attrs |= TypeAttributes.Sealed;
+
+        var td = new TypeDefinition(tr.IsNested ? "" : tr.Namespace, tr.Name, attrs, baseType);
+        if (isEnum)
+        {
+            TypeReference underlying = sample switch
+            {
+                byte => stubMod.TypeSystem.Byte,
+                sbyte => stubMod.TypeSystem.SByte,
+                short => stubMod.TypeSystem.Int16,
+                ushort => stubMod.TypeSystem.UInt16,
+                uint => stubMod.TypeSystem.UInt32,
+                long => stubMod.TypeSystem.Int64,
+                ulong => stubMod.TypeSystem.UInt64,
+                _ => stubMod.TypeSystem.Int32,
+            };
+            td.Fields.Add(new FieldDefinition("value__", FieldAttributes.Public | FieldAttributes.SpecialName | FieldAttributes.RTSpecialName, underlying));
+        }
+
+        if (tr.IsNested && tr.DeclaringType != null)
+            EnsureStubType(stubMod, tr.DeclaringType, false, null).NestedTypes.Add(td);
+        else
+            stubMod.Types.Add(td);
+        return td;
+    }
+
+    private static IEnumerable<TypeDefinition> AllTypes(ModuleDefinition mod)
+    {
+        foreach (TypeDefinition t in mod.Types)
+        {
+            yield return t;
+            foreach (TypeDefinition n in AllNested(t)) yield return n;
+        }
+    }
+
+    private static IEnumerable<TypeDefinition> AllNested(TypeDefinition t)
+    {
+        foreach (TypeDefinition n in t.NestedTypes)
+        {
+            yield return n;
+            foreach (TypeDefinition deep in AllNested(n)) yield return deep;
+        }
     }
 }

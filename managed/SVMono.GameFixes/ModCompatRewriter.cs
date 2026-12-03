@@ -207,7 +207,7 @@ public static class ModCompatRewriter
                     {
                         modModule.Write(tempOut);
                     }
-                    catch (AssemblyResolutionException)
+                    catch (ResolutionException)
                     {
                         resolver.SynthesizeMissingStubsForWrite(modModule);
                         modModule.Write(tempOut);
@@ -302,10 +302,12 @@ public static class ModCompatRewriter
                 }
 
                 // Convert P/Invoke declaration into a safe managed stub returning default/0.
-                method.Attributes &= ~MethodAttributes.PInvokeImpl;
+                // Order matters in Mono.Cecil: clear PInvokeInfo FIRST, then clear IsPInvokeImpl & IsPreserveSig.
                 method.PInvokeInfo = null;
+                method.IsPInvokeImpl = false;
+                method.IsPreserveSig = false;
                 method.ImplAttributes = MethodImplAttributes.IL | MethodImplAttributes.Managed;
-                method.Body = new MethodBody(method);
+                method.Body = new MethodBody(method) { InitLocals = true };
                 ILProcessor il = method.Body.GetILProcessor();
                 EmitDefaultReturn(il, modModule, method.ReturnType);
                 il.Emit(OpCodes.Ret);
@@ -993,49 +995,112 @@ public static class ModCompatRewriter
 
         public override AssemblyDefinition Resolve(AssemblyNameReference name, ReaderParameters parameters)
         {
-            if (synthetic.TryGetValue(name.Name, out AssemblyDefinition? stub))
-                return stub;
             try
             {
                 return base.Resolve(name, parameters);
             }
-            catch
+            catch (AssemblyResolutionException)
             {
-                return CreateSynthetic(name);
+                if (synthetic.TryGetValue(name.Name, out AssemblyDefinition? stub))
+                    return stub;
+                throw;
             }
         }
 
         public void SynthesizeMissingStubsForWrite(ModuleDefinition mod)
         {
-            foreach (AssemblyNameReference ar in mod.AssemblyReferences)
+            var constantSamples = new Dictionary<(string Asm, string FullName), object?>();
+            var missingRefs = new List<(string Asm, TypeReference Ref)>();
+
+            void RecordConstant(TypeReference tr, object? constant)
             {
-                try { base.Resolve(ar); }
-                catch { CreateSynthetic(ar); }
+                TypeReference elem = tr.GetElementType();
+                if (elem.Scope is AssemblyNameReference anr)
+                {
+                    var key = (anr.Name, elem.FullName);
+                    if (!constantSamples.ContainsKey(key) || constant != null)
+                        constantSamples[key] = constant;
+                }
             }
+
+            foreach (TypeDefinition t in EnumerateAllTypes(mod))
+            {
+                foreach (FieldDefinition f in t.Fields)
+                    if (f.HasConstant) RecordConstant(f.FieldType, f.Constant);
+                foreach (PropertyDefinition p in t.Properties)
+                    if (p.HasConstant) RecordConstant(p.PropertyType, p.Constant);
+                foreach (MethodDefinition m in t.Methods)
+                    foreach (ParameterDefinition p in m.Parameters)
+                        if (p.HasConstant) RecordConstant(p.ParameterType, p.Constant);
+            }
+
             foreach (TypeReference tr in mod.GetTypeReferences())
             {
-                if (tr.Scope is AssemblyNameReference ar && synthetic.TryGetValue(ar.Name, out AssemblyDefinition? stub))
+                if (tr.Scope is not AssemblyNameReference anr)
+                    continue;
+                if (synthetic.ContainsKey(anr.Name))
                 {
-                    if (stub.MainModule.GetType(tr.Namespace, tr.Name) == null)
-                    {
-                        var td = new TypeDefinition(tr.Namespace, tr.Name, TypeAttributes.Public | TypeAttributes.Class,
-                            stub.MainModule.TypeSystem.Object);
-                        stub.MainModule.Types.Add(td);
-                    }
+                    missingRefs.Add((anr.Name, tr));
+                    continue;
                 }
+                try
+                {
+                    base.Resolve(anr, new ReaderParameters());
+                }
+                catch (AssemblyResolutionException)
+                {
+                    synthetic[anr.Name] = AssemblyDefinition.CreateAssembly(
+                        new AssemblyNameDefinition(anr.Name, anr.Version ?? new Version(1, 0, 0, 0)),
+                        anr.Name,
+                        ModuleKind.Dll);
+                    missingRefs.Add((anr.Name, tr));
+                }
+            }
+
+            foreach ((string asmName, TypeReference tr) in missingRefs)
+            {
+                ModuleDefinition stubMod = synthetic[asmName].MainModule;
+                bool isEnum = constantSamples.TryGetValue((asmName, tr.FullName), out object? sample);
+                EnsureStubType(stubMod, tr, isEnum, sample);
             }
         }
 
-        private AssemblyDefinition CreateSynthetic(AssemblyNameReference name)
+        private static TypeDefinition EnsureStubType(ModuleDefinition stubMod, TypeReference tr, bool isEnum, object? sample)
         {
-            if (synthetic.TryGetValue(name.Name, out AssemblyDefinition? existing))
+            TypeDefinition? existing = stubMod.GetType(tr.FullName);
+            if (existing != null)
                 return existing;
-            var asm = AssemblyDefinition.CreateAssembly(
-                new AssemblyNameDefinition(name.Name, name.Version ?? new Version(1, 0, 0, 0)),
-                name.Name,
-                ModuleKind.Dll);
-            synthetic[name.Name] = asm;
-            return asm;
+
+            TypeReference baseType = isEnum
+                ? stubMod.ImportReference(typeof(Enum))
+                : (tr.IsValueType ? stubMod.ImportReference(typeof(ValueType)) : stubMod.TypeSystem.Object);
+
+            TypeAttributes attrs = tr.IsNested ? TypeAttributes.NestedPublic : TypeAttributes.Public;
+            if (isEnum || tr.IsValueType)
+                attrs |= TypeAttributes.Sealed;
+
+            var td = new TypeDefinition(tr.IsNested ? "" : tr.Namespace, tr.Name, attrs, baseType);
+            if (isEnum)
+            {
+                TypeReference underlying = sample switch
+                {
+                    byte => stubMod.TypeSystem.Byte,
+                    sbyte => stubMod.TypeSystem.SByte,
+                    short => stubMod.TypeSystem.Int16,
+                    ushort => stubMod.TypeSystem.UInt16,
+                    uint => stubMod.TypeSystem.UInt32,
+                    long => stubMod.TypeSystem.Int64,
+                    ulong => stubMod.TypeSystem.UInt64,
+                    _ => stubMod.TypeSystem.Int32,
+                };
+                td.Fields.Add(new FieldDefinition("value__", FieldAttributes.Public | FieldAttributes.SpecialName | FieldAttributes.RTSpecialName, underlying));
+            }
+
+            if (tr.IsNested && tr.DeclaringType != null)
+                EnsureStubType(stubMod, tr.DeclaringType, false, null).NestedTypes.Add(td);
+            else
+                stubMod.Types.Add(td);
+            return td;
         }
     }
 }
