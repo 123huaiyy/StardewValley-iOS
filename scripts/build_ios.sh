@@ -192,7 +192,8 @@ codesign --force --sign - "$APP_DIR/StardewValley" || true
 echo "=== otool -L StardewValley ==="
 otool -L "$APP_DIR/StardewValley"
 echo "=== key exports check ==="
-nm -gU "$APP_DIR/StardewValley" | grep -E ' _(main|SDL_main|mono_interp_redirect_method|mono_aot_module_System_Private_CoreLib_info|sv_overlay_attach_to_window)$'
+nm -gU "$APP_DIR/StardewValley" | grep -E ' _(main|SDL_main|mono_interp_redirect_method|mono_aot_module_System_Private_CoreLib_info|sv_overlay_attach_to_window)$' || true
+nm "$APP_DIR/StardewValley" | grep -E ' [Tt] _main$'
 echo "::endgroup::"
 
 # ---- 6. Assemble SVMono-dotnet-base (BCL + SMAPI 4.5.2 patched + SVMono) -----
@@ -208,13 +209,15 @@ cp "$MANAGED_OUT/Mono.Cecil.dll" "$MANAGED_OUT/Mono.Cecil.Rocks.dll" "$OUT/dotne
 SKIA_DLL="$(find "$WORK/skiasharp/lib" -name 'SkiaSharp.dll' | grep -E 'net6\.0|netstandard2\.0' | head -n 1)"
 cp "$SKIA_DLL" "$OUT/dotnet/SkiaSharp.dll"
 
-# Fetch official SMAPI 4.5.2 installer and extract unix bundle
+# Fetch official SMAPI 4.5.2 installer and extract macOS bundle
 curl -fsSL --retry 5 -o "$WORK/smapi.zip" \
     "https://github.com/Pathoschild/SMAPI/releases/download/$SMAPI_VERSION/SMAPI-$SMAPI_VERSION-installer.zip"
 mkdir -p "$WORK/smapi-inst" "$WORK/smapi-unix"
 unzip -q -o "$WORK/smapi.zip" -d "$WORK/smapi-inst"
-INSTALL_DAT="$(find "$WORK/smapi-inst" -path '*internal/unix/install.dat' | head -n 1)"
+INSTALL_DAT="$(find "$WORK/smapi-inst" -path '*internal/macOS/install.dat' | head -n 1)"
+[ -f "$INSTALL_DAT" ] || INSTALL_DAT="$(find "$WORK/smapi-inst" -path '*internal/linux/install.dat' | head -n 1)"
 [ -f "$INSTALL_DAT" ] || { echo "install.dat not found in SMAPI installer" >&2; exit 1; }
+echo "Using SMAPI payload: $INSTALL_DAT"
 unzip -q -o "$INSTALL_DAT" -d "$WORK/smapi-unix"
 
 # Copy smapi-internal deps (preserving our interpreter-patched 0Harmony.dll!)
