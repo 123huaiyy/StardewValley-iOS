@@ -458,6 +458,24 @@ static void refresh_drawable_size(SDL_Window *window) {
     SDL_GL_GetDrawableSize(window, &dw, &dh);
     if (dw <= 0 || dh <= 0)
         SDL_GetWindowSize(window, &dw, &dh);
+
+    // Before SDL_GL_CreateContext creates the HighDPI EAGL renderbuffer, SDL_GL_GetDrawableSize
+    // returns UIKit logical points (e.g. 956x440) instead of physical pixels (2868x1320).
+    // Keep physical nativeBounds pixel dimensions until a real GL context exists so MonoGame
+    // ClientBounds matches the backbuffer 1:1 from frame 0.
+    if (SDL_GL_GetCurrentContext() == NULL) {
+        @autoreleasepool {
+            CGRect nb = [UIScreen mainScreen].nativeBounds;
+            int sw = (int)llround(nb.size.width);
+            int sh = (int)llround(nb.size.height);
+            if (sh > sw) { int t = sw; sw = sh; sh = t; }
+            if (sw > dw || sh > dh) {
+                dw = sw;
+                dh = sh;
+            }
+        }
+    }
+
     if (dw > 0 && dh > 0) {
         // Ensure landscape width >= height if iOS briefly reports portrait dimensions during boot.
         if (dh > dw) {

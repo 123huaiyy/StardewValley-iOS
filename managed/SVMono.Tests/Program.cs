@@ -97,6 +97,10 @@ try
     object? driftRes = entryType.GetMethod("TestDriftedCall")!.Invoke(null, null);
     Assert(driftRes is int d && d == 42, $"Drifted game call adapted with default arg (got '{driftRes}')");
 
+    // 5f. Call rewritten iOS-unsafe Console.* (ReadLine/ForegroundColor/ResetColor) + Thread.SetApartmentState -> must not throw!
+    object? consoleRes = entryType.GetMethod("TestIosConsoleAndApt")!.Invoke(null, null);
+    Assert(consoleRes is string cs && cs == "ok", $"Rewritten Console/SetApartmentState executed safely (got '{consoleRes}')");
+
     // 6. Test Harmony 2.4.2 interpreter detour if 0Harmony is loaded
     Assembly? harmonyAsm = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "0Harmony");
     if (harmonyAsm == null)
@@ -225,6 +229,27 @@ static void CreateSyntheticBrokenModDll(string outPath, string fakeGamePath)
     il5.Emit(OpCodes.Call, oldCompute);
     il5.Emit(OpCodes.Ret);
     tester.Methods.Add(testDrift);
+
+    // 6. iOS-unsafe Console.ReadLine / Console.ForegroundColor / Console.ResetColor / Thread.SetApartmentState
+    var testConsole = new MethodDefinition("TestIosConsoleAndApt", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.String);
+    var il6 = testConsole.Body.GetILProcessor();
+    var cReadLine = mod.ImportReference(typeof(Console).GetMethod("ReadLine", Type.EmptyTypes)!);
+    var cGetFg = mod.ImportReference(typeof(Console).GetProperty("ForegroundColor")!.GetGetMethod()!);
+    var cSetFg = mod.ImportReference(typeof(Console).GetProperty("ForegroundColor")!.GetSetMethod()!);
+    var cReset = mod.ImportReference(typeof(Console).GetMethod("ResetColor", Type.EmptyTypes)!);
+    var tCur = mod.ImportReference(typeof(Thread).GetProperty("CurrentThread")!.GetGetMethod()!);
+    var tSetApt = mod.ImportReference(typeof(Thread).GetMethod("SetApartmentState", new[] { typeof(ApartmentState) })!);
+    il6.Emit(OpCodes.Call, cReadLine);
+    il6.Emit(OpCodes.Pop);
+    il6.Emit(OpCodes.Call, cGetFg);
+    il6.Emit(OpCodes.Call, cSetFg);
+    il6.Emit(OpCodes.Call, cReset);
+    il6.Emit(OpCodes.Call, tCur);
+    il6.Emit(OpCodes.Ldc_I4_0);
+    il6.Emit(OpCodes.Callvirt, tSetApt);
+    il6.Emit(OpCodes.Ldstr, "ok");
+    il6.Emit(OpCodes.Ret);
+    tester.Methods.Add(testConsole);
 
     asm.Write(outPath);
 }

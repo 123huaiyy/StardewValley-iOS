@@ -1,19 +1,23 @@
 import SwiftUI
 import UIKit
 
-/// Passthrough UIView that lets touches fall through to SDL2's EAGL view wherever no HUD control sits.
+/// Landscape-locked hosting controller for modal Mod Manager & NexusMods Workshop sheets.
+private final class SVLandscapeHostingController<Content: View>: UIHostingController<Content> {
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
+    override var prefersStatusBarHidden: Bool { true }
+}
+
+/// Passthrough UIView that routes touches inside registered SwiftUI HUD hit-rects to SwiftUI
+/// and lets every other touch fall cleanly through to SDL2's EAGL view (reliable across all iOS versions).
 final class SVPassthroughView: UIView {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard let hit = super.hitTest(point, with: event) else { return nil }
-        if hit === self { return nil }
-        // Ignore transparent SwiftUI hosting background views so game canvas receives touches.
-        if hit.backgroundColor == nil || hit.backgroundColor == .clear {
-            if let clsName = NSStringFromClass(type(of: hit)) as String?,
-               clsName.contains("UIHostingView") || clsName.contains("_UIHostingView") {
-                return nil
-            }
+        let winPt = convert(point, to: nil)
+        guard SVOverlayHost.shared.isPointInHud(winPt) else {
+            return nil
         }
-        return hit
+        let hit = super.hitTest(point, with: event)
+        return (hit === self) ? nil : hit
     }
 }
 
@@ -110,12 +114,28 @@ final class SVOverlayHost {
     private weak var hostWindow: UIWindow?
     private var overlayContainer: SVPassthroughView?
     private var hostingController: UIHostingController<SVRootOverlayView>?
+    private weak var presentedModManager: UIViewController?
     private var isPromptingText = false
+    private var hudHitRects: [String: CGRect] = [:]
+
+    func updateHudHitRects(_ rects: [String: CGRect]) {
+        hudHitRects = rects
+    }
+
+    func isPointInHud(_ windowPoint: CGPoint) -> Bool {
+        for rect in hudHitRects.values {
+            if !rect.isEmpty && rect.insetBy(dx: -6, dy: -6).contains(windowPoint) {
+                return true
+            }
+        }
+        return false
+    }
 
     func attach(to window: UIWindow) {
         DispatchQueue.main.async {
             self.hostWindow = window
             self.overlayContainer?.removeFromSuperview()
+            self.hudHitRects.removeAll()
 
             let container = SVPassthroughView(frame: window.bounds)
             container.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -139,7 +159,14 @@ final class SVOverlayHost {
 
     func openModManager() {
         DispatchQueue.main.async {
-            SVOverlayState.shared.isModManagerPresented = true
+            if let existing = self.presentedModManager, existing.presentingViewController != nil {
+                return
+            }
+            guard let presenter = self.topPresenter() else { return }
+            let modal = SVLandscapeHostingController(rootView: SVModManagerView(state: SVOverlayState.shared))
+            modal.modalPresentationStyle = .fullScreen
+            self.presentedModManager = modal
+            presenter.present(modal, animated: true)
         }
     }
 

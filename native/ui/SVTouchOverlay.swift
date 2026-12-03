@@ -1,5 +1,22 @@
 import SwiftUI
 
+private struct SVHudHitRectsKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+private extension View {
+    func svHudHitRegion(_ id: String) -> some View {
+        background(
+            GeometryReader { geo in
+                Color.clear.preference(key: SVHudHitRectsKey.self, value: [id: geo.frame(in: .global)])
+            }
+        )
+    }
+}
+
 struct SVRootOverlayView: View {
     @ObservedObject var state: SVOverlayState
     @State private var gearOffsetY: CGFloat = 0
@@ -18,8 +35,10 @@ struct SVRootOverlayView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             if state.showModHotkeys {
                                 SVModHotkeyStrip()
+                                    .svHudHitRegion("hotkeys")
                             }
                             SVVirtualJoystick(diameter: 118 * state.hudScale)
+                                .svHudHitRegion("joystick")
                         }
                         .padding(.leading, 18)
                         .padding(.bottom, 14)
@@ -27,6 +46,7 @@ struct SVRootOverlayView: View {
                         Spacer()
 
                         SVActionCluster(scale: state.hudScale)
+                            .svHudHitRegion("actions")
                             .padding(.trailing, 18)
                             .padding(.bottom, 14)
                     }
@@ -38,6 +58,7 @@ struct SVRootOverlayView: View {
                     Spacer()
                     HStack {
                         SVModHotkeyStrip()
+                            .svHudHitRegion("hotkeys")
                             .padding(.leading, 18)
                             .padding(.bottom, 14)
                         Spacer()
@@ -72,7 +93,7 @@ struct SVRootOverlayView: View {
                     }
 
                     Button {
-                        state.isModManagerPresented = true
+                        SVOverlayHost.shared.openModManager()
                     } label: {
                         ZStack {
                             Circle()
@@ -95,6 +116,7 @@ struct SVRootOverlayView: View {
                     .opacity(state.isHudHidden ? 0.45 : 0.92)
                 }
                 .offset(y: gearOffsetY)
+                .svHudHitRegion("gear")
                 .gesture(
                     DragGesture(minimumDistance: 6)
                         .onChanged { val in
@@ -120,8 +142,8 @@ struct SVRootOverlayView: View {
                 .allowsHitTesting(false)
             }
         }
-        .sheet(isPresented: $state.isModManagerPresented) {
-            SVModManagerView(state: state)
+        .onPreferenceChange(SVHudHitRectsKey.self) { rects in
+            SVOverlayHost.shared.updateHudHitRects(rects)
         }
     }
 }

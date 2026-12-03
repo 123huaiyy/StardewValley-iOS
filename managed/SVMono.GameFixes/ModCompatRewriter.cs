@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 1;
+    public const int EngineVersion = 2;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -395,10 +395,29 @@ public static class ModCompatRewriter
                             replacement = FindMethod(desktopType, "SetClipboardText", 1);
                             actionNote = "TextCopy 剪贴板写入已桥接至 iOS UIPasteboard";
                         }
-                        else if (decl == "System.Console" && mr.Name == "set_Title" && mr.Parameters.Count == 1)
+                        else if (decl == "System.Console")
                         {
-                            replacement = FindMethod(desktopType, "NoOpSetConsoleTitle", 1);
-                            actionNote = "Console.Title 设置已自动忽略";
+                            replacement = mr.Name switch
+                            {
+                                "set_Title" when mr.Parameters.Count == 1 => FindMethod(desktopType, "NoOpSetConsoleTitle", 1),
+                                "get_WindowWidth" or "get_BufferWidth" when mr.Parameters.Count == 0 => FindMethod(desktopType, "SafeGetConsoleWindowWidth", 0),
+                                "get_WindowHeight" or "get_BufferHeight" when mr.Parameters.Count == 0 => FindMethod(desktopType, "SafeGetConsoleWindowHeight", 0),
+                                "ReadLine" when mr.Parameters.Count == 0 => FindMethod(desktopType, "SafeReadLine", 0),
+                                "ReadKey" when mr.Parameters.Count == 0 => FindMethod(desktopType, "SafeReadKey0", 0),
+                                "ReadKey" when mr.Parameters.Count == 1 => FindMethod(desktopType, "SafeReadKey", 1),
+                                "get_ForegroundColor" or "get_BackgroundColor" when mr.Parameters.Count == 0 => FindMethod(desktopType, "SafeGetConsoleColor", 0),
+                                "set_ForegroundColor" or "set_BackgroundColor" when mr.Parameters.Count == 1 => FindMethod(desktopType, "NoOpSetConsoleColor", 1),
+                                "ResetColor" or "Clear" or "Beep" when mr.Parameters.Count == 0 => FindMethod(desktopType, "NoOpResetConsoleColor", 0),
+                                "set_CursorVisible" when mr.Parameters.Count == 1 => FindMethod(desktopType, "NoOpBool", 1),
+                                _ => null,
+                            };
+                            if (replacement != null)
+                                actionNote = "System.Console 桌面终端 API 已替换为 iOS 安全垫片";
+                        }
+                        else if (decl == "System.Threading.Thread" && mr.Name == "SetApartmentState" && mr.Parameters.Count == 1)
+                        {
+                            replacement = FindMethod(desktopType, "NoOpSetApartmentState", 2);
+                            actionNote = "Thread.SetApartmentState 已替换为 iOS 安全空桩";
                         }
                         else if (decl == "System.Reflection.Assembly" && mr.Name == "LoadFrom" && mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
                         {

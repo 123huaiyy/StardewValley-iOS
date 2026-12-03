@@ -380,5 +380,14 @@ public static class CompatDesktopStubs
 
     public static void NoOpSetConsoleTitle(string? _) { }
     public static int SafeGetConsoleWindowWidth() => 120;
+    public static int SafeGetConsoleWindowHeight() => 40;
+    public static string? SafeReadLine() => null;
+    public static ConsoleKeyInfo SafeReadKey0() => new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
     public static ConsoleKeyInfo SafeReadKey(bool _ = false) => new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+    public static ConsoleColor SafeGetConsoleColor() => ConsoleColor.Gray;
+    public static void NoOpSetConsoleColor(ConsoleColor _) { }
+    public static void NoOpResetConsoleColor() { }
+    public static void NoOpVoid() { }
+    public static void NoOpBool(bool _) { }
+    public static void NoOpSetApartmentState(Thread? _, ApartmentState __) { }
 }

@@ -47,10 +47,18 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
         }
     }
 
-    // 2. Replace Console.set_Title, Console.get_WindowWidth, Console.ReadKey everywhere
+    // 2. Replace ALL iOS-unsupported System.Console.* calls across StardewModdingAPI.dll
+    //    (ReadLine / ReadKey / ForegroundColor / BackgroundColor / ResetColor / Title / WindowWidth / Clear / Beep)
     MethodReference noopTitle = mod.ImportReference(RequireMethod(desktopType, "NoOpSetConsoleTitle", 1));
     MethodReference safeWidth = mod.ImportReference(RequireMethod(desktopType, "SafeGetConsoleWindowWidth", 0));
-    MethodReference safeReadKey = mod.ImportReference(RequireMethod(desktopType, "SafeReadKey", 1));
+    MethodReference safeHeight = mod.ImportReference(RequireMethod(desktopType, "SafeGetConsoleWindowHeight", 0));
+    MethodReference safeReadLine = mod.ImportReference(RequireMethod(desktopType, "SafeReadLine", 0));
+    MethodReference safeReadKey0 = mod.ImportReference(RequireMethod(desktopType, "SafeReadKey0", 0));
+    MethodReference safeReadKey1 = mod.ImportReference(RequireMethod(desktopType, "SafeReadKey", 1));
+    MethodReference safeGetColor = mod.ImportReference(RequireMethod(desktopType, "SafeGetConsoleColor", 0));
+    MethodReference noopSetColor = mod.ImportReference(RequireMethod(desktopType, "NoOpSetConsoleColor", 1));
+    MethodReference noopResetColor = mod.ImportReference(RequireMethod(desktopType, "NoOpResetConsoleColor", 0));
+    MethodReference noopBool = mod.ImportReference(RequireMethod(desktopType, "NoOpBool", 1));
     int consoleEdits = 0;
 
     foreach (TypeDefinition t in AllTypes(mod))
@@ -68,32 +76,26 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
                 if (mr.DeclaringType?.FullName != "System.Console")
                     continue;
 
-                if (mr.Name == "set_Title" && mr.Parameters.Count == 1)
+                MethodReference? target = mr.Name switch
+                {
+                    "set_Title" when mr.Parameters.Count == 1 => noopTitle,
+                    "get_WindowWidth" or "get_BufferWidth" when mr.Parameters.Count == 0 => safeWidth,
+                    "get_WindowHeight" or "get_BufferHeight" when mr.Parameters.Count == 0 => safeHeight,
+                    "ReadLine" when mr.Parameters.Count == 0 => safeReadLine,
+                    "ReadKey" when mr.Parameters.Count == 0 => safeReadKey0,
+                    "ReadKey" when mr.Parameters.Count == 1 => safeReadKey1,
+                    "get_ForegroundColor" or "get_BackgroundColor" when mr.Parameters.Count == 0 => safeGetColor,
+                    "set_ForegroundColor" or "set_BackgroundColor" when mr.Parameters.Count == 1 => noopSetColor,
+                    "ResetColor" or "Clear" or "Beep" when mr.Parameters.Count == 0 => noopResetColor,
+                    "set_CursorVisible" when mr.Parameters.Count == 1 => noopBool,
+                    _ => null,
+                };
+                if (target != null)
                 {
                     ins.OpCode = OpCodes.Call;
-                    ins.Operand = noopTitle;
+                    ins.Operand = target;
                     consoleEdits++;
                     touched = true;
-                }
-                else if (mr.Name == "get_WindowWidth" && mr.Parameters.Count == 0)
-                {
-                    ins.OpCode = OpCodes.Call;
-                    ins.Operand = safeWidth;
-                    consoleEdits++;
-                    touched = true;
-                }
-                else if (mr.Name == "ReadKey")
-                {
-                    if (!touched) { m.Body.SimplifyMacros(); touched = true; }
-                    if (mr.Parameters.Count == 0)
-                    {
-                        ILProcessor il = m.Body.GetILProcessor();
-                        il.InsertBefore(ins, il.Create(OpCodes.Ldc_I4_0));
-                        i++;
-                    }
-                    ins.OpCode = OpCodes.Call;
-                    ins.Operand = safeReadKey;
-                    consoleEdits++;
                 }
             }
             if (touched) m.Body.OptimizeMacros();
@@ -101,17 +103,28 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
     }
     Console.WriteLine($"  Console iOS guards: {consoleEdits} call sites");
 
-    // 3. Bypass Program.AssertDepsJson and Program.PressAnyKeyToExit
+    // 3. Bypass Program.AssertDepsJson, Program.PressAnyKeyToExit, and LogManager.RunConsoleInputLoop / PressAnyKeyToExit
     TypeDefinition? progType = mod.GetType("StardewModdingAPI.Program");
     if (progType != null)
     {
         foreach (string methodName in new[] { "AssertDepsJson", "PressAnyKeyToExit" })
         {
-            MethodDefinition? m = progType.Methods.FirstOrDefault(x => x.Name == methodName);
-            if (m != null && m.HasBody)
+            foreach (MethodDefinition m in progType.Methods.Where(x => x.Name == methodName && x.HasBody))
             {
                 MakeVoidNoOp(m);
-                Console.WriteLine($"  Neutralized StardewModdingAPI.Program::{methodName}");
+                Console.WriteLine($"  Neutralized StardewModdingAPI.Program::{methodName}({m.Parameters.Count})");
+            }
+        }
+    }
+    TypeDefinition? logMgrType = mod.GetType("StardewModdingAPI.Framework.Logging.LogManager");
+    if (logMgrType != null)
+    {
+        foreach (string methodName in new[] { "RunConsoleInputLoop", "PressAnyKeyToExit" })
+        {
+            foreach (MethodDefinition m in logMgrType.Methods.Where(x => x.Name == methodName && x.HasBody))
+            {
+                MakeVoidNoOp(m);
+                Console.WriteLine($"  Neutralized LogManager::{methodName}({m.Parameters.Count})");
             }
         }
     }
@@ -399,26 +412,29 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             Console.WriteLine("  Stardew Valley.dll: Program.get_sdk() -> NullSDKHelper");
         }
 
-        // Program.GetAppDataFolder -> Documents/StardewValley/...
-        MethodDefinition? getAppData = prog.Methods.FirstOrDefault(m => m.Name == "GetAppDataFolder");
-        if (getAppData != null && getAppData.HasBody)
+        // Program.GetAppDataFolder & GetLocalAppDataFolder -> Documents/StardewValley/...
+        MethodReference getDocs = mod.ImportReference(RequireMethod(fixes.MainModule.GetType("SVMono.GameFixes.ModControlStore")!, "get_DocumentsDir", 0));
+        foreach (string folderMethod in new[] { "GetAppDataFolder", "GetLocalAppDataFolder" })
         {
-            MethodReference getDocs = mod.ImportReference(RequireMethod(fixes.MainModule.GetType("SVMono.GameFixes.ModControlStore")!, "get_DocumentsDir", 0));
-            getAppData.Body.SimplifyMacros();
-            ILProcessor il = getAppData.Body.GetILProcessor();
-            foreach (Instruction ins in getAppData.Body.Instructions.ToList())
+            MethodDefinition? gm = prog.Methods.FirstOrDefault(m => m.Name == folderMethod);
+            if (gm != null && gm.HasBody)
             {
-                if (ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr
-                    && mr.DeclaringType?.FullName == "System.Environment"
-                    && mr.Name == "GetFolderPath")
+                gm.Body.SimplifyMacros();
+                ILProcessor il = gm.Body.GetILProcessor();
+                foreach (Instruction ins in gm.Body.Instructions.ToList())
                 {
-                    il.InsertBefore(ins, il.Create(OpCodes.Pop));
-                    ins.Operand = getDocs;
-                    Console.WriteLine("  Stardew Valley.dll: Program.GetAppDataFolder -> DocumentsDir");
-                    break;
+                    if (ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr
+                        && mr.DeclaringType?.FullName == "System.Environment"
+                        && mr.Name == "GetFolderPath")
+                    {
+                        il.InsertBefore(ins, il.Create(OpCodes.Pop));
+                        ins.Operand = getDocs;
+                        Console.WriteLine($"  Stardew Valley.dll: Program.{folderMethod} -> DocumentsDir");
+                        break;
+                    }
                 }
+                gm.Body.OptimizeMacros();
             }
-            getAppData.Body.OptimizeMacros();
         }
 
         // KeyboardInput.Initialize -> safe no-op (prevents Imm32/user32 hook on iOS)
@@ -474,6 +490,56 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
                 il.Emit(OpCodes.Ret);
                 Console.WriteLine("  Stardew Valley.dll: DesktopClipboard.SetText -> UIPasteboard");
             }
+        }
+
+        // Guard Thread.SetApartmentState (KeyboardDispatcher Ctrl+V) & Process.Start (BrowseScreenshots/LinkCreditsBlock) on iOS
+        if (compatStubs != null)
+        {
+            MethodReference noopApt = mod.ImportReference(RequireMethod(compatStubs, "NoOpSetApartmentState", 2));
+            MethodReference safeProc1Str = mod.ImportReference(compatStubs.Methods.First(m => m.Name == "SafeProcessStart" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.String"));
+            MethodReference safeProc2Str = mod.ImportReference(compatStubs.Methods.First(m => m.Name == "SafeProcessStart" && m.Parameters.Count == 2));
+            MethodReference safeProcPsi = mod.ImportReference(compatStubs.Methods.First(m => m.Name == "SafeProcessStart" && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.FullName == "System.Diagnostics.ProcessStartInfo"));
+            int iosGuardEdits = 0;
+            foreach (TypeDefinition t in AllTypes(mod))
+            {
+                foreach (MethodDefinition m in t.Methods)
+                {
+                    if (!m.HasBody) continue;
+                    foreach (Instruction ins in m.Body.Instructions)
+                    {
+                        if ((ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) || ins.Operand is not MethodReference mr)
+                            continue;
+                        if (mr.DeclaringType?.FullName == "System.Threading.Thread" && mr.Name == "SetApartmentState" && mr.Parameters.Count == 1)
+                        {
+                            ins.OpCode = OpCodes.Call;
+                            ins.Operand = noopApt;
+                            iosGuardEdits++;
+                        }
+                        else if (mr.DeclaringType?.FullName == "System.Diagnostics.Process" && mr.Name == "Start")
+                        {
+                            if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
+                            {
+                                ins.OpCode = OpCodes.Call;
+                                ins.Operand = safeProc1Str;
+                                iosGuardEdits++;
+                            }
+                            else if (mr.Parameters.Count == 2 && mr.Parameters[0].ParameterType.FullName == "System.String" && mr.Parameters[1].ParameterType.FullName == "System.String")
+                            {
+                                ins.OpCode = OpCodes.Call;
+                                ins.Operand = safeProc2Str;
+                                iosGuardEdits++;
+                            }
+                            else if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.Diagnostics.ProcessStartInfo")
+                            {
+                                ins.OpCode = OpCodes.Call;
+                                ins.Operand = safeProcPsi;
+                                iosGuardEdits++;
+                            }
+                        }
+                    }
+                }
+            }
+            Console.WriteLine($"  Stardew Valley.dll: iOS guards (SetApartmentState + Process.Start): {iosGuardEdits} call sites");
         }
 
         resolver.SynthesizeMissing(mod);
