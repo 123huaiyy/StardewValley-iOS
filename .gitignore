@@ -1,0 +1,11 @@
+work/
+out/
+dist/
+bin/
+obj/
+*.ipa
+*.zip
+*.tar.gz
+*.apk
+.vs/
+.DS_Store

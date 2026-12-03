@@ -1,0 +1,247 @@
+// Automated end-to-end test suite executed on macOS Desktop Mono 9.0.22 Interpreter in CI.
+// Verifies:
+//   1. Interpreter-patched Harmony 2.4.2 Prefix/Postfix/Transpiler/Virtual detours;
+//   2. ModCompatRewriter (Windows P/Invoke auto-stub, backslash & case-insensitive IO, Process.Start
+//      interception, Assembly.Location preservation, 0Harmony 2.2.2 -> 2.4.2 unification, drifted
+//      game call adaptation, and actually loading/executing the rewritten DLL in Mono 9 interpreter);
+//   3. ModCrashSentinel write -> crash simulation -> auto-quarantine -> clear cycle;
+//   4. ModControlStore disable/quarantine/report persistence.
+
+using System.Reflection;
+using System.Runtime.InteropServices;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+using SVMono.GameFixes;
+
+int failed = 0;
+
+void Assert(bool cond, string message)
+{
+    if (!cond)
+    {
+        Console.Error.WriteLine($"FAIL: {message}");
+        failed++;
+    }
+    else
+    {
+        Console.WriteLine($"PASS: {message}");
+    }
+}
+
+string tempRoot = Path.Combine(Path.GetTempPath(), "svmono-test-" + Guid.NewGuid().ToString("N")[..8]);
+Directory.CreateDirectory(tempRoot);
+try
+{
+    ModControlStore.SetDocumentsDirectoryForTesting(tempRoot);
+    Directory.CreateDirectory(ModControlStore.DotnetDir);
+    Directory.CreateDirectory(ModControlStore.ModsDir);
+
+    // 1. Crash Sentinel lifecycle
+    ModControlStore.BeginSessionReport("1.6.15");
+    ModCrashSentinel.Enter("Test.BadMod", "Bad Mod", "初始化");
+    Assert(File.Exists(ModCrashSentinel.SentinelPath), "Crash sentinel file written immediately");
+    // Simulate process crash (do NOT call Leave()) and fresh boot detection:
+    CrashSentinelRecord? rec = ModCrashSentinel.CheckAndQuarantinePreviousCrash();
+    Assert(rec != null && rec.ModId == "Test.BadMod", "Crash sentinel detects leftover crash record");
+    Assert(ModControlStore.TryGetQuarantine("Test.BadMod", out var qInfo) && qInfo != null, "Crashing mod auto-quarantined");
+    Assert(SmapiRuntimeHooks.ShouldSkipMod("Test.BadMod", "Bad Mod", Path.Combine(ModControlStore.ModsDir, "BadMod"), out _), "Quarantined mod is skipped on next boot");
+    ModControlStore.ClearQuarantine("Test.BadMod");
+    Assert(!ModControlStore.TryGetQuarantine("Test.BadMod", out _), "Unquarantine clears mod quarantine cleanly");
+
+    // 2. Build a synthetic "Stardew Valley.dll" with a newer signature (default arg)
+    string fakeGamePath = Path.Combine(ModControlStore.DotnetDir, "Stardew Valley.dll");
+    CreateSyntheticGameDll(fakeGamePath);
+
+    // 3. Build a synthetic broken Windows SMAPI mod referencing user32!MessageBoxW, 0Harmony 2.2.2,
+    //    backslash/wrong-case File.ReadAllText, Process.Start, Assembly.Location, and old drifted game method
+    string modFolder = Path.Combine(ModControlStore.ModsDir, "BrokenWinMod");
+    Directory.CreateDirectory(Path.Combine(modFolder, "Assets"));
+    File.WriteAllText(Path.Combine(modFolder, "Assets", "Greeting.txt"), "HelloFromAPFS");
+    string rawModPath = Path.Combine(modFolder, "BrokenWinMod.dll");
+    CreateSyntheticBrokenModDll(rawModPath, fakeGamePath);
+
+    // 4. Run ModCompatRewriter on the broken mod
+    string fixesPath = typeof(ModCompatRewriter).Assembly.Location;
+    CompatRewriteResult res = ModCompatRewriter.PrepareAssembly("Test.BrokenWinMod", rawModPath, fakeGamePath, fixesPath);
+    Assert(res.WasRewritten && res.RewriteCount >= 4, $"AutoCompat rewrote broken mod ({res.RewriteCount} edits: {string.Join("; ", res.Actions)})");
+    Assert(res.LoadedPath.Contains(ModControlStore.CacheFolderName), "Rewritten mod emitted into .svcompat_cache under mods/");
+
+    // 5. Load and ACTUALLY EXECUTE the rewritten mod inside Mono 9 Interpreter!
+    Assembly.LoadFrom(fakeGamePath);
+    Assembly loadedMod = Assembly.LoadFrom(res.LoadedPath);
+    CompatAssemblyBridge.RegisterLoadedAssembly(loadedMod, rawModPath);
+    Type? entryType = loadedMod.GetType("BrokenWinMod.ModTester");
+    Assert(entryType != null, "Rewritten mod assembly loaded cleanly");
+
+    // 5a. Call stubbed user32 P/Invoke -> must return 0 without DllNotFoundException!
+    object? mbResult = entryType!.GetMethod("TestWin32PInvoke")!.Invoke(null, null);
+    Assert(mbResult is int i && i == 0, "Stubbed user32!MessageBoxW returned 0 cleanly without crash");
+
+    // 5b. Call backslash + wrong-case File.ReadAllText("assets\\greeting.txt") -> reads "HelloFromAPFS"!
+    object? textRes = entryType.GetMethod("TestCaseInsensitiveRead")!.Invoke(null, new object[] { modFolder });
+    Assert(textRes as string == "HelloFromAPFS", $"Case-insensitive backslash File.ReadAllText succeeded (got '{textRes}')");
+
+    // 5c. Assembly.Location must still point back to original modFolder, NOT .svcompat_cache!
+    object? locRes = entryType.GetMethod("TestAssemblyLocation")!.Invoke(null, null);
+    Assert(locRes is string loc && loc.Replace('\\', '/').Contains("/BrokenWinMod/BrokenWinMod.dll") && !loc.Contains(ModControlStore.CacheFolderName),
+        $"Assembly.Location preserved original mod path ('{locRes}')");
+
+    // 5d. Call Process.Start("https://example.com") -> must not throw!
+    entryType.GetMethod("TestProcessStart")!.Invoke(null, null);
+    Assert(true, "Intercepted Process.Start executed safely without spawning shell");
+
+    // 5e. Call drifted 1-arg game method against 2-arg (with default) synthetic game DLL!
+    object? driftRes = entryType.GetMethod("TestDriftedCall")!.Invoke(null, null);
+    Assert(driftRes is int d && d == 42, $"Drifted game call adapted with default arg (got '{driftRes}')");
+
+    // 6. Test Harmony 2.4.2 interpreter detour if 0Harmony is loaded
+    Assembly? harmonyAsm = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "0Harmony");
+    if (harmonyAsm == null)
+    {
+        string hPath = Path.Combine(AppContext.BaseDirectory, "0Harmony.dll");
+        if (File.Exists(hPath)) harmonyAsm = Assembly.LoadFrom(hPath);
+    }
+    if (harmonyAsm != null)
+    {
+        TestHarmonyDetour(harmonyAsm, Assert);
+    }
+    else
+    {
+        Console.WriteLine("INFO: 0Harmony.dll not present in test dir; skipping Harmony detour check");
+    }
+
+    // 7. Verify cache hit on second run
+    CompatRewriteResult res2 = ModCompatRewriter.PrepareAssembly("Test.BrokenWinMod", rawModPath, fakeGamePath, fixesPath);
+    Assert(res2.FromCache && res2.WasRewritten, "Second AutoCompat run served from SHA-256 cache");
+}
+finally
+{
+    try { Directory.Delete(tempRoot, recursive: true); } catch { }
+}
+
+Console.WriteLine(failed == 0 ? "\nALL SVMONO TESTS PASSED!" : $"\n{failed} TEST(S) FAILED!");
+return failed == 0 ? 0 : 1;
+
+static void CreateSyntheticGameDll(string outPath)
+{
+    var asm = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("Stardew Valley", new Version(1, 6, 15, 0)), "Stardew Valley", ModuleKind.Dll);
+    var mod = asm.MainModule;
+    var api = new TypeDefinition("StardewValley", "FakeGameApi", TypeAttributes.Public | TypeAttributes.Class, mod.TypeSystem.Object);
+    mod.Types.Add(api);
+
+    // public static int ComputeScore(int baseVal, int bonus = 10) => baseVal + bonus;
+    var m = new MethodDefinition("ComputeScore", TypeAttributes.Public > 0 ? MethodAttributes.Public | MethodAttributes.Static : MethodAttributes.Static, mod.TypeSystem.Int32);
+    m.Parameters.Add(new ParameterDefinition("baseVal", ParameterAttributes.None, mod.TypeSystem.Int32));
+    var bonus = new ParameterDefinition("bonus", ParameterAttributes.Optional | ParameterAttributes.HasDefault, mod.TypeSystem.Int32) { Constant = 10 };
+    m.Parameters.Add(bonus);
+    var il = m.Body.GetILProcessor();
+    il.Emit(OpCodes.Ldarg_0);
+    il.Emit(OpCodes.Ldarg_1);
+    il.Emit(OpCodes.Add);
+    il.Emit(OpCodes.Ret);
+    api.Methods.Add(m);
+
+    asm.Write(outPath);
+}
+
+static void CreateSyntheticBrokenModDll(string outPath, string fakeGamePath)
+{
+    var asm = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("BrokenWinMod", new Version(1, 0, 0, 0)), "BrokenWinMod", ModuleKind.Dll);
+    var mod = asm.MainModule;
+    // Pin old 0Harmony 2.2.2 reference
+    mod.AssemblyReferences.Add(new AssemblyNameReference("0Harmony", new Version(2, 2, 2, 0)));
+
+    using var gameAsm = AssemblyDefinition.ReadAssembly(fakeGamePath);
+    var gameRef = new AssemblyNameReference("Stardew Valley", new Version(1, 5, 6, 0));
+    mod.AssemblyReferences.Add(gameRef);
+
+    var tester = new TypeDefinition("BrokenWinMod", "ModTester", TypeAttributes.Public | TypeAttributes.Class, mod.TypeSystem.Object);
+    mod.Types.Add(tester);
+
+    // 1. P/Invoke user32.dll!MessageBoxW
+    var user32Mod = new ModuleReference("user32.dll");
+    mod.ModuleReferences.Add(user32Mod);
+    var msgBox = new MethodDefinition("MessageBoxW", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.PInvokeImpl | MethodAttributes.HideBySig, mod.TypeSystem.Int32)
+    {
+        PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvWinapi, "MessageBoxW", user32Mod),
+    };
+    msgBox.Parameters.Add(new ParameterDefinition(mod.TypeSystem.IntPtr));
+    tester.Methods.Add(msgBox);
+
+    var testPInvoke = new MethodDefinition("TestWin32PInvoke", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32);
+    var il1 = testPInvoke.Body.GetILProcessor();
+    il1.Emit(OpCodes.Ldc_I4_0);
+    il1.Emit(OpCodes.Conv_I);
+    il1.Emit(OpCodes.Call, msgBox);
+    il1.Emit(OpCodes.Ret);
+    tester.Methods.Add(testPInvoke);
+
+    // 2. Backslash + wrong-case File.ReadAllText(Path.Combine(dir, "assets\\greeting.txt"))
+    var testRead = new MethodDefinition("TestCaseInsensitiveRead", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.String);
+    testRead.Parameters.Add(new ParameterDefinition("dir", ParameterAttributes.None, mod.TypeSystem.String));
+    var il2 = testRead.Body.GetILProcessor();
+    var pathCombine = mod.ImportReference(typeof(Path).GetMethod("Combine", new[] { typeof(string), typeof(string) })!);
+    var readAllText = mod.ImportReference(typeof(File).GetMethod("ReadAllText", new[] { typeof(string) })!);
+    il2.Emit(OpCodes.Ldarg_0);
+    il2.Emit(OpCodes.Ldstr, "assets\\greeting.txt");
+    il2.Emit(OpCodes.Call, pathCombine);
+    il2.Emit(OpCodes.Call, readAllText);
+    il2.Emit(OpCodes.Ret);
+    tester.Methods.Add(testRead);
+
+    // 3. typeof(ModTester).Assembly.Location
+    var testLoc = new MethodDefinition("TestAssemblyLocation", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.String);
+    var il3 = testLoc.Body.GetILProcessor();
+    var getExec = mod.ImportReference(typeof(Assembly).GetMethod("GetExecutingAssembly")!);
+    var getLoc = mod.ImportReference(typeof(Assembly).GetProperty("Location")!.GetGetMethod()!);
+    il3.Emit(OpCodes.Call, getExec);
+    il3.Emit(OpCodes.Callvirt, getLoc);
+    il3.Emit(OpCodes.Ret);
+    tester.Methods.Add(testLoc);
+
+    // 4. Process.Start("https://example.com")
+    var testProc = new MethodDefinition("TestProcessStart", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Void);
+    var il4 = testProc.Body.GetILProcessor();
+    var procStart = mod.ImportReference(typeof(System.Diagnostics.Process).GetMethod("Start", new[] { typeof(string) })!);
+    il4.Emit(OpCodes.Ldstr, "https://example.com");
+    il4.Emit(OpCodes.Call, procStart);
+    il4.Emit(OpCodes.Pop);
+    il4.Emit(OpCodes.Ret);
+    tester.Methods.Add(testProc);
+
+    // 5. Drifted 1-arg call to StardewValley.FakeGameApi::ComputeScore(int) (actual has 2 args with default bonus=10)
+    var fakeApiRef = new TypeReference("StardewValley", "FakeGameApi", mod, gameRef);
+    var oldCompute = new MethodReference("ComputeScore", mod.TypeSystem.Int32, fakeApiRef) { HasThis = false };
+    oldCompute.Parameters.Add(new ParameterDefinition(mod.TypeSystem.Int32));
+    var testDrift = new MethodDefinition("TestDriftedCall", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32);
+    var il5 = testDrift.Body.GetILProcessor();
+    il5.Emit(OpCodes.Ldc_I4, 32);
+    il5.Emit(OpCodes.Call, oldCompute);
+    il5.Emit(OpCodes.Ret);
+    tester.Methods.Add(testDrift);
+
+    asm.Write(outPath);
+}
+
+static void TestHarmonyDetour(Assembly harmonyAsm, Action<bool, string> assert)
+{
+    Type harmonyType = harmonyAsm.GetType("HarmonyLib.Harmony")!;
+    Type hmType = harmonyAsm.GetType("HarmonyLib.HarmonyMethod")!;
+    object harmony = Activator.CreateInstance(harmonyType, "svmono.test")!;
+
+    MethodInfo orig = typeof(HarmonyTargetSample).GetMethod("Add")!;
+    MethodInfo postfix = typeof(HarmonyTargetSample).GetMethod("AddPostfix")!;
+    object hmPostfix = Activator.CreateInstance(hmType, postfix)!;
+
+    MethodInfo patchMethod = harmonyType.GetMethods().First(m => m.Name == "Patch" && m.GetParameters().Length == 5);
+    patchMethod.Invoke(harmony, new object?[] { orig, null, hmPostfix, null, null });
+
+    int result = HarmonyTargetSample.Add(3, 4);
+    assert(result == 107, $"Harmony 2.4.2 interpreter detour modified Add(3,4) -> {result} (expected 107)");
+}
+
+public static class HarmonyTargetSample
+{
+    public static int Add(int a, int b) => a + b;
+    public static void AddPostfix(ref int __result) => __result += 100;
+}

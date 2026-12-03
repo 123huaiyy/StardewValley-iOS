@@ -1,0 +1,459 @@
+// Build-time & local-packaging Mono.Cecil patcher for Stardew Valley 1.6.15 + SMAPI 4.5.2 on iOS.
+// Usage:
+//   SVMono.SmapiPatcher patch-smapi <StardewModdingAPI.dll> <SVMono.GameFixes.dll> <output.dll>
+//   SVMono.SmapiPatcher patch-game  <pcGameDir> <SVMono.GameFixes.dll> <outDir>
+
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+using Mono.Cecil.Rocks;
+
+if (args.Length == 4 && args[0] == "patch-smapi")
+{
+    return PatchSmapi(args[1], args[2], args[3]);
+}
+if (args.Length == 4 && args[0] == "patch-game")
+{
+    return PatchGame(args[1], args[2], args[3]);
+}
+
+Console.Error.WriteLine("Usage:");
+Console.Error.WriteLine("  SVMono.SmapiPatcher patch-smapi <StardewModdingAPI.dll> <SVMono.GameFixes.dll> <output.dll>");
+Console.Error.WriteLine("  SVMono.SmapiPatcher patch-game  <pcGameDir> <SVMono.GameFixes.dll> <outDir>");
+return 2;
+
+static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
+{
+    using var resolver = new TolerantResolver();
+    AddDir(resolver, Path.GetDirectoryName(Path.GetFullPath(smapiPath)));
+    AddDir(resolver, Path.Combine(Path.GetDirectoryName(Path.GetFullPath(smapiPath))!, "smapi-internal"));
+    AddDir(resolver, Path.GetDirectoryName(Path.GetFullPath(fixesPath)));
+
+    using var smapi = AssemblyDefinition.ReadAssembly(smapiPath, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+    using var fixes = AssemblyDefinition.ReadAssembly(fixesPath, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+    ModuleDefinition mod = smapi.MainModule;
+
+    TypeDefinition hooksType = fixes.MainModule.GetType("SVMono.GameFixes.SmapiRuntimeHooks")
+        ?? throw new InvalidOperationException("SmapiRuntimeHooks not found");
+    TypeDefinition desktopType = fixes.MainModule.GetType("SVMono.GameFixes.CompatDesktopStubs")
+        ?? throw new InvalidOperationException("CompatDesktopStubs not found");
+    TypeDefinition touchType = fixes.MainModule.GetType("SVMono.GameFixes.MobileTouchController")
+        ?? throw new InvalidOperationException("MobileTouchController not found");
+
+    // 1. Unify 0Harmony assembly reference to interpreter-patched 2.4.2.0
+    foreach (AssemblyNameReference ar in mod.AssemblyReferences)
+    {
+        if (string.Equals(ar.Name, "0Harmony", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine($"  0Harmony ref: {ar.Version} -> 2.4.2.0");
+            ar.Version = new Version(2, 4, 2, 0);
+        }
+    }
+
+    // 2. Replace Console.set_Title, Console.get_WindowWidth, Console.ReadKey everywhere
+    MethodReference noopTitle = mod.ImportReference(RequireMethod(desktopType, "NoOpSetConsoleTitle", 1));
+    MethodReference safeWidth = mod.ImportReference(RequireMethod(desktopType, "SafeGetConsoleWindowWidth", 0));
+    MethodReference safeReadKey = mod.ImportReference(RequireMethod(desktopType, "SafeReadKey", 1));
+    int consoleEdits = 0;
+
+    foreach (TypeDefinition t in AllTypes(mod))
+    {
+        foreach (MethodDefinition m in t.Methods)
+        {
+            if (!m.HasBody) continue;
+            bool touched = false;
+            var instrs = m.Body.Instructions;
+            for (int i = 0; i < instrs.Count; i++)
+            {
+                Instruction ins = instrs[i];
+                if ((ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) || ins.Operand is not MethodReference mr)
+                    continue;
+                if (mr.DeclaringType?.FullName != "System.Console")
+                    continue;
+
+                if (mr.Name == "set_Title" && mr.Parameters.Count == 1)
+                {
+                    ins.OpCode = OpCodes.Call;
+                    ins.Operand = noopTitle;
+                    consoleEdits++;
+                    touched = true;
+                }
+                else if (mr.Name == "get_WindowWidth" && mr.Parameters.Count == 0)
+                {
+                    ins.OpCode = OpCodes.Call;
+                    ins.Operand = safeWidth;
+                    consoleEdits++;
+                    touched = true;
+                }
+                else if (mr.Name == "ReadKey")
+                {
+                    if (!touched) { m.Body.SimplifyMacros(); touched = true; }
+                    if (mr.Parameters.Count == 0)
+                    {
+                        ILProcessor il = m.Body.GetILProcessor();
+                        il.InsertBefore(ins, il.Create(OpCodes.Ldc_I4_0));
+                        i++;
+                    }
+                    ins.OpCode = OpCodes.Call;
+                    ins.Operand = safeReadKey;
+                    consoleEdits++;
+                }
+            }
+            if (touched) m.Body.OptimizeMacros();
+        }
+    }
+    Console.WriteLine($"  Console iOS guards: {consoleEdits} call sites");
+
+    // 3. Bypass Program.AssertDepsJson and Program.PressAnyKeyToExit
+    TypeDefinition? progType = mod.GetType("StardewModdingAPI.Program");
+    if (progType != null)
+    {
+        foreach (string methodName in new[] { "AssertDepsJson", "PressAnyKeyToExit" })
+        {
+            MethodDefinition? m = progType.Methods.FirstOrDefault(x => x.Name == methodName);
+            if (m != null && m.HasBody)
+            {
+                MakeVoidNoOp(m);
+                Console.WriteLine($"  Neutralized StardewModdingAPI.Program::{methodName}");
+            }
+        }
+    }
+
+    // 4. Redirect Constants.DataPath to Documents/StardewValley in Constants..cctor
+    TypeDefinition? constType = mod.GetType("StardewModdingAPI.Constants");
+    MethodDefinition? constCctor = constType?.Methods.FirstOrDefault(m => m.Name == ".cctor");
+    if (constCctor != null && constCctor.HasBody)
+    {
+        MethodReference getDocs = mod.ImportReference(RequireMethod(fixes.MainModule.GetType("SVMono.GameFixes.ModControlStore")!, "get_DocumentsDir", 0));
+        int pathEdits = 0;
+        foreach (Instruction ins in constCctor.Body.Instructions)
+        {
+            if (ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr
+                && mr.DeclaringType?.FullName == "System.Environment"
+                && mr.Name == "GetFolderPath" && mr.Parameters.Count == 1)
+            {
+                // Pop the SpecialFolder enum argument and replace with DocumentsDir.
+                ILProcessor il = constCctor.Body.GetILProcessor();
+                il.InsertBefore(ins, il.Create(OpCodes.Pop));
+                ins.Operand = getDocs;
+                pathEdits++;
+                break;
+            }
+        }
+        Console.WriteLine($"  Redirected Constants.DataPath ({pathEdits} site)");
+    }
+
+    // 5. Intercept AssemblyLoader.Load -> SmapiRuntimeHooks.LoadModAssemblyFromBytes2 & LoadModAssemblyFromFile
+    TypeDefinition loaderType = mod.GetType("StardewModdingAPI.Framework.ModLoading.AssemblyLoader")
+        ?? throw new InvalidOperationException("AssemblyLoader not found in StardewModdingAPI.dll");
+    MethodDefinition loadMethod = loaderType.Methods.FirstOrDefault(m => m.Name == "Load" && m.Parameters.Count == 3)
+        ?? throw new InvalidOperationException("AssemblyLoader.Load(3) not found");
+
+    MethodReference loadBytesRef = mod.ImportReference(RequireMethod(hooksType, "LoadModAssemblyFromBytes2", 2));
+    MethodReference loadFileRef = mod.ImportReference(RequireMethod(hooksType, "LoadModAssemblyFromFile", 1));
+    int loadHooks = 0;
+    foreach (Instruction ins in loadMethod.Body.Instructions)
+    {
+        if (ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr && mr.DeclaringType?.FullName == "System.Reflection.Assembly")
+        {
+            if (mr.Name == "Load" && mr.Parameters.Count == 2
+                && mr.Parameters[0].ParameterType.FullName == "System.Byte[]"
+                && mr.Parameters[1].ParameterType.FullName == "System.Byte[]")
+            {
+                ins.Operand = loadBytesRef;
+                loadHooks++;
+            }
+            else if (mr.Name == "UnsafeLoadFrom" && mr.Parameters.Count == 1
+                && mr.Parameters[0].ParameterType.FullName == "System.String")
+            {
+                ins.Operand = loadFileRef;
+                loadHooks++;
+            }
+        }
+    }
+    if (loadHooks < 2)
+        throw new InvalidOperationException($"Expected >=2 AssemblyLoader hooks, found {loadHooks}");
+    Console.WriteLine($"  Hooked AssemblyLoader.Load ({loadHooks} load sites -> AutoCompat + .svcompat_cache)");
+
+    // 6. Hook SCore.TryLoadMod entry + all returns (Crash Sentinel + ModControlStore skip + CompatReport)
+    TypeDefinition scoreType = mod.GetType("StardewModdingAPI.Framework.SCore")
+        ?? throw new InvalidOperationException("SCore not found in StardewModdingAPI.dll");
+    MethodDefinition tryLoadMod = scoreType.Methods.FirstOrDefault(m => m.Name == "TryLoadMod")
+        ?? throw new InvalidOperationException("SCore.TryLoadMod not found");
+
+    MethodReference onEnter = mod.ImportReference(RequireMethod(hooksType, "OnTryLoadModEnter", 1));
+    MethodReference onExit = mod.ImportReference(RequireMethod(hooksType, "OnTryLoadModExit", 2));
+    HookTryLoadMod(tryLoadMod, onEnter, onExit);
+    Console.WriteLine("  Hooked SCore.TryLoadMod (Crash Sentinel + ModControlStore + CompatReport)");
+
+    // 7. Hook SGameRunner.Update -> MobileTouchController.OnGameTick()
+    TypeDefinition? runnerType = mod.GetType("StardewModdingAPI.Framework.SGameRunner");
+    MethodDefinition? runnerUpdate = runnerType?.Methods.FirstOrDefault(m => m.Name == "Update" && m.Parameters.Count == 1);
+    if (runnerUpdate != null && runnerUpdate.HasBody)
+    {
+        MethodReference onTick = mod.ImportReference(RequireMethod(touchType, "OnGameTick", 0));
+        ILProcessor il = runnerUpdate.Body.GetILProcessor();
+        il.InsertBefore(runnerUpdate.Body.Instructions[0], il.Create(OpCodes.Call, onTick));
+        Console.WriteLine("  Hooked SGameRunner.Update -> MobileTouchController.OnGameTick()");
+    }
+
+    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
+    try
+    {
+        smapi.Write(outputPath);
+    }
+    catch (AssemblyResolutionException)
+    {
+        resolver.SynthesizeMissing(mod);
+        smapi.Write(outputPath);
+    }
+    Console.WriteLine($"Successfully wrote patched SMAPI -> {outputPath}");
+    return 0;
+}
+
+static void HookTryLoadMod(MethodDefinition method, MethodReference onEnter, MethodReference onExit)
+{
+    var body = method.Body;
+    body.SimplifyMacros();
+    ILProcessor il = body.GetILProcessor();
+
+    // Entry: SmapiRuntimeHooks.OnTryLoadModEnter(mod)
+    Instruction first = body.Instructions[0];
+    il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
+    il.InsertBefore(first, il.Create(OpCodes.Call, onEnter));
+
+    // Exit: rewrite every `ret` into storing bool result, calling OnTryLoadModExit(mod, res), returning res.
+    var retLocal = new VariableDefinition(method.ReturnType);
+    body.Variables.Add(retLocal);
+    var rets = body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList();
+    foreach (Instruction ret in rets)
+    {
+        // Keep `ret` instruction object as first op of epilogue so branches targeting it still land cleanly!
+        ret.OpCode = OpCodes.Stloc;
+        ret.Operand = retLocal;
+        Instruction ldArg = il.Create(OpCodes.Ldarg_1);
+        Instruction ldRes1 = il.Create(OpCodes.Ldloc, retLocal);
+        Instruction callExit = il.Create(OpCodes.Call, onExit);
+        Instruction ldRes2 = il.Create(OpCodes.Ldloc, retLocal);
+        Instruction realRet = il.Create(OpCodes.Ret);
+
+        il.InsertAfter(ret, ldArg);
+        il.InsertAfter(ldArg, ldRes1);
+        il.InsertAfter(ldRes1, callExit);
+        il.InsertAfter(callExit, ldRes2);
+        il.InsertAfter(ldRes2, realRet);
+    }
+
+    body.OptimizeMacros();
+}
+
+static int PatchGame(string pcGameDir, string fixesPath, string outDir)
+{
+    Directory.CreateDirectory(outDir);
+    using var resolver = new TolerantResolver();
+    AddDir(resolver, pcGameDir);
+    AddDir(resolver, Path.GetDirectoryName(Path.GetFullPath(fixesPath)));
+
+    using var fixes = AssemblyDefinition.ReadAssembly(fixesPath, new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+
+    // 1. Patch MonoGame.Framework.dll: RenderApi.ES + safe SetIcon/SetPosition
+    string mgSrc = Path.Combine(pcGameDir, "MonoGame.Framework.dll");
+    string mgDst = Path.Combine(outDir, "MonoGame.Framework.dll");
+    using (var mg = AssemblyDefinition.ReadAssembly(mgSrc, new ReaderParameters { AssemblyResolver = resolver, InMemory = true }))
+    {
+        TypeDefinition glType = mg.MainModule.GetType("MonoGame.OpenGL.GL")
+            ?? throw new InvalidOperationException("MonoGame.OpenGL.GL not found");
+        MethodDefinition loadPlat = glType.Methods.First(m => m.Name == "LoadPlatformEntryPoints");
+        int esPatched = 0;
+        foreach (Instruction ins in loadPlat.Body.Instructions)
+        {
+            if (ins.OpCode == OpCodes.Ldc_I4 && ins.Operand is int val && val == 12450)
+            {
+                ins.Operand = 12448; // RenderApi.ES
+                esPatched++;
+            }
+        }
+        if (esPatched != 1)
+            throw new InvalidOperationException($"Expected 1 RenderApi.GL constant in LoadPlatformEntryPoints, got {esPatched}");
+        Console.WriteLine("  MonoGame.Framework.dll: BoundApi = RenderApi.ES (12448)");
+
+        MethodDefinition? setIcon = mg.MainModule.GetType("Microsoft.Xna.Framework.SdlGameWindow")?.Methods.FirstOrDefault(m => m.Name == "SetIcon");
+        if (setIcon != null && setIcon.HasBody)
+        {
+            MakeVoidNoOp(setIcon);
+            Console.WriteLine("  MonoGame.Framework.dll: SdlGameWindow.SetIcon -> no-op");
+        }
+
+        MethodDefinition? setMousePos = mg.MainModule.GetType("Microsoft.Xna.Framework.Input.Mouse")?.Methods.FirstOrDefault(m => m.Name == "SetPosition");
+        if (setMousePos != null && setMousePos.HasBody)
+        {
+            MakeVoidNoOp(setMousePos);
+            Console.WriteLine("  MonoGame.Framework.dll: Mouse.SetPosition -> no-op");
+        }
+
+        mg.Write(mgDst);
+    }
+
+    // 2. Patch Stardew Valley.dll: NullSDKHelper, iOS AppData path, KeyboardInput no-op, Vanilla touch hook
+    string svSrc = Path.Combine(pcGameDir, "Stardew Valley.dll");
+    string svDst = Path.Combine(outDir, "Stardew Valley.dll");
+    using (var sv = AssemblyDefinition.ReadAssembly(svSrc, new ReaderParameters { AssemblyResolver = resolver, InMemory = true }))
+    {
+        ModuleDefinition mod = sv.MainModule;
+        TypeDefinition prog = mod.GetType("StardewValley.Program")
+            ?? throw new InvalidOperationException("StardewValley.Program not found");
+
+        // Program.get_sdk() -> always return NullSDKHelper
+        MethodDefinition? getSdk = prog.Methods.FirstOrDefault(m => m.Name == "get_sdk");
+        FieldDefinition? sdkField = prog.Fields.FirstOrDefault(f => f.Name == "_sdk");
+        TypeDefinition? nullSdk = mod.GetType("StardewValley.SDKs.NullSDKHelper");
+        MethodDefinition? nullSdkCtor = nullSdk?.Methods.FirstOrDefault(m => m.Name == ".ctor" && m.Parameters.Count == 0);
+        if (getSdk != null && sdkField != null && nullSdkCtor != null)
+        {
+            var body = getSdk.Body;
+            body.Instructions.Clear();
+            body.ExceptionHandlers.Clear();
+            body.Variables.Clear();
+            ILProcessor il = body.GetILProcessor();
+            Instruction retLoad = il.Create(OpCodes.Ldsfld, sdkField);
+            il.Append(il.Create(OpCodes.Ldsfld, sdkField));
+            il.Append(il.Create(OpCodes.Brtrue_S, retLoad));
+            il.Append(il.Create(OpCodes.Newobj, nullSdkCtor));
+            il.Append(il.Create(OpCodes.Stsfld, sdkField));
+            il.Append(retLoad);
+            il.Append(il.Create(OpCodes.Ret));
+            Console.WriteLine("  Stardew Valley.dll: Program.get_sdk() -> NullSDKHelper");
+        }
+
+        // Program.GetAppDataFolder -> Documents/StardewValley/...
+        MethodDefinition? getAppData = prog.Methods.FirstOrDefault(m => m.Name == "GetAppDataFolder");
+        if (getAppData != null && getAppData.HasBody)
+        {
+            MethodReference getDocs = mod.ImportReference(RequireMethod(fixes.MainModule.GetType("SVMono.GameFixes.ModControlStore")!, "get_DocumentsDir", 0));
+            getAppData.Body.SimplifyMacros();
+            ILProcessor il = getAppData.Body.GetILProcessor();
+            foreach (Instruction ins in getAppData.Body.Instructions.ToList())
+            {
+                if (ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr
+                    && mr.DeclaringType?.FullName == "System.Environment"
+                    && mr.Name == "GetFolderPath")
+                {
+                    il.InsertBefore(ins, il.Create(OpCodes.Pop));
+                    ins.Operand = getDocs;
+                    Console.WriteLine("  Stardew Valley.dll: Program.GetAppDataFolder -> DocumentsDir");
+                    break;
+                }
+            }
+            getAppData.Body.OptimizeMacros();
+        }
+
+        // KeyboardInput.Initialize -> safe no-op (prevents Imm32/user32 hook on iOS)
+        TypeDefinition? kbInput = mod.GetType("StardewValley.KeyboardInput");
+        MethodDefinition? kbInit = kbInput?.Methods.FirstOrDefault(m => m.Name == "Initialize");
+        if (kbInit != null && kbInit.HasBody)
+        {
+            MakeVoidNoOp(kbInit);
+            Console.WriteLine("  Stardew Valley.dll: KeyboardInput.Initialize -> no-op");
+        }
+
+        // GameRunner.Update -> MobileTouchController.OnGameTick() (covers vanilla DISABLE_SMAPI mode too)
+        TypeDefinition? gr = mod.GetType("StardewValley.GameRunner");
+        MethodDefinition? grUpdate = gr?.Methods.FirstOrDefault(m => m.Name == "Update" && m.Parameters.Count == 1);
+        if (grUpdate != null && grUpdate.HasBody)
+        {
+            MethodReference onTick = mod.ImportReference(RequireMethod(fixes.MainModule.GetType("SVMono.GameFixes.MobileTouchController")!, "OnGameTick", 0));
+            ILProcessor il = grUpdate.Body.GetILProcessor();
+            il.InsertBefore(grUpdate.Body.Instructions[0], il.Create(OpCodes.Call, onTick));
+            Console.WriteLine("  Stardew Valley.dll: GameRunner.Update -> MobileTouchController.OnGameTick()");
+        }
+
+        try { sv.Write(svDst); }
+        catch (AssemblyResolutionException) { resolver.SynthesizeMissing(mod); sv.Write(svDst); }
+    }
+
+    // 3. Copy remaining managed game assemblies (unmodified)
+    foreach (string name in new[] { "StardewValley.GameData.dll", "xTile.dll", "BmFont.dll", "Lidgren.Network.dll", "TextCopy.dll", "Steamworks.NET.dll", "GalaxyCSharp.dll" })
+    {
+        string src = Path.Combine(pcGameDir, name);
+        if (File.Exists(src))
+            File.Copy(src, Path.Combine(outDir, name), overwrite: true);
+    }
+
+    Console.WriteLine($"Successfully patched PC Stardew Valley assemblies -> {outDir}");
+    return 0;
+}
+
+static void MakeVoidNoOp(MethodDefinition m)
+{
+    m.Body.Instructions.Clear();
+    m.Body.ExceptionHandlers.Clear();
+    m.Body.Variables.Clear();
+    m.Body.InitLocals = false;
+    m.Body.GetILProcessor().Emit(OpCodes.Ret);
+}
+
+static MethodDefinition RequireMethod(TypeDefinition type, string name, int paramCount) =>
+    type.Methods.FirstOrDefault(m => m.Name == name && m.Parameters.Count == paramCount)
+    ?? throw new InvalidOperationException($"Method {type.FullName}::{name}({paramCount}) not found");
+
+static IEnumerable<TypeDefinition> AllTypes(ModuleDefinition mod)
+{
+    foreach (TypeDefinition t in mod.Types)
+    {
+        yield return t;
+        foreach (TypeDefinition n in AllNested(t)) yield return n;
+    }
+}
+
+static IEnumerable<TypeDefinition> AllNested(TypeDefinition t)
+{
+    foreach (TypeDefinition n in t.NestedTypes)
+    {
+        yield return n;
+        foreach (TypeDefinition deep in AllNested(n)) yield return deep;
+    }
+}
+
+static void AddDir(DefaultAssemblyResolver r, string? dir)
+{
+    if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+        r.AddSearchDirectory(dir);
+}
+
+sealed class TolerantResolver : DefaultAssemblyResolver
+{
+    private readonly Dictionary<string, AssemblyDefinition> stubs = new(StringComparer.OrdinalIgnoreCase);
+
+    public override AssemblyDefinition Resolve(AssemblyNameReference name, ReaderParameters parameters)
+    {
+        if (stubs.TryGetValue(name.Name, out AssemblyDefinition? s))
+            return s;
+        try { return base.Resolve(name, parameters); }
+        catch { return MakeStub(name); }
+    }
+
+    public void SynthesizeMissing(ModuleDefinition mod)
+    {
+        foreach (AssemblyNameReference ar in mod.AssemblyReferences)
+        {
+            try { base.Resolve(ar); }
+            catch { MakeStub(ar); }
+        }
+        foreach (TypeReference tr in mod.GetTypeReferences())
+        {
+            if (tr.Scope is AssemblyNameReference ar && stubs.TryGetValue(ar.Name, out AssemblyDefinition? s))
+            {
+                if (s.MainModule.GetType(tr.Namespace, tr.Name) == null)
+                    s.MainModule.Types.Add(new TypeDefinition(tr.Namespace, tr.Name, TypeAttributes.Public | TypeAttributes.Class, s.MainModule.TypeSystem.Object));
+            }
+        }
+    }
+
+    private AssemblyDefinition MakeStub(AssemblyNameReference name)
+    {
+        if (stubs.TryGetValue(name.Name, out AssemblyDefinition? existing))
+            return existing;
+        var asm = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition(name.Name, name.Version ?? new Version(1, 0, 0, 0)), name.Name, ModuleKind.Dll);
+        stubs[name.Name] = asm;
+        return asm;
+    }
+}

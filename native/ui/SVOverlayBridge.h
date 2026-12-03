@@ -1,0 +1,34 @@
+#ifndef SVMONO_OVERLAY_BRIDGE_H
+#define SVMONO_OVERLAY_BRIDGE_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Attach native SwiftUI floating HUD + Mod Manager overlay to SDL's UIWindow.
+void sv_overlay_attach_to_window(void *ui_window_ptr);
+
+// Programmatically open the SwiftUI Mod Manager sheet.
+void sv_overlay_open_mod_manager(void);
+
+// Notify SwiftUI overlay when physical MFi/Bluetooth gamepads connect/disconnect.
+void sv_overlay_notify_controller_changed(int connected);
+
+// Show/hide native iOS text input helper when a Stardew Valley TextBox focuses.
+void sv_overlay_set_text_input_active(int active);
+
+// Request an interactive text input alert/sheet from managed code (returns immediately; sends SDL_TEXTINPUT).
+void sv_overlay_prompt_text_input(const char *title, const char *initial_text);
+
+// Helper exports for SwiftUI to query app directories.
+const char *sv_bridge_get_documents_dir(void);
+const char *sv_bridge_get_mods_dir(void);
+const char *sv_bridge_get_dotnet_dir(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // SVMONO_OVERLAY_BRIDGE_H

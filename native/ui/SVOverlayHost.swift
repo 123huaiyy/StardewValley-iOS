@@ -1,0 +1,216 @@
+import SwiftUI
+import UIKit
+
+/// Passthrough UIView that lets touches fall through to SDL2's EAGL view wherever no HUD control sits.
+final class SVPassthroughView: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard let hit = super.hitTest(point, with: event) else { return nil }
+        if hit === self { return nil }
+        // Ignore transparent SwiftUI hosting background views so game canvas receives touches.
+        if hit.backgroundColor == nil || hit.backgroundColor == .clear {
+            if let clsName = NSStringFromClass(type(of: hit)) as String?,
+               clsName.contains("UIHostingView") || clsName.contains("_UIHostingView") {
+                return nil
+            }
+        }
+        return hit
+    }
+}
+
+final class SVOverlayState: ObservableObject {
+    static let shared = SVOverlayState()
+
+    @Published var isModManagerPresented: Bool = false
+    @Published var isHudHidden: Bool = false
+    @Published var controllerConnected: Bool = false
+    @Published var showModHotkeys: Bool = true
+    @Published var controlMode: Int = 0 { // 0=Hybrid, 1=VirtualPad, 2=TapToMove
+        didSet {
+            sv_touch_set_control_mode(Int32(controlMode))
+            saveConfig()
+        }
+    }
+    @Published var autoAttackEnabled: Bool = true {
+        didSet {
+            sv_touch_set_auto_attack(autoAttackEnabled ? 1 : 0)
+            saveConfig()
+        }
+    }
+    @Published var hudOpacity: Double = 0.72 { didSet { saveConfig() } }
+    @Published var hudScale: Double = 1.0 { didSet { saveConfig() } }
+    @Published var toastMessage: String? = nil
+
+    private var toastTimer: Timer?
+
+    private init() {
+        loadConfig()
+        sv_touch_set_control_mode(Int32(controlMode))
+        sv_touch_set_auto_attack(autoAttackEnabled ? 1 : 0)
+    }
+
+    func showToast(_ message: String, duration: TimeInterval = 2.6) {
+        DispatchQueue.main.async {
+            self.toastMessage = message
+            self.toastTimer?.invalidate()
+            self.toastTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+                DispatchQueue.main.async { self?.toastMessage = nil }
+            }
+        }
+    }
+
+    private var configURL: URL {
+        let docs = String(cString: sv_bridge_get_documents_dir())
+        return URL(fileURLWithPath: docs).appendingPathComponent("sv_touch_config.json")
+    }
+
+    private struct TouchConfigDTO: Codable {
+        var controlMode: Int
+        var autoAttackEnabled: Bool
+        var showModHotkeys: Bool
+        var hudOpacity: Double
+        var hudScale: Double
+    }
+
+    func loadConfig() {
+        guard let data = try? Data(contentsOf: configURL),
+              let dto = try? JSONDecoder().decode(TouchConfigDTO.self, from: data) else { return }
+        controlMode = dto.controlMode
+        autoAttackEnabled = dto.autoAttackEnabled
+        showModHotkeys = dto.showModHotkeys
+        hudOpacity = max(0.25, min(1.0, dto.hudOpacity))
+        hudScale = max(0.7, min(1.4, dto.hudScale))
+    }
+
+    func saveConfig() {
+        let dto = TouchConfigDTO(
+            controlMode: controlMode,
+            autoAttackEnabled: autoAttackEnabled,
+            showModHotkeys: showModHotkeys,
+            hudOpacity: hudOpacity,
+            hudScale: hudScale
+        )
+        if let data = try? JSONEncoder().encode(dto) {
+            try? data.write(to: configURL, options: .atomic)
+        }
+    }
+
+    func resetDefaults() {
+        controlMode = 0
+        autoAttackEnabled = true
+        showModHotkeys = true
+        hudOpacity = 0.72
+        hudScale = 1.0
+        isHudHidden = false
+        showToast("已恢复默认触控配置")
+    }
+}
+
+final class SVOverlayHost {
+    static let shared = SVOverlayHost()
+    private weak var hostWindow: UIWindow?
+    private var overlayContainer: SVPassthroughView?
+    private var hostingController: UIHostingController<SVRootOverlayView>?
+    private var isPromptingText = false
+
+    func attach(to window: UIWindow) {
+        DispatchQueue.main.async {
+            self.hostWindow = window
+            self.overlayContainer?.removeFromSuperview()
+
+            let container = SVPassthroughView(frame: window.bounds)
+            container.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            container.backgroundColor = .clear
+            container.isMultipleTouchEnabled = true
+
+            let rootView = SVRootOverlayView(state: SVOverlayState.shared)
+            let hc = UIHostingController(rootView: rootView)
+            hc.view.backgroundColor = .clear
+            hc.view.frame = container.bounds
+            hc.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+
+            container.addSubview(hc.view)
+            window.addSubview(container)
+            window.bringSubviewToFront(container)
+
+            self.overlayContainer = container
+            self.hostingController = hc
+        }
+    }
+
+    func openModManager() {
+        DispatchQueue.main.async {
+            SVOverlayState.shared.isModManagerPresented = true
+        }
+    }
+
+    func promptTextInput(title: String, initialText: String) {
+        DispatchQueue.main.async {
+            guard !self.isPromptingText, let presenter = self.topPresenter() else { return }
+            self.isPromptingText = true
+            let alert = UIAlertController(title: title.isEmpty ? "输入文本" : title, message: nil, preferredStyle: .alert)
+            alert.addTextField { tf in
+                tf.text = initialText
+                tf.clearButtonMode = .whileEditing
+                tf.returnKeyType = .done
+            }
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
+                self.isPromptingText = false
+            })
+            alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
+                self.isPromptingText = false
+                let newText = alert.textFields?.first?.text ?? ""
+                // Clear existing characters if initial text differed, then send new UTF-8 text.
+                for _ in 0..<initialText.count {
+                    sv_input_push_key(42, 8, 1) // SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE
+                    sv_input_push_key(42, 8, 0)
+                }
+                if !newText.isEmpty {
+                    newText.withCString { cstr in sv_input_push_text(cstr) }
+                }
+            })
+            presenter.present(alert, animated: true)
+        }
+    }
+
+    func topPresenter() -> UIViewController? {
+        var vc = hostWindow?.rootViewController
+        while let presented = vc?.presentedViewController {
+            vc = presented
+        }
+        return vc
+    }
+}
+
+// ---- C Bridge Exports (called from native/sdl_shim.m & managed __Internal) --
+
+@_cdecl("sv_overlay_attach_to_window")
+public func sv_overlay_attach_to_window(_ ptr: UnsafeMutableRawPointer?) {
+    guard let ptr else { return }
+    let window = Unmanaged<UIWindow>.fromOpaque(ptr).takeUnretainedValue()
+    SVOverlayHost.shared.attach(to: window)
+}
+
+@_cdecl("sv_overlay_open_mod_manager")
+public func sv_overlay_open_mod_manager() {
+    SVOverlayHost.shared.openModManager()
+}
+
+@_cdecl("sv_overlay_notify_controller_changed")
+public func sv_overlay_notify_controller_changed(_ connected: Int32) {
+    DispatchQueue.main.async {
+        SVOverlayState.shared.controllerConnected = (connected != 0)
+    }
+}
+
+@_cdecl("sv_overlay_set_text_input_active")
+public func sv_overlay_set_text_input_active(_ active: Int32) {
+    // Managed MobileTouchController prompts interactively when a Stardew TextBox gains focus.
+    _ = active
+}
+
+@_cdecl("sv_overlay_prompt_text_input")
+public func sv_overlay_prompt_text_input(_ titlePtr: UnsafePointer<CChar>?, _ initialPtr: UnsafePointer<CChar>?) {
+    let title = titlePtr.map { String(cString: $0) } ?? "输入文本"
+    let initial = initialPtr.map { String(cString: $0) } ?? ""
+    SVOverlayHost.shared.promptTextInput(title: title, initialText: initial)
+}

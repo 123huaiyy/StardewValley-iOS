@@ -1,0 +1,30 @@
+#ifndef SVMONO_GL_SHIM_H
+#define SVMONO_GL_SHIM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Configure iOS EAGL default framebuffer IDs captured from SDL_GetWindowWMInfo.
+void sv_gl_set_default_fbo(uint32_t fbo, uint32_t resolve_fbo);
+void sv_gl_set_drawable_size(int width, int height);
+
+// Intercepted SDL_GL_GetProcAddress entry point for MonoGame DesktopGL -> iOS OpenGL ES 3.0.
+void *sv_gl_get_proc_address(const char *proc_name);
+
+// Pure C helpers exposed for automated desktop unit tests.
+void sv_dxt1_decode_rgba(const uint8_t *src, int width, int height, uint8_t *dst_rgba);
+void sv_dxt3_decode_rgba(const uint8_t *src, int width, int height, uint8_t *dst_rgba);
+void sv_dxt5_decode_rgba(const uint8_t *src, int width, int height, uint8_t *dst_rgba);
+
+// Returns a newly malloc'd sanitized GLSL ES shader string (caller frees).
+char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // SVMONO_GL_SHIM_H

@@ -1,0 +1,207 @@
+name: Build StardewValley-iOS (SVMono)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NET_VERSION: 9.0.22
+  DOTNET_RUNTIME_TAG: v9.0.22
+  SMAPI_VERSION: 4.5.2
+  SKIA_VERSION: 2.88.9
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: 1
+
+jobs:
+  # Reuses prebuilt patched Mono 9.0.22 from this repo's mono-v9.0.22-prebuilt release when present,
+  # otherwise builds from dotnet/runtime source using mono/build-mono.sh + mono/patch-mono.ps1.
+  mono-ios:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: mono-out
+          key: mono-ios-arm64-${{ env.DOTNET_RUNTIME_TAG }}-${{ hashFiles('mono/**') }}
+      - name: Try prebuilt release asset
+        id: prebuilt
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download mono-v9.0.22-prebuilt -p "mono-ios-arm64.tar.gz" -D /tmp 2>/dev/null; then
+            mkdir -p mono-out
+            tar -xzf /tmp/mono-ios-arm64.tar.gz -C mono-out
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build Mono for iOS from source
+        if: steps.cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.hit != 'true'
+        run: bash mono/build-mono.sh ios mono-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mono-ios-arm64
+          path: mono-out/
+          retention-days: 7
+
+  mono-osx:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: mono-out
+          key: mono-osx-arm64-${{ env.DOTNET_RUNTIME_TAG }}-${{ hashFiles('mono/**') }}
+      - name: Try prebuilt release asset
+        id: prebuilt
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download mono-v9.0.22-prebuilt -p "mono-osx-arm64.tar.gz" -D /tmp 2>/dev/null; then
+            mkdir -p mono-out
+            tar -xzf /tmp/mono-osx-arm64.tar.gz -C mono-out
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build Mono for macOS from source
+        if: steps.cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.hit != 'true'
+        run: bash mono/build-mono.sh osx mono-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mono-osx-arm64
+          path: mono-out/
+          retention-days: 7
+
+  deps-ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: deps-ios
+          key: deps-ios-arm64-v1-${{ hashFiles('scripts/build_deps_ios.sh') }}
+      - name: Install ninja
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: brew install ninja
+      - name: Build SDL2 + OpenAL-Soft + fetch LZ4
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash scripts/build_deps_ios.sh deps-ios
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deps-ios-arm64
+          path: deps-ios/
+          retention-days: 7
+
+  harmony:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - name: Build StS2Mono.Harmony and patch 0Harmony 2.4.2
+        run: bash harmony/build.sh out-harmony
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harmony
+          path: out-harmony/
+
+  managed:
+    needs: [harmony]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: harmony
+          path: work/harmony
+      - name: Build SVMono.Bootstrap, SVMono.GameFixes, SVMono.SmapiPatcher
+        run: |
+          mkdir -p out-managed/patcher out-managed/patcher-win-x64
+          dotnet build managed/SVMono.GameFixes/SVMono.GameFixes.csproj -c Release -o out-managed
+          dotnet build managed/SVMono.Bootstrap/SVMono.Bootstrap.csproj -c Release -o out-managed
+          dotnet build managed/SVMono.SmapiPatcher/SVMono.SmapiPatcher.csproj -c Release -o out-managed/patcher
+          dotnet publish managed/SVMono.SmapiPatcher/SVMono.SmapiPatcher.csproj -c Release -r win-x64 --self-contained true /p:PublishSingleFile=true -o out-managed/patcher-win-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: managed
+          path: out-managed/
+
+  desktop-test:
+    needs: [mono-osx, harmony, managed]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: mono-osx-arm64
+          path: mono-osx
+      - uses: actions/download-artifact@v4
+        with:
+          name: harmony
+          path: work/harmony
+      - uses: actions/download-artifact@v4
+        with:
+          name: managed
+          path: out-managed
+      - name: Run C gl_shim tests + Mono 9 Interpreter AutoCompat/Harmony tests
+        run: bash scripts/test_desktop.sh mono-osx work/harmony out-managed
+
+  ios-build:
+    needs: [mono-ios, deps-ios, harmony, managed]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: mono-ios-arm64
+          path: mono-ios
+      - uses: actions/download-artifact@v4
+        with:
+          name: deps-ios-arm64
+          path: deps-ios
+      - uses: actions/download-artifact@v4
+        with:
+          name: harmony
+          path: out-harmony
+      - uses: actions/download-artifact@v4
+        with:
+          name: managed
+          path: out-managed
+      - name: Build StardewValley iOS Shell IPA + SVMono-dotnet-base
+        run: bash scripts/build_ios.sh
+        env:
+          BRIDGE_VERSION: ${{ github.run_number }}
+          MONO_BUILD: mono-ios
+          DEPS_DIR: deps-ios
+          HARMONY_OUT: out-harmony
+          MANAGED_OUT: out-managed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StardewValley-iOS-Shell
+          path: |
+            out/StardewValley-iOS-Shell-unsigned.ipa
+            out/SVMono-dotnet-base.zip
+            out-managed/patcher-win-x64/SVMono.SmapiPatcher.exe

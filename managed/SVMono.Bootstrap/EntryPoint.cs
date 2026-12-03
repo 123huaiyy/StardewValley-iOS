@@ -1,0 +1,136 @@
+using System.Globalization;
+using System.Reflection;
+using SVMono.GameFixes;
+
+namespace SVMono.Bootstrap;
+
+/// <summary>
+/// Managed entry point invoked by native/bridge.m via monovm_create_delegate.
+/// Boots SVMono.GameFixes (Crash Sentinel + AutoCompat) and transfers control to
+/// our iOS-patched SMAPI 4.5.2 (or vanilla Stardew Valley if DISABLE_SMAPI exists).
+/// </summary>
+public static class EntryPoint
+{
+    private static readonly Dictionary<string, string> AssemblyIndex = new(StringComparer.OrdinalIgnoreCase);
+
+    public static int Run()
+    {
+        try
+        {
+            Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+            Console.WriteLine("[SVMono.Bootstrap] Starting Stardew Valley iOS (Mono 9 Interpreter)");
+
+            IndexDotnetAssemblies();
+            AppDomain.CurrentDomain.AssemblyResolve += ResolveAssembly;
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            {
+                Console.WriteLine($"[SVMono.Bootstrap] Unhandled exception (terminating={e.IsTerminating}): {e.ExceptionObject}");
+                ModControlStore.FlushReport();
+            };
+
+            SmapiRuntimeHooks.InitializeSession();
+
+            string dotnetDir = ModControlStore.DotnetDir;
+            string disableSmapiFlag = Path.Combine(dotnetDir, "DISABLE_SMAPI");
+            string smapiPath = Path.Combine(dotnetDir, "StardewModdingAPI.dll");
+
+            if (!File.Exists(disableSmapiFlag) && File.Exists(smapiPath))
+            {
+                Console.WriteLine($"[SVMono.Bootstrap] Launching SMAPI from {smapiPath} (mods={ModControlStore.ModsDir})");
+                Assembly smapiAsm = Assembly.LoadFrom(smapiPath);
+                Type? prog = smapiAsm.GetType("StardewModdingAPI.Program");
+                MethodInfo? main = prog?.GetMethod("Main", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                if (main == null)
+                    throw new InvalidOperationException("StardewModdingAPI.Program.Main not found");
+
+                string[] args = new[] { "--mods-path", ModControlStore.ModsDir };
+                main.Invoke(null, new object[] { args });
+                return 0;
+            }
+
+            string gamePath = Path.Combine(dotnetDir, "Stardew Valley.dll");
+            if (!File.Exists(gamePath))
+                throw new FileNotFoundException("Stardew Valley.dll not found in Documents/dotnet", gamePath);
+
+            Console.WriteLine($"[SVMono.Bootstrap] Launching vanilla Stardew Valley from {gamePath}");
+            Assembly gameAsm = Assembly.LoadFrom(gamePath);
+            Type? svProg = gameAsm.GetType("StardewValley.Program");
+            MethodInfo? svMain = svProg?.GetMethod("Main", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            if (svMain == null)
+                throw new InvalidOperationException("StardewValley.Program.Main not found");
+
+            svMain.Invoke(null, new object[] { Array.Empty<string>() });
+            return 0;
+        }
+        catch (TargetInvocationException tie)
+        {
+            Console.WriteLine($"[SVMono.Bootstrap] FATAL inner exception: {tie.InnerException ?? tie}");
+            ModControlStore.FlushReport();
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[SVMono.Bootstrap] FATAL exception: {ex}");
+            ModControlStore.FlushReport();
+            return 1;
+        }
+    }
+
+    private static void IndexDotnetAssemblies()
+    {
+        string dotnetDir = ModControlStore.DotnetDir;
+        string[] searchDirs = new[]
+        {
+            dotnetDir,
+            Path.Combine(dotnetDir, "smapi-internal"),
+            AppContext.BaseDirectory,
+        };
+
+        foreach (string dir in searchDirs)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                continue;
+            foreach (string dll in Directory.EnumerateFiles(dir, "*.dll"))
+            {
+                string simpleName = Path.GetFileNameWithoutExtension(dll);
+                if (!AssemblyIndex.ContainsKey(simpleName))
+                    AssemblyIndex[simpleName] = dll;
+            }
+        }
+        Console.WriteLine($"[SVMono.Bootstrap] Indexed {AssemblyIndex.Count} assemblies");
+    }
+
+    private static Assembly? ResolveAssembly(object? sender, ResolveEventArgs args)
+    {
+        try
+        {
+            string? name = new AssemblyName(args.Name).Name;
+            if (string.IsNullOrWhiteSpace(name))
+                return null;
+
+            foreach (Assembly loaded in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (string.Equals(loaded.GetName().Name, name, StringComparison.OrdinalIgnoreCase))
+                    return loaded;
+            }
+
+            if (AssemblyIndex.TryGetValue(name, out string? path) && File.Exists(path))
+                return Assembly.LoadFrom(path);
+
+            // Fallback: check requesting assembly's folder (e.g. a mod's own dependency DLL).
+            string? reqLoc = args.RequestingAssembly != null ? CompatAssemblyBridge.GetLocation(args.RequestingAssembly) : null;
+            string? reqDir = !string.IsNullOrWhiteSpace(reqLoc) ? Path.GetDirectoryName(reqLoc) : null;
+            if (!string.IsNullOrWhiteSpace(reqDir))
+            {
+                string sibling = CompatFileIo.NormalizeReadPath(Path.Combine(reqDir!, name + ".dll"));
+                if (File.Exists(sibling))
+                    return CompatAssemblyBridge.LoadFrom(sibling);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[SVMono.Bootstrap] AssemblyResolve error for '{args.Name}': {ex.Message}");
+        }
+        return null;
+    }
+}
