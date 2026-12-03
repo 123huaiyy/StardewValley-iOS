@@ -204,6 +204,17 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
     HookTryLoadMod(tryLoadMod, onEnter, onExit);
     Console.WriteLine("  Hooked SCore.TryLoadMod (Crash Sentinel + ModControlStore + CompatReport)");
 
+    // 7. Replace BaseContentManager.RawLoad<T>'s GetFunctionPointer + Activator.CreateInstance(Func<string,T>)
+    //    hack with a direct non-virtual CIL `call ContentManager::Load<T>(string)`.
+    //    On Mono 9 Interpreter (MONO_AOT_MODE_INTERP), MethodHandle.GetFunctionPointer() returns a native AOT
+    //    pointer rather than an InterpMethod*, causing ves_icall_mono_delegate_ctor_interp to SIGSEGV.
+    TypeDefinition? baseCmType = mod.GetType("StardewModdingAPI.Framework.ContentManagers.BaseContentManager");
+    MethodDefinition? rawLoad = baseCmType?.Methods.FirstOrDefault(m => m.Name == "RawLoad" && m.HasGenericParameters && m.Parameters.Count == 2);
+    if (rawLoad == null || !rawLoad.HasBody)
+        throw new InvalidOperationException("BaseContentManager.RawLoad<T>(IAssetName, bool) not found");
+    PatchBaseContentManagerRawLoad(mod, rawLoad);
+    Console.WriteLine("  Patched BaseContentManager.RawLoad<T> (direct CIL call ContentManager::Load<T>, zero GetFunctionPointer)");
+
     Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
     resolver.SynthesizeMissing(mod);
     smapi.Write(outputPath);
@@ -243,6 +254,69 @@ static void HookTryLoadMod(MethodDefinition method, MethodReference onEnter, Met
         il.InsertAfter(callExit, ldRes2);
         il.InsertAfter(ldRes2, realRet);
     }
+
+    body.OptimizeMacros();
+}
+
+static void PatchBaseContentManagerRawLoad(ModuleDefinition mod, MethodDefinition rawLoad)
+{
+    var body = rawLoad.Body;
+    body.SimplifyMacros();
+
+    // Find the existing `call ContentManager::ReadAsset<T>(...)` and `IAssetName::get_Name()` references
+    // already present in RawLoad so we preserve exact assembly/scope references.
+    GenericInstanceMethod? readAssetGim = body.Instructions
+        .Select(i => i.Operand as GenericInstanceMethod)
+        .FirstOrDefault(g => g != null && g.ElementMethod.Name == "ReadAsset");
+    if (readAssetGim == null)
+        throw new InvalidOperationException("ContentManager::ReadAsset<T> reference not found in RawLoad");
+
+    MethodReference? getNameRef = body.Instructions
+        .Select(i => i.Operand as MethodReference)
+        .FirstOrDefault(r => r != null && r.Name == "get_Name" && r.DeclaringType?.FullName == "StardewModdingAPI.IAssetName");
+    if (getNameRef == null)
+        throw new InvalidOperationException("IAssetName::get_Name reference not found in RawLoad");
+
+    // Locate the `useCache == false` branch target (`brfalse <target>` at the very start of RawLoad).
+    Instruction? brFalse = body.Instructions.FirstOrDefault(i => i.OpCode == OpCodes.Brfalse || i.OpCode == OpCodes.Brfalse_S);
+    if (brFalse?.Operand is not Instruction fallbackStart)
+        throw new InvalidOperationException("useCache branch not found in BaseContentManager.RawLoad");
+
+    // Preserve the entire `useCache == false` tail instructions (ReadAsset<T> path).
+    int fallbackIdx = body.Instructions.IndexOf(fallbackStart);
+    var fallbackTail = body.Instructions.Skip(fallbackIdx).ToList();
+
+    // Build direct non-virtual reference to `!!0 Microsoft.Xna.Framework.Content.ContentManager::Load<T>(string)`.
+    TypeReference contentManagerType = readAssetGim.ElementMethod.DeclaringType;
+    var loadDef = new MethodReference("Load", mod.TypeSystem.Void, contentManagerType)
+    {
+        HasThis = true,
+        ExplicitThis = false,
+        CallingConvention = MethodCallingConvention.Generic,
+    };
+    var gp = new GenericParameter("T", loadDef);
+    loadDef.GenericParameters.Add(gp);
+    loadDef.ReturnType = gp;
+    loadDef.Parameters.Add(new ParameterDefinition("assetName", ParameterAttributes.None, mod.TypeSystem.String));
+
+    var loadGim = new GenericInstanceMethod(loadDef);
+    loadGim.GenericArguments.Add(rawLoad.GenericParameters[0]);
+
+    body.Instructions.Clear();
+    body.ExceptionHandlers.Clear();
+    body.Variables.Clear();
+    body.InitLocals = false;
+
+    ILProcessor il = body.GetILProcessor();
+    il.Append(il.Create(OpCodes.Ldarg_2));
+    il.Append(il.Create(OpCodes.Brfalse, fallbackTail[0]));
+    il.Append(il.Create(OpCodes.Ldarg_0));
+    il.Append(il.Create(OpCodes.Ldarg_1));
+    il.Append(il.Create(OpCodes.Callvirt, getNameRef));
+    il.Append(il.Create(OpCodes.Call, loadGim));
+    il.Append(il.Create(OpCodes.Ret));
+    foreach (Instruction ins in fallbackTail)
+        il.Append(ins);
 
     body.OptimizeMacros();
 }

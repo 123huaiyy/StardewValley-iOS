@@ -508,12 +508,13 @@ static SDL_GLContext sv_SDL_GL_CreateContext(SDL_Window *window) {
         SDL_VERSION(&wm.version);
         if (SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_UIKIT) {
             sv_gl_set_default_fbo(wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer);
-            sv_blog("sv_SDL_GL_CreateContext -> %p (default_fbo=%u, resolve_fbo=%u)",
-                    (void *)ctx, wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer);
+            refresh_drawable_size(window);
+            sv_blog("sv_SDL_GL_CreateContext -> %p (default_fbo=%u, resolve_fbo=%u, drawable=%dx%d)",
+                    (void *)ctx, wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer, g_drawable_w, g_drawable_h);
         } else {
-            sv_blog("sv_SDL_GL_CreateContext -> %p (WMInfo unavailable)", (void *)ctx);
+            refresh_drawable_size(window);
+            sv_blog("sv_SDL_GL_CreateContext -> %p (WMInfo unavailable, drawable=%dx%d)", (void *)ctx, g_drawable_w, g_drawable_h);
         }
-        refresh_drawable_size(window);
     }
     return ctx;
 }

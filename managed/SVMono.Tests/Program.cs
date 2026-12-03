@@ -116,6 +116,9 @@ try
     // 7. Verify cache hit on second run
     CompatRewriteResult res2 = ModCompatRewriter.PrepareAssembly("Test.BrokenWinMod", rawModPath, fakeGamePath, fixesPath);
     Assert(res2.FromCache && res2.WasRewritten, "Second AutoCompat run served from SHA-256 cache");
+
+    // 8. Verify non-virtual base-of-base generic CIL call (BaseContentManager.RawLoad -> ContentManager.Load<T>) on Mono 9 Interpreter
+    TestBaseOfBaseGenericCall(tempRoot, Assert);
 }
 finally
 {
@@ -241,6 +244,74 @@ static void TestHarmonyDetour(Assembly harmonyAsm, Action<bool, string> assert)
 
     int result = HarmonyTargetSample.Add(3, 4);
     assert(result == 107, $"Harmony 2.4.2 interpreter detour modified Add(3,4) -> {result} (expected 107)");
+}
+
+static void TestBaseOfBaseGenericCall(string tempRoot, Action<bool, string> assert)
+{
+    string dllPath = Path.Combine(tempRoot, "BaseOfBaseTest.dll");
+    var asm = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("BaseOfBaseTest", new Version(1, 0, 0, 0)), "BaseOfBaseTest", ModuleKind.Dll);
+    var mod = asm.MainModule;
+
+    var baseRef = mod.ImportReference(typeof(FakeMiddleContentManager));
+    var grandBaseRef = mod.ImportReference(typeof(FakeContentManagerBase));
+    var baseCtor = mod.ImportReference(typeof(FakeMiddleContentManager).GetConstructor(Type.EmptyTypes)!);
+
+    var child = new TypeDefinition("BaseOfBaseTest", "FakeSmapiContentManager", TypeAttributes.Public | TypeAttributes.Class, baseRef);
+    mod.Types.Add(child);
+
+    var ctor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+    var cil = ctor.Body.GetILProcessor();
+    cil.Emit(OpCodes.Ldarg_0);
+    cil.Emit(OpCodes.Call, baseCtor);
+    cil.Emit(OpCodes.Ret);
+    child.Methods.Add(ctor);
+
+    // RawLoad<T>(string name) => direct non-virtual `call FakeContentManagerBase::Load<T>(string)`
+    var rawLoad = new MethodDefinition("RawLoad", MethodAttributes.Public | MethodAttributes.HideBySig, mod.TypeSystem.Void);
+    var rawGp = new GenericParameter("T", rawLoad);
+    rawLoad.GenericParameters.Add(rawGp);
+    rawLoad.ReturnType = rawGp;
+    rawLoad.Parameters.Add(new ParameterDefinition("name", ParameterAttributes.None, mod.TypeSystem.String));
+
+    var loadDef = new MethodReference("Load", mod.TypeSystem.Void, grandBaseRef)
+    {
+        HasThis = true,
+        ExplicitThis = false,
+        CallingConvention = MethodCallingConvention.Generic,
+    };
+    var loadGp = new GenericParameter("T", loadDef);
+    loadDef.GenericParameters.Add(loadGp);
+    loadDef.ReturnType = loadGp;
+    loadDef.Parameters.Add(new ParameterDefinition("assetName", ParameterAttributes.None, mod.TypeSystem.String));
+    var loadGim = new GenericInstanceMethod(loadDef);
+    loadGim.GenericArguments.Add(rawGp);
+
+    var il = rawLoad.Body.GetILProcessor();
+    il.Emit(OpCodes.Ldarg_0);
+    il.Emit(OpCodes.Ldarg_1);
+    il.Emit(OpCodes.Call, loadGim);
+    il.Emit(OpCodes.Ret);
+    child.Methods.Add(rawLoad);
+
+    asm.Write(dllPath);
+
+    Assembly loaded = Assembly.LoadFrom(dllPath);
+    Type childType = loaded.GetType("BaseOfBaseTest.FakeSmapiContentManager")!;
+    object inst = Activator.CreateInstance(childType)!;
+    MethodInfo m = childType.GetMethod("RawLoad")!.MakeGenericMethod(typeof(string));
+    object? res = m.Invoke(inst, new object[] { "LooseSprites\\Cursors" });
+    assert(res is string s && s == "GrandBase:LooseSprites\\Cursors",
+        $"Non-virtual base-of-base generic CIL call returned '{res}' on Mono 9 Interpreter");
+}
+
+public class FakeContentManagerBase
+{
+    public virtual T Load<T>(string assetName) => (T)(object)("GrandBase:" + assetName);
+}
+
+public class FakeMiddleContentManager : FakeContentManagerBase
+{
+    public override T Load<T>(string assetName) => throw new InvalidOperationException("Middle override must be bypassed!");
 }
 
 public static class HarmonyTargetSample
