@@ -302,7 +302,7 @@ public static class ModCompatRewriter
                 }
 
                 // Convert P/Invoke declaration into a safe managed stub returning default/0.
-                method.Attributes &= ~(MethodAttributes.PInvokeImpl | MethodAttributes.PreserveSig);
+                method.Attributes &= ~MethodAttributes.PInvokeImpl;
                 method.PInvokeInfo = null;
                 method.ImplAttributes = MethodImplAttributes.IL | MethodImplAttributes.Managed;
                 method.Body = new MethodBody(method);
