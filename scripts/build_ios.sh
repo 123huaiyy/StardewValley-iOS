@@ -122,7 +122,7 @@ echo "::group::Compile native C / ObjC / SwiftUI"
     -c "$DEPS_DIR/src/lz4.c" -o "$WORK/lz4.o"
 "$CC" "${CFLAGS[@]}" -O2 -Wall -I"$ROOT/native" -I"$DEPS_DIR/src" \
     -c "$ROOT/native/lz4_bridge.c" -o "$WORK/lz4_bridge.o"
-"$CC" "${CFLAGS[@]}" -O2 -Wall -I"$ROOT/native" \
+"$CC" "${CFLAGS[@]}" -O2 -Wall -DGLES_SILENCE_DEPRECATION -I"$ROOT/native" \
     -c "$ROOT/native/gl_shim.c" -o "$WORK/gl_shim.o"
 "$CC" "${CFLAGS[@]}" -O2 -Wall -I"$ROOT/native" \
     -c "$ROOT/native/SVZipArchive.c" -o "$WORK/SVZipArchive.o"
@@ -176,7 +176,7 @@ mkdir -p "$APP_DIR/Frameworks"
     -framework Foundation -framework UIKit -framework SwiftUI -framework WebKit \
     -framework UniformTypeIdentifiers -framework QuartzCore -framework OpenGLES \
     -framework Metal -framework CoreGraphics -framework CoreAudio -framework AudioToolbox \
-    -framework AVFoundation -framework GameController -framework CoreHaptics -framework CoreMotion \
+    -framework AVFoundation -framework GameController -framework CoreBluetooth -framework CoreHaptics -framework CoreMotion \
     -framework Security -framework CryptoKit -framework SystemConfiguration -framework CoreText -framework ImageIO \
     -lc++ -lz -liconv
 
