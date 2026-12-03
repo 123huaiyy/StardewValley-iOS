@@ -204,10 +204,28 @@ cp "$LIB/"*.dll "$OUT/dotnet/"
 cp "$HARMONY_OUT/0Harmony.dll" "$HARMONY_OUT/StS2Mono.Harmony.dll" "$OUT/dotnet/"
 cp "$HARMONY_OUT/0Harmony.dll" "$HARMONY_OUT/StS2Mono.Harmony.dll" "$OUT/dotnet/smapi-internal/"
 cp "$MANAGED_OUT/SVMono.Bootstrap.dll" "$MANAGED_OUT/SVMono.GameFixes.dll" "$OUT/dotnet/"
-cp "$MANAGED_OUT/Mono.Cecil.dll" "$MANAGED_OUT/Mono.Cecil.Rocks.dll" "$OUT/dotnet/" 2>/dev/null || true
+for cecil_dll in Mono.Cecil.dll Mono.Cecil.Rocks.dll Mono.Cecil.Mdb.dll Mono.Cecil.Pdb.dll; do
+    if [ -f "$MANAGED_OUT/$cecil_dll" ]; then
+        cp -f "$MANAGED_OUT/$cecil_dll" "$OUT/dotnet/$cecil_dll"
+    elif [ -f "$MANAGED_OUT/patcher/$cecil_dll" ]; then
+        cp -f "$MANAGED_OUT/patcher/$cecil_dll" "$OUT/dotnet/$cecil_dll"
+    fi
+done
+[ -f "$OUT/dotnet/Mono.Cecil.Rocks.dll" ] || { echo "Mono.Cecil.Rocks.dll missing!" >&2; exit 1; }
 
-# Copy matching SkiaSharp.dll (2.88.9) from NuGet
-SKIA_DLL="$(find "$WORK/skiasharp/lib" -name 'SkiaSharp.dll' | grep -E 'net6\.0|netstandard2\.0' | head -n 1)"
+# Copy portable SkiaSharp.dll (2.88.9) from NuGet — strictly net6.0 / netstandard2.0 (NEVER net6.0-tvos/ios!)
+SKIA_DLL=""
+for cand in \
+    "$WORK/skiasharp/lib/net6.0/SkiaSharp.dll" \
+    "$WORK/skiasharp/lib/net8.0/SkiaSharp.dll" \
+    "$WORK/skiasharp/lib/netstandard2.0/SkiaSharp.dll"; do
+    if [ -f "$cand" ]; then
+        SKIA_DLL="$cand"
+        break
+    fi
+done
+[ -n "$SKIA_DLL" ] || { echo "Portable SkiaSharp.dll not found in NuGet!" >&2; ls -R "$WORK/skiasharp/lib"; exit 1; }
+echo "Using portable SkiaSharp.dll: $SKIA_DLL"
 cp "$SKIA_DLL" "$OUT/dotnet/SkiaSharp.dll"
 
 # Fetch official SMAPI 4.5.2 installer and extract macOS bundle

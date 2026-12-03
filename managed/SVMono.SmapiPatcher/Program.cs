@@ -36,8 +36,6 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
         ?? throw new InvalidOperationException("SmapiRuntimeHooks not found");
     TypeDefinition desktopType = fixes.MainModule.GetType("SVMono.GameFixes.CompatDesktopStubs")
         ?? throw new InvalidOperationException("CompatDesktopStubs not found");
-    TypeDefinition touchType = fixes.MainModule.GetType("SVMono.GameFixes.MobileTouchController")
-        ?? throw new InvalidOperationException("MobileTouchController not found");
 
     // 1. Unify 0Harmony assembly reference to interpreter-patched 2.4.2.0
     foreach (AssemblyNameReference ar in mod.AssemblyReferences)
@@ -184,17 +182,6 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
     MethodReference onExit = mod.ImportReference(RequireMethod(hooksType, "OnTryLoadModExit", 2));
     HookTryLoadMod(tryLoadMod, onEnter, onExit);
     Console.WriteLine("  Hooked SCore.TryLoadMod (Crash Sentinel + ModControlStore + CompatReport)");
-
-    // 7. Hook SGameRunner.Update -> MobileTouchController.OnGameTick()
-    TypeDefinition? runnerType = mod.GetType("StardewModdingAPI.Framework.SGameRunner");
-    MethodDefinition? runnerUpdate = runnerType?.Methods.FirstOrDefault(m => m.Name == "Update" && m.Parameters.Count == 1);
-    if (runnerUpdate != null && runnerUpdate.HasBody)
-    {
-        MethodReference onTick = mod.ImportReference(RequireMethod(touchType, "OnGameTick", 0));
-        ILProcessor il = runnerUpdate.Body.GetILProcessor();
-        il.InsertBefore(runnerUpdate.Body.Instructions[0], il.Create(OpCodes.Call, onTick));
-        Console.WriteLine("  Hooked SGameRunner.Update -> MobileTouchController.OnGameTick()");
-    }
 
     Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
     resolver.SynthesizeMissing(mod);
@@ -348,7 +335,7 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             Console.WriteLine("  Stardew Valley.dll: KeyboardInput.Initialize -> no-op");
         }
 
-        // GameRunner.Update -> MobileTouchController.OnGameTick() (covers vanilla DISABLE_SMAPI mode too)
+        // GameRunner.Update -> MobileTouchController.OnGameTick() (covers both SMAPI and vanilla DISABLE_SMAPI modes)
         TypeDefinition? gr = mod.GetType("StardewValley.GameRunner");
         MethodDefinition? grUpdate = gr?.Methods.FirstOrDefault(m => m.Name == "Update" && m.Parameters.Count == 1);
         if (grUpdate != null && grUpdate.HasBody)
@@ -359,12 +346,61 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             Console.WriteLine("  Stardew Valley.dll: GameRunner.Update -> MobileTouchController.OnGameTick()");
         }
 
+        // DesktopClipboard.GetText/SetText -> native iOS UIPasteboard (eliminates TextCopy AppKit / pbpaste crashes)
+        TypeDefinition? desktopClip = mod.GetType("StardewValley.DesktopClipboard");
+        TypeDefinition? compatStubs = fixes.MainModule.GetType("SVMono.GameFixes.CompatDesktopStubs");
+        if (desktopClip != null && compatStubs != null)
+        {
+            MethodDefinition? getClip = desktopClip.Methods.FirstOrDefault(m => m.Name == "GetText" && m.Parameters.Count == 1);
+            if (getClip != null && getClip.HasBody)
+            {
+                MethodReference target = mod.ImportReference(RequireMethod(compatStubs, "DesktopGetClipboardText", 1));
+                getClip.Body.Instructions.Clear();
+                getClip.Body.ExceptionHandlers.Clear();
+                getClip.Body.Variables.Clear();
+                getClip.Body.InitLocals = false;
+                ILProcessor il = getClip.Body.GetILProcessor();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, target);
+                il.Emit(OpCodes.Ret);
+                Console.WriteLine("  Stardew Valley.dll: DesktopClipboard.GetText -> UIPasteboard");
+            }
+            MethodDefinition? setClip = desktopClip.Methods.FirstOrDefault(m => m.Name == "SetText" && m.Parameters.Count == 1);
+            if (setClip != null && setClip.HasBody)
+            {
+                MethodReference target = mod.ImportReference(RequireMethod(compatStubs, "DesktopSetClipboardText", 1));
+                setClip.Body.Instructions.Clear();
+                setClip.Body.ExceptionHandlers.Clear();
+                setClip.Body.Variables.Clear();
+                setClip.Body.InitLocals = false;
+                ILProcessor il = setClip.Body.GetILProcessor();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, target);
+                il.Emit(OpCodes.Ret);
+                Console.WriteLine("  Stardew Valley.dll: DesktopClipboard.SetText -> UIPasteboard");
+            }
+        }
+
         resolver.SynthesizeMissing(mod);
         sv.Write(svDst);
     }
 
-    // 3. Copy remaining managed game assemblies (unmodified)
-    foreach (string name in new[] { "StardewValley.GameData.dll", "xTile.dll", "BmFont.dll", "Lidgren.Network.dll", "TextCopy.dll", "Steamworks.NET.dll", "GalaxyCSharp.dll" })
+    // 3. Copy remaining managed game assemblies (unmodified), including xxHash & TextCopy deps!
+    foreach (string name in new[]
+    {
+        "StardewValley.GameData.dll",
+        "xTile.dll",
+        "BmFont.dll",
+        "CPExtBmFont.dll",
+        "Lidgren.Network.dll",
+        "TextCopy.dll",
+        "Steamworks.NET.dll",
+        "GalaxyCSharp.dll",
+        "System.Data.HashFunction.Core.dll",
+        "System.Data.HashFunction.Interfaces.dll",
+        "System.Data.HashFunction.xxHash.dll",
+        "Microsoft.Extensions.DependencyInjection.Abstractions.dll",
+    })
     {
         string src = Path.Combine(pcGameDir, name);
         if (File.Exists(src))

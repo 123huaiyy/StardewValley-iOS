@@ -406,6 +406,20 @@ static void handle_finger_event(const SDL_Event *ev) {
 // ---- Wrapped SDL2 Functions -------------------------------------------------
 
 static int sv_SDL_Init(Uint32 flags) {
+    // Seed real iOS native screen pixel dimensions immediately so GraphicsAdapter sees true landscape size before CreateWindow.
+    @autoreleasepool {
+        CGRect nb = [UIScreen mainScreen].nativeBounds;
+        int sw = (int)llround(nb.size.width);
+        int sh = (int)llround(nb.size.height);
+        if (sh > sw) { int t = sw; sw = sh; sh = t; }
+        if (sw >= 320 && sh >= 240) {
+            g_drawable_w = sw;
+            g_drawable_h = sh;
+            g_mouse_x = sw / 2;
+            g_mouse_y = sh / 2;
+            sv_gl_set_drawable_size(sw, sh);
+        }
+    }
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
@@ -415,7 +429,7 @@ static int sv_SDL_Init(Uint32 flags) {
     // Strip haptic if unavailable on iOS without CoreHaptics init issues.
     Uint32 safe_flags = flags & ~SDL_INIT_HAPTIC;
     int rc = SDL_Init(safe_flags);
-    sv_blog("sv_SDL_Init(0x%x -> 0x%x) => %d", flags, safe_flags, rc);
+    sv_blog("sv_SDL_Init(0x%x -> 0x%x) => %d (screen=%dx%d)", flags, safe_flags, rc, g_drawable_w, g_drawable_h);
     return rc;
 }
 
@@ -453,6 +467,12 @@ static void refresh_drawable_size(SDL_Window *window) {
         g_drawable_h = dh;
         sv_gl_set_drawable_size(dw, dh);
     }
+    // Keep default FBO synchronized if SDL_uikitopenglview recreated its framebuffer on rotation/resize.
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_UIKIT && wm.info.uikit.framebuffer != 0) {
+        sv_gl_set_default_fbo(wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer);
+    }
 }
 
 static SDL_Window *sv_SDL_CreateWindow(const char *title, int x, int y, int w, int h, Uint32 flags) {
@@ -464,7 +484,6 @@ static SDL_Window *sv_SDL_CreateWindow(const char *title, int x, int y, int w, i
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
-    // Cap 3x iPhone screens to 2.0 scale on Retina if desired; SDL_WINDOW_ALLOW_HIGHDPI gives crisp rendering.
     Uint32 ios_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
     SDL_Window *win = SDL_CreateWindow(title ? title : "Stardew Valley", 0, 0, 0, 0, ios_flags);
     g_main_window = win;
@@ -476,16 +495,6 @@ static SDL_Window *sv_SDL_CreateWindow(const char *title, int x, int y, int w, i
         SDL_VERSION(&wm.version);
         if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_UIKIT) {
             UIWindow *uiWin = wm.info.uikit.window;
-            // Cap excessively high 3x backing scale on phones to 2.0 for crisp pixel art + lower RAM/GPU usage.
-            if (uiWin && uiWin.rootViewController && uiWin.rootViewController.view) {
-                UIView *glView = uiWin.rootViewController.view;
-                if (glView.contentScaleFactor > 2.0 && [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
-                    glView.contentScaleFactor = 2.0;
-                    glView.layer.contentsScale = 2.0;
-                    refresh_drawable_size(win);
-                    sv_blog("capped iPhone GLView scale to 2.0x -> drawable=%dx%d", g_drawable_w, g_drawable_h);
-                }
-            }
             sv_overlay_attach_to_window((__bridge void *)uiWin);
         }
     }

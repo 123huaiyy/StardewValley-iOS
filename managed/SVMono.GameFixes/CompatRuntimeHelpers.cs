@@ -366,6 +366,18 @@ public static class CompatDesktopStubs
         catch { }
     }
 
+    public static bool DesktopGetClipboardText(ref string output)
+    {
+        output = GetClipboardText();
+        return true;
+    }
+
+    public static bool DesktopSetClipboardText(string? text)
+    {
+        SetClipboardText(text);
+        return true;
+    }
+
     public static void NoOpSetConsoleTitle(string? _) { }
     public static int SafeGetConsoleWindowWidth() => 120;
     public static ConsoleKeyInfo SafeReadKey(bool _ = false) => new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);

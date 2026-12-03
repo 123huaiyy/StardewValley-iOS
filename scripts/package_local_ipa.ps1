@@ -127,6 +127,12 @@ try {
         }
     }
 
+    # Remove stale root _CodeSignature from the shell IPA since Info.plist/dotnet/Content/AppIcon were added locally.
+    $rootSig = Join-Path $appDir "_CodeSignature"
+    if (Test-Path -LiteralPath $rootSig) {
+        Remove-Item -LiteralPath $rootSig -Recurse -Force
+    }
+
     Write-Host "[6/6] Compressing final StardewValley-1.6.15-iOS-SMAPI-unsigned.ipa..."
     $finalIpa = Join-Path $OutputDir "StardewValley-1.6.15-iOS-SMAPI-unsigned.ipa"
     if (Test-Path -LiteralPath $finalIpa) { Remove-Item -LiteralPath $finalIpa -Force }
@@ -163,10 +169,82 @@ try {
         $fs.Dispose()
     }
 
-    # Verify zip integrity & SHA-256
+    # Patch ZIP Central Directory VersionMadeBy HostOS byte from 0 (DOS) -> 3 (Unix) so iOS unzippers
+    # (LiveContainer / TrollStore / SideStore / libzip) honor 0100755 executable bits on Mach-O binaries!
+    $patchFs = [System.IO.File]::Open($finalIpa, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite)
+    try {
+        $tailLen = [Math]::Min($patchFs.Length, 65536)
+        $tail = New-Object byte[] $tailLen
+        $patchFs.Seek($patchFs.Length - $tailLen, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $patchFs.Read($tail, 0, $tailLen) | Out-Null
+        $eocd = -1
+        for ($i = $tailLen - 22; $i -ge 0; $i--) {
+            if ($tail[$i] -eq 0x50 -and $tail[$i+1] -eq 0x4B -and $tail[$i+2] -eq 0x05 -and $tail[$i+3] -eq 0x06) {
+                $eocd = $i; break
+            }
+        }
+        if ($eocd -lt 0) { throw "ZIP EOCD header not found" }
+        $cdSize = [BitConverter]::ToUInt32($tail, $eocd + 12)
+        $cdOffset = [BitConverter]::ToUInt32($tail, $eocd + 16)
+        $cdBuf = New-Object byte[] $cdSize
+        $patchFs.Seek($cdOffset, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $patchFs.Read($cdBuf, 0, $cdSize) | Out-Null
+
+        $pos = 0
+        $patchedCd = 0
+        while ($pos + 46 -le $cdBuf.Length) {
+            if ($cdBuf[$pos] -ne 0x50 -or $cdBuf[$pos+1] -ne 0x4B -or $cdBuf[$pos+2] -ne 0x01 -or $cdBuf[$pos+3] -ne 0x02) {
+                throw "Invalid Central Directory signature at offset $pos"
+            }
+            # VersionMadeBy is at offset +4 (low byte = ZIP spec version, high byte = HostOS = 3 for Unix)
+            $cdBuf[$pos + 5] = 0x03
+            $nameLen = [BitConverter]::ToUInt16($cdBuf, $pos + 28)
+            $extraLen = [BitConverter]::ToUInt16($cdBuf, $pos + 30)
+            $commentLen = [BitConverter]::ToUInt16($cdBuf, $pos + 32)
+            $pos += 46 + $nameLen + $extraLen + $commentLen
+            $patchedCd++
+        }
+        $patchFs.Seek($cdOffset, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $patchFs.Write($cdBuf, 0, $cdBuf.Length)
+        Write-Host "  Set Unix HostOS (0x03) on $patchedCd ZIP Central Directory entries"
+    }
+    finally {
+        $patchFs.Dispose()
+    }
+
+    # Verify zip integrity, required assemblies, Unix exec bits, and SHA-256
     $verify = [System.IO.Compression.ZipFile]::OpenRead($finalIpa)
-    $entryCount = $verify.Entries.Count
-    $verify.Dispose()
+    try {
+        $entryCount = $verify.Entries.Count
+        foreach ($must in @(
+            "Payload/StardewValley.app/StardewValley",
+            "Payload/StardewValley.app/Info.plist",
+            "Payload/StardewValley.app/Frameworks/libSkiaSharp.framework/libSkiaSharp",
+            "Payload/StardewValley.app/dotnet/System.Private.CoreLib.dll",
+            "Payload/StardewValley.app/dotnet/StardewModdingAPI.dll",
+            "Payload/StardewValley.app/dotnet/Stardew Valley.dll",
+            "Payload/StardewValley.app/dotnet/MonoGame.Framework.dll",
+            "Payload/StardewValley.app/dotnet/System.Data.HashFunction.xxHash.dll",
+            "Payload/StardewValley.app/dotnet/Mono.Cecil.Rocks.dll",
+            "Payload/StardewValley.app/dotnet/SkiaSharp.dll",
+            "Payload/StardewValley.app/dotnet/0Harmony.dll",
+            "Payload/StardewValley.app/dotnet/StS2Mono.Harmony.dll",
+            "Payload/StardewValley.app/dotnet/SVMono.Bootstrap.dll",
+            "Payload/StardewValley.app/dotnet/SVMono.GameFixes.dll",
+            "Payload/StardewValley.app/Content/Effects/ShadowRemove.mgfxo"
+        )) {
+            $e = $verify.GetEntry($must)
+            if ($null -eq $e) { throw "Verification failed: missing $must in final IPA!" }
+            if ($must -eq "Payload/StardewValley.app/StardewValley" -or $must -match '/libSkiaSharp$') {
+                if (($e.ExternalAttributes -band 0xFFFF0000) -ne 0x81ED0000) {
+                    throw "Verification failed: $must lacks 0100755 exec bit!"
+                }
+            }
+        }
+    }
+    finally {
+        $verify.Dispose()
+    }
     $hash = (Get-FileHash -LiteralPath $finalIpa -Algorithm SHA256).Hash.ToLowerInvariant()
     $sizeMB = [Math]::Round((Get-Item -LiteralPath $finalIpa).Length / 1MB, 2)
 
