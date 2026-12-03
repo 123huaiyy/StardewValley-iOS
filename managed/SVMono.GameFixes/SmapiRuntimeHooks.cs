@@ -12,14 +12,26 @@ public static class SmapiRuntimeHooks
     [DllImport("__Internal", EntryPoint = "sv_overlay_set_loading_status")]
     private static extern void NativeSetLoadingStatus([MarshalAs(UnmanagedType.LPUTF8Str)] string status);
 
+    [DllImport("__Internal", EntryPoint = "sv_overlay_set_loading_progress")]
+    private static extern void NativeSetLoadingProgress(float progress, [MarshalAs(UnmanagedType.LPUTF8Str)] string status);
+
     public static string? ActiveModId { get; private set; }
     public static string? ActiveModName { get; private set; }
     public static string? ActiveModDir { get; private set; }
     public static string? ActiveModEntryDll { get; private set; }
+    public static int TotalModCount { get; private set; }
     public static int LoadedModCount { get; private set; }
+    public static int TotalCodeModCount { get; private set; }
+    public static int LaunchedCodeModCount { get; private set; }
+    public static int StreamedOggCount { get; private set; }
+    public static bool StartupCompleted;
+    public static bool IsPostLoadMods { get; private set; }
 
     private static long lastStatusTickMs;
     private static int pendingReportWrites;
+    private static int loadedStartupAssetCount;
+    private static float currentProgress;
+    private static readonly HashSet<string> ScannedModFolders = new(StringComparer.OrdinalIgnoreCase);
 
     public static void ReportLoadingStatus(string status)
     {
@@ -35,13 +47,196 @@ public static class SmapiRuntimeHooks
         }
     }
 
+    public static void ReportLoadingProgress(float progress, string status)
+    {
+        if (string.IsNullOrEmpty(status))
+        {
+            currentProgress = 1.0f;
+        }
+        else
+        {
+            float clamped = Math.Clamp(progress, 0.01f, 0.99f);
+            if (clamped > currentProgress)
+                currentProgress = clamped;
+        }
+
+        if (!OperatingSystem.IsIOS())
+            return;
+        try
+        {
+            NativeSetLoadingProgress(string.IsNullOrEmpty(status) ? 1.0f : currentProgress, status ?? "");
+        }
+        catch
+        {
+            try { NativeSetLoadingStatus(status ?? ""); } catch { }
+        }
+    }
+
+    public static void OnLoadModsBegin(int totalMods)
+    {
+        TotalModCount = Math.Max(0, totalMods);
+        ReportLoadingProgress(0.05f, TotalModCount > 0 ? $"① 开始载入 {TotalModCount} 个模组..." : "① 正在扫描模组...");
+    }
+
+    public static void OnModEntriesBegin(int totalCodeMods)
+    {
+        TotalCodeModCount = Math.Max(0, totalCodeMods);
+        LaunchedCodeModCount = 0;
+        ReportLoadingProgress(0.30f, TotalCodeModCount > 0 ? $"② 初始化 {TotalCodeModCount} 个代码模组与补丁..." : "② 正在初始化模组...");
+    }
+
+    public static void OnModEntryStart(object? modMetadata)
+    {
+        LaunchedCodeModCount++;
+        long now = Environment.TickCount64;
+        if (LaunchedCodeModCount > 3 && LaunchedCodeModCount < TotalCodeModCount && now - lastStatusTickMs < 90)
+            return;
+
+        lastStatusTickMs = now;
+        string displayName = "";
+        try
+        {
+            if (modMetadata != null)
+                displayName = modMetadata.GetType().GetProperty("DisplayName")?.GetValue(modMetadata) as string ?? "";
+        }
+        catch { }
+
+        float ratio = TotalCodeModCount > 0 ? Math.Min(1f, (float)LaunchedCodeModCount / TotalCodeModCount) : 0.5f;
+        float progress = 0.30f + 0.25f * ratio;
+        int total = TotalCodeModCount > 0 ? TotalCodeModCount : LaunchedCodeModCount;
+        string label = string.IsNullOrEmpty(displayName)
+            ? $"② 初始化与补丁 {LaunchedCodeModCount}/{total}"
+            : $"② 初始化与补丁 {LaunchedCodeModCount}/{total} · {Shorten(displayName, 24)}";
+        ReportLoadingProgress(progress, label);
+    }
+
+    public static void OnModsLoadedReady()
+    {
+        IsPostLoadMods = true;
+        ReportLoadingProgress(0.56f, "③ 模组载入完毕 · 正在解析内容包...");
+    }
+
+    public static void OnStartupModFileActivity(string normalizedPath)
+    {
+        if (StartupCompleted || !IsPostLoadMods || string.IsNullOrEmpty(normalizedPath))
+            return;
+
+        int idx = normalizedPath.IndexOf("/mods/", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+            return;
+
+        int start = idx + 6;
+        if (start >= normalizedPath.Length)
+            return;
+        int end = normalizedPath.IndexOf('/', start);
+        string folder = end > start ? normalizedPath.Substring(start, end - start) : normalizedPath.Substring(start);
+        if (string.IsNullOrEmpty(folder) || folder[0] == '.')
+            return;
+
+        bool added;
+        int count;
+        lock (ScannedModFolders)
+        {
+            added = ScannedModFolders.Add(folder);
+            count = ScannedModFolders.Count;
+        }
+
+        long now = Environment.TickCount64;
+        if (!added && now - lastStatusTickMs < 220)
+            return;
+        if (now - lastStatusTickMs < 140)
+            return;
+
+        lastStatusTickMs = now;
+        int expectedPacks = Math.Max(16, TotalModCount - TotalCodeModCount);
+        float ratio = Math.Min(1f, (float)count / expectedPacks);
+        float progress = 0.56f + 0.24f * ratio;
+        ReportLoadingProgress(progress, $"③ 解析内容包 ({count} 个) · {Shorten(folder, 24)}");
+    }
+
+    /// <summary>
+    /// Replaces AudioCueData.StreamedVorbis check in StardewValley.Audio.AudioCueModificationManager.
+    /// Automatically upgrades any mod .ogg >= 64 KB to native OggStreamSoundEffect on iOS,
+    /// eliminating ~2+ minutes of pure-C# NVorbis interpreter decoding and ~800 MB-1 GB of PCM RAM on boot!
+    /// </summary>
+    public static bool ShouldStreamOggOnIOS(bool origStreamedVorbis, string? filePath)
+    {
+        bool shouldStream = origStreamedVorbis;
+        if (!shouldStream && OperatingSystem.IsIOS() && !string.IsNullOrEmpty(filePath))
+        {
+            try
+            {
+                var fi = new FileInfo(filePath);
+                if (fi.Exists && fi.Length >= 64L * 1024L)
+                    shouldStream = true;
+            }
+            catch { }
+        }
+
+        if (shouldStream)
+        {
+            StreamedOggCount++;
+            if (!StartupCompleted)
+            {
+                long now = Environment.TickCount64;
+                if (StreamedOggCount <= 2 || now - lastStatusTickMs >= 120)
+                {
+                    lastStatusTickMs = now;
+                    float progress = 0.80f + 0.06f * Math.Min(1f, StreamedOggCount / 120f);
+                    ReportLoadingProgress(progress, $"④ 流式优化模组音频 (已加速 {StreamedOggCount} 首)");
+                }
+            }
+        }
+        return shouldStream;
+    }
+
+    public static void OnStartupAssetLoaded(string? assetName)
+    {
+        if (StartupCompleted || !IsPostLoadMods || string.IsNullOrEmpty(assetName))
+            return;
+
+        loadedStartupAssetCount++;
+        long now = Environment.TickCount64;
+        if (loadedStartupAssetCount > 3 && now - lastStatusTickMs < 150)
+            return;
+
+        lastStatusTickMs = now;
+        float progress = 0.85f + 0.13f * Math.Min(1f, loadedStartupAssetCount / 400f);
+        ReportLoadingProgress(progress, $"⑤ 加载贴图与立绘 ({loadedStartupAssetCount} 项) · {Shorten(assetName, 24)}");
+    }
+
+    public static void MarkStartupComplete()
+    {
+        if (StartupCompleted)
+            return;
+        StartupCompleted = true;
+        lock (ScannedModFolders)
+            ScannedModFolders.Clear();
+        if (StreamedOggCount > 0)
+            Console.WriteLine($"[SVMono] OGG streaming boost accelerated {StreamedOggCount} mod audio cues at startup");
+        ReportLoadingProgress(1.0f, "");
+    }
+
+    private static string Shorten(string s, int maxLen) =>
+        s.Length > maxLen ? s.Substring(0, maxLen - 1) + "…" : s;
+
     public static void InitializeSession()
     {
         try
         {
+            TotalModCount = 0;
             LoadedModCount = 0;
+            TotalCodeModCount = 0;
+            LaunchedCodeModCount = 0;
+            StreamedOggCount = 0;
+            loadedStartupAssetCount = 0;
+            StartupCompleted = false;
+            IsPostLoadMods = false;
+            currentProgress = 0.02f;
             pendingReportWrites = 0;
             lastStatusTickMs = 0;
+            lock (ScannedModFolders)
+                ScannedModFolders.Clear();
 
             Directory.CreateDirectory(ModControlStore.DocumentsDir);
             Directory.CreateDirectory(ModControlStore.ModsDir);
@@ -130,11 +325,14 @@ public static class SmapiRuntimeHooks
         ModCrashSentinel.Enter(id, ActiveModName, "加载与初始化");
 
         long now = Environment.TickCount64;
-        if (LoadedModCount <= 5 || now - lastStatusTickMs >= 100)
+        if (LoadedModCount <= 5 || LoadedModCount == TotalModCount || now - lastStatusTickMs >= 90)
         {
             lastStatusTickMs = now;
-            string shortName = ActiveModName.Length > 28 ? ActiveModName.Substring(0, 27) + "…" : ActiveModName;
-            ReportLoadingStatus($"正在加载模组 (第 {LoadedModCount} 个): {shortName}");
+            string shortName = Shorten(ActiveModName, 24);
+            float ratio = TotalModCount > 0 ? Math.Min(1f, (float)LoadedModCount / TotalModCount) : 0.5f;
+            float progress = 0.05f + 0.25f * ratio;
+            int total = TotalModCount > 0 ? TotalModCount : LoadedModCount;
+            ReportLoadingProgress(progress, $"① 载入模组 {LoadedModCount}/{total} · {shortName}");
         }
     }
 

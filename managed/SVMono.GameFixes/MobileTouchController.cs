@@ -69,17 +69,15 @@ public static class MobileTouchController
                     ModControlStore.FlushReport();
                     MemoryPressureGuard.ForceReclaim("post-mod-load");
                     int count = SmapiRuntimeHooks.LoadedModCount;
-                    SmapiRuntimeHooks.ReportLoadingStatus(
-                        count > 0
-                            ? $"已载入 {count} 个模组 · 正在应用内容包与贴图..."
-                            : "正在初始化游戏资源...");
+                    if (count == 0)
+                        SmapiRuntimeHooks.ReportLoadingProgress(0.65f, "正在初始化游戏资源...");
                 }
                 else if (startupTickCount >= 6)
                 {
                     startupHudDismissed = true;
                     ModControlStore.FlushReport();
                     MemoryPressureGuard.ForceReclaim("title-ready");
-                    SmapiRuntimeHooks.ReportLoadingStatus("");
+                    SmapiRuntimeHooks.MarkStartupComplete();
                 }
             }
             else

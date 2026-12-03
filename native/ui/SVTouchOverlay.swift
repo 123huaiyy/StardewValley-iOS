@@ -131,6 +131,7 @@ struct SVRootOverlayView: View {
                 VStack {
                     SVLoadingStatusBanner(
                         status: state.loadingStatus,
+                        progress: state.loadingProgress,
                         elapsedSeconds: state.loadingElapsedSeconds,
                         memoryText: state.loadingMemoryText,
                         memoryRatio: state.loadingMemoryRatio
@@ -166,6 +167,7 @@ struct SVRootOverlayView: View {
 
 private struct SVLoadingStatusBanner: View {
     let status: String
+    let progress: Double
     let elapsedSeconds: Int
     let memoryText: String
     let memoryRatio: Double
@@ -176,6 +178,10 @@ private struct SVLoadingStatusBanner: View {
         return String(format: "%02d:%02d", mins, secs)
     }
 
+    private var percentText: String {
+        "\(Int((min(1.0, max(0.0, progress)) * 100.0).rounded()))%"
+    }
+
     private var memoryColor: Color {
         if memoryRatio >= 0.86 { return Color(red: 1.0, green: 0.42, blue: 0.38) }
         if memoryRatio >= 0.72 { return Color(red: 1.0, green: 0.78, blue: 0.34) }
@@ -183,58 +189,87 @@ private struct SVLoadingStatusBanner: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            ProgressView()
-                .progressViewStyle(.circular)
-                .tint(Color(red: 1.0, green: 0.85, blue: 0.42))
-                .scaleEffect(0.88)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .tint(Color(red: 1.0, green: 0.85, blue: 0.42))
+                    .scaleEffect(0.82)
 
-            VStack(alignment: .leading, spacing: 2) {
                 Text(status)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(Color(red: 1.0, green: 0.96, blue: 0.86))
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Text("大型模组包首次加载需 2~5 分钟，请勿切出应用")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(Color(red: 0.92, green: 0.82, blue: 0.62).opacity(0.86))
-                    .lineLimit(1)
-            }
+                Spacer(minLength: 4)
 
-            if !memoryText.isEmpty {
-                Text(memoryText)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                Text(percentText)
+                    .font(.system(size: 11.5, weight: .heavy, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundColor(memoryColor)
+                    .foregroundColor(Color(red: 1.0, green: 0.92, blue: 0.52))
                     .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color(red: 0.35, green: 0.22, blue: 0.08).opacity(0.85))
+                    )
+
+                if !memoryText.isEmpty {
+                    Text(memoryText)
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundColor(memoryColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color.black.opacity(0.35))
+                        )
+                }
+
+                Text(elapsedText)
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.42))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
                     .background(
                         RoundedRectangle(cornerRadius: 6)
                             .fill(Color.black.opacity(0.35))
                     )
             }
 
-            Text(elapsedText)
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                .monospacedDigit()
-                .foregroundColor(Color(red: 1.0, green: 0.85, blue: 0.42))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.black.opacity(0.35))
-                )
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.black.opacity(0.42))
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.95, green: 0.72, blue: 0.24),
+                                    Color(red: 0.46, green: 0.86, blue: 0.45),
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(8, geo.size.width * CGFloat(min(1.0, max(0.02, progress)))))
+                        .animation(.easeOut(duration: 0.25), value: progress)
+                }
+            }
+            .frame(height: 6)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .frame(maxWidth: 560)
         .background(
             RoundedRectangle(cornerRadius: 14)
-                .fill(Color(red: 0.16, green: 0.10, blue: 0.05).opacity(0.90))
+                .fill(Color(red: 0.16, green: 0.10, blue: 0.05).opacity(0.92))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14)
-                        .stroke(Color(red: 0.90, green: 0.70, blue: 0.30).opacity(0.82), lineWidth: 1.2)
+                        .stroke(Color(red: 0.90, green: 0.70, blue: 0.30).opacity(0.84), lineWidth: 1.2)
                 )
                 .shadow(color: .black.opacity(0.50), radius: 8, x: 0, y: 3)
         )

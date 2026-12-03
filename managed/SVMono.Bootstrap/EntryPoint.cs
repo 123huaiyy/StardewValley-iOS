@@ -39,7 +39,7 @@ public static class EntryPoint
 
             if (!File.Exists(disableSmapiFlag) && File.Exists(smapiPath))
             {
-                SmapiRuntimeHooks.ReportLoadingStatus("正在启动 SMAPI 4.5.2...");
+                SmapiRuntimeHooks.ReportLoadingProgress(0.03f, "正在启动 SMAPI 4.5.2...");
                 Console.WriteLine($"[SVMono.Bootstrap] Launching SMAPI from {smapiPath} (mods={ModControlStore.ModsDir})");
                 Console.Out.Flush();
                 Assembly smapiAsm = Assembly.LoadFrom(smapiPath);
@@ -59,7 +59,7 @@ public static class EntryPoint
             if (!File.Exists(gamePath))
                 throw new FileNotFoundException("Stardew Valley.dll not found in Documents/dotnet", gamePath);
 
-            SmapiRuntimeHooks.ReportLoadingStatus("正在初始化星露谷物语...");
+            SmapiRuntimeHooks.ReportLoadingProgress(0.20f, "正在初始化星露谷物语...");
             Console.WriteLine($"[SVMono.Bootstrap] Launching vanilla Stardew Valley from {gamePath}");
             Console.Out.Flush();
             Assembly gameAsm = Assembly.LoadFrom(gamePath);

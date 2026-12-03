@@ -24,6 +24,7 @@ void sv_overlay_prompt_text_input(const char *title, const char *initial_text);
 
 // Update the non-blocking startup / mod-loading progress banner (pass "" to hide).
 void sv_overlay_set_loading_status(const char *status_utf8);
+void sv_overlay_set_loading_progress(float progress, const char *status_utf8);
 
 // Helper exports for SwiftUI to query app directories and live memory footprint.
 const char *sv_bridge_get_documents_dir(void);

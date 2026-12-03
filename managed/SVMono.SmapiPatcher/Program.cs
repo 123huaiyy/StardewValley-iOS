@@ -217,6 +217,14 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
     HookTryLoadMod(tryLoadMod, onEnter, onExit);
     Console.WriteLine("  Hooked SCore.TryLoadMod (Crash Sentinel + ModControlStore + CompatReport)");
 
+    // 6b. Hook SCore.LoadMods for exact total mod count, Entry() progress, and phase transitions
+    MethodDefinition? loadMods = scoreType.Methods.FirstOrDefault(m => m.Name == "LoadMods" && m.Parameters.Count == 4 && m.HasBody);
+    if (loadMods != null)
+    {
+        HookLoadModsProgress(mod, loadMods, hooksType);
+        Console.WriteLine("  Hooked SCore.LoadMods (live mod/Entry/ready progress bar)");
+    }
+
     // 7. Replace BaseContentManager.RawLoad<T>'s GetFunctionPointer + Activator.CreateInstance(Func<string,T>)
     //    hack with a direct non-virtual CIL `call ContentManager::Load<T>(string)`.
     //    On Mono 9 Interpreter (MONO_AOT_MODE_INTERP), MethodHandle.GetFunctionPointer() returns a native AOT
@@ -225,8 +233,8 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
     MethodDefinition? rawLoad = baseCmType?.Methods.FirstOrDefault(m => m.Name == "RawLoad" && m.HasGenericParameters && m.Parameters.Count == 2);
     if (rawLoad == null || !rawLoad.HasBody)
         throw new InvalidOperationException("BaseContentManager.RawLoad<T>(IAssetName, bool) not found");
-    PatchBaseContentManagerRawLoad(mod, rawLoad);
-    Console.WriteLine("  Patched BaseContentManager.RawLoad<T> (direct CIL call ContentManager::Load<T>, zero GetFunctionPointer)");
+    PatchBaseContentManagerRawLoad(mod, rawLoad, hooksType);
+    Console.WriteLine("  Patched BaseContentManager.RawLoad<T> (direct CIL call ContentManager::Load<T> + startup asset progress)");
 
     // 8. Force SConfig.UseCaseInsensitivePaths -> true on iOS APFS!
     //    macOS APFS is usually case-insensitive so SMAPI disables CaseInsensitiveFileLookup for Platform.Mac,
@@ -289,7 +297,83 @@ static void HookTryLoadMod(MethodDefinition method, MethodReference onEnter, Met
     body.OptimizeMacros();
 }
 
-static void PatchBaseContentManagerRawLoad(ModuleDefinition mod, MethodDefinition rawLoad)
+static void HookLoadModsProgress(ModuleDefinition mod, MethodDefinition loadMods, TypeDefinition hooksType)
+{
+    var body = loadMods.Body;
+    body.SimplifyMacros();
+    ILProcessor il = body.GetILProcessor();
+
+    MethodReference onBegin = mod.ImportReference(RequireMethod(hooksType, "OnLoadModsBegin", 1));
+    MethodReference onEntriesBegin = mod.ImportReference(RequireMethod(hooksType, "OnModEntriesBegin", 1));
+    MethodReference onEntryStart = mod.ImportReference(RequireMethod(hooksType, "OnModEntryStart", 1));
+    MethodReference onReady = mod.ImportReference(RequireMethod(hooksType, "OnModsLoadedReady", 0));
+
+    // 1. Entry: OnLoadModsBegin(mods.Length)
+    Instruction first = body.Instructions[0];
+    il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
+    il.InsertBefore(first, il.Create(OpCodes.Ldlen));
+    il.InsertBefore(first, il.Create(OpCodes.Conv_I4));
+    il.InsertBefore(first, il.Create(OpCodes.Call, onBegin));
+
+    // 2. "Launching mods..." -> find following stloc storing code-mod IModMetadata[] array -> OnModEntriesBegin(arr.Length)
+    var instrs = body.Instructions.ToList();
+    for (int i = 0; i < instrs.Count; i++)
+    {
+        if (instrs[i].OpCode == OpCodes.Ldstr && instrs[i].Operand as string == "Launching mods...")
+        {
+            for (int j = i + 1; j < Math.Min(instrs.Count, i + 10); j++)
+            {
+                if (instrs[j].OpCode == OpCodes.Stloc && instrs[j].Operand is VariableDefinition arrVar
+                    && arrVar.VariableType.IsArray)
+                {
+                    Instruction anchor = instrs[j];
+                    Instruction i1 = il.Create(OpCodes.Ldloc, arrVar);
+                    Instruction i2 = il.Create(OpCodes.Ldlen);
+                    Instruction i3 = il.Create(OpCodes.Conv_I4);
+                    Instruction i4 = il.Create(OpCodes.Call, onEntriesBegin);
+                    il.InsertAfter(anchor, i1);
+                    il.InsertAfter(i1, i2);
+                    il.InsertAfter(i2, i3);
+                    il.InsertAfter(i3, i4);
+                    break;
+                }
+            }
+        }
+        else if (instrs[i].OpCode == OpCodes.Callvirt && instrs[i].Operand is MethodReference mr
+            && mr.Name == "Entry" && mr.DeclaringType?.FullName == "StardewModdingAPI.IMod")
+        {
+            // Find the Stack<IModMetadata>::Push(metaVar) right above IMod::Entry and insert OnModEntryStart(metaVar) right after Push.
+            for (int j = i - 1; j >= Math.Max(0, i - 10); j--)
+            {
+                if (instrs[j].OpCode == OpCodes.Callvirt && instrs[j].Operand is MethodReference pushMr && pushMr.Name == "Push"
+                    && j > 0 && instrs[j - 1].OpCode == OpCodes.Ldloc && instrs[j - 1].Operand is VariableDefinition metaVar)
+                {
+                    Instruction pushCall = instrs[j];
+                    Instruction l1 = il.Create(OpCodes.Ldloc, metaVar);
+                    Instruction l2 = il.Create(OpCodes.Call, onEntryStart);
+                    il.InsertAfter(pushCall, l1);
+                    il.InsertAfter(l1, l2);
+                    break;
+                }
+            }
+        }
+        else if (instrs[i].OpCode == OpCodes.Ldstr && instrs[i].Operand as string == "Mods loaded and ready!")
+        {
+            for (int j = i + 1; j < Math.Min(instrs.Count, i + 5); j++)
+            {
+                if (instrs[j].OpCode == OpCodes.Callvirt && instrs[j].Operand is MethodReference logMr && logMr.Name == "Log")
+                {
+                    il.InsertAfter(instrs[j], il.Create(OpCodes.Call, onReady));
+                    break;
+                }
+            }
+        }
+    }
+
+    body.OptimizeMacros();
+}
+
+static void PatchBaseContentManagerRawLoad(ModuleDefinition mod, MethodDefinition rawLoad, TypeDefinition hooksType)
 {
     var body = rawLoad.Body;
     body.SimplifyMacros();
@@ -333,13 +417,22 @@ static void PatchBaseContentManagerRawLoad(ModuleDefinition mod, MethodDefinitio
     var loadGim = new GenericInstanceMethod(loadDef);
     loadGim.GenericArguments.Add(rawLoad.GenericParameters[0]);
 
+    FieldReference startupDoneField = mod.ImportReference(hooksType.Fields.First(f => f.Name == "StartupCompleted"));
+    MethodReference onAssetLoaded = mod.ImportReference(RequireMethod(hooksType, "OnStartupAssetLoaded", 1));
+
     body.Instructions.Clear();
     body.ExceptionHandlers.Clear();
     body.Variables.Clear();
     body.InitLocals = false;
 
     ILProcessor il = body.GetILProcessor();
-    il.Append(il.Create(OpCodes.Ldarg_2));
+    Instruction afterProgress = il.Create(OpCodes.Ldarg_2);
+    il.Append(il.Create(OpCodes.Ldsfld, startupDoneField));
+    il.Append(il.Create(OpCodes.Brtrue, afterProgress));
+    il.Append(il.Create(OpCodes.Ldarg_1));
+    il.Append(il.Create(OpCodes.Callvirt, getNameRef));
+    il.Append(il.Create(OpCodes.Call, onAssetLoaded));
+    il.Append(afterProgress);
     il.Append(il.Create(OpCodes.Brfalse, fallbackTail[0]));
     il.Append(il.Create(OpCodes.Ldarg_0));
     il.Append(il.Create(OpCodes.Ldarg_1));
@@ -598,6 +691,37 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
                 }
             }
             Console.WriteLine($"  Stardew Valley.dll: iOS guards (SetApartmentState + Process.Start): {iosGuardEdits} call sites");
+        }
+
+        // AudioCueModificationManager.ApplyCueModification -> iOS OGG streaming boost (>= 64 KB -> OggStreamSoundEffect)
+        // Eliminates ~2+ minutes of pure-C# NVorbis interpreter decoding and ~800 MB-1 GB of pre-decoded PCM RAM!
+        TypeDefinition? acmType = mod.GetType("StardewValley.Audio.AudioCueModificationManager");
+        MethodDefinition? applyCue = acmType?.Methods.FirstOrDefault(m => m.Name == "ApplyCueModification" && m.Parameters.Count == 1 && m.HasBody);
+        TypeDefinition? hooksForGame = fixes.MainModule.GetType("SVMono.GameFixes.SmapiRuntimeHooks");
+        if (applyCue != null && hooksForGame != null)
+        {
+            MethodReference shouldStreamOgg = mod.ImportReference(RequireMethod(hooksForGame, "ShouldStreamOggOnIOS", 2));
+            applyCue.Body.SimplifyMacros();
+            ILProcessor il = applyCue.Body.GetILProcessor();
+            int oggBoostSites = 0;
+            foreach (Instruction ins in applyCue.Body.Instructions.ToList())
+            {
+                if (ins.OpCode == OpCodes.Ldfld && ins.Operand is FieldReference fr && fr.Name == "StreamedVorbis"
+                    && ins.Next != null && (ins.Next.OpCode == OpCodes.Brfalse || ins.Next.OpCode == OpCodes.Brfalse_S)
+                    && ins.Next.Next != null && ins.Next.Next.OpCode == OpCodes.Ldloc
+                    && ins.Next.Next.Operand is VariableDefinition filePathVar)
+                {
+                    Instruction brFalse = ins.Next;
+                    il.InsertBefore(brFalse, il.Create(OpCodes.Ldloc, filePathVar));
+                    il.InsertBefore(brFalse, il.Create(OpCodes.Call, shouldStreamOgg));
+                    oggBoostSites++;
+                    break;
+                }
+            }
+            applyCue.Body.OptimizeMacros();
+            if (oggBoostSites != 1)
+                throw new InvalidOperationException($"Expected 1 StreamedVorbis site in ApplyCueModification, found {oggBoostSites}");
+            Console.WriteLine("  Stardew Valley.dll: AudioCueModificationManager -> iOS OGG streaming boost (>= 64 KB)");
         }
 
         resolver.SynthesizeMissing(mod);

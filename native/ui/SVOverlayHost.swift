@@ -44,6 +44,7 @@ final class SVOverlayState: ObservableObject {
     @Published var hudScale: Double = 1.0 { didSet { saveConfig() } }
     @Published var toastMessage: String? = nil
     @Published var loadingStatus: String = "正在初始化 Mono 与 SMAPI..."
+    @Published var loadingProgress: Double = 0.02
     @Published var loadingElapsedSeconds: Int = 0
     @Published var loadingMemoryText: String = ""
     @Published var loadingMemoryRatio: Double = 0.0
@@ -64,15 +65,27 @@ final class SVOverlayState: ObservableObject {
     }
 
     func setLoadingStatus(_ status: String) {
+        setLoadingProgress(nil, status: status)
+    }
+
+    func setLoadingProgress(_ progress: Double?, status: String) {
         DispatchQueue.main.async {
+            let wasEmpty = self.loadingStatus.isEmpty
             self.loadingStatus = status
             if status.isEmpty {
+                self.loadingProgress = 1.0
                 self.loadingTimer?.invalidate()
                 self.loadingTimer = nil
-            } else if self.loadingTimer == nil {
-                self.loadingStartDate = Date()
-                self.loadingElapsedSeconds = 0
-                self.startLoadingTimerLocked()
+            } else {
+                if let p = progress {
+                    let clamped = min(0.99, max(0.01, p))
+                    self.loadingProgress = wasEmpty ? clamped : max(self.loadingProgress, clamped)
+                }
+                if self.loadingTimer == nil {
+                    self.loadingStartDate = Date()
+                    self.loadingElapsedSeconds = 0
+                    self.startLoadingTimerLocked()
+                }
             }
         }
     }
@@ -298,4 +311,10 @@ public func sv_overlay_prompt_text_input(_ titlePtr: UnsafePointer<CChar>?, _ in
 public func sv_overlay_set_loading_status(_ statusPtr: UnsafePointer<CChar>?) {
     let status = statusPtr.map { String(cString: $0) } ?? ""
     SVOverlayState.shared.setLoadingStatus(status)
+}
+
+@_cdecl("sv_overlay_set_loading_progress")
+public func sv_overlay_set_loading_progress(_ progress: Float, _ statusPtr: UnsafePointer<CChar>?) {
+    let status = statusPtr.map { String(cString: $0) } ?? ""
+    SVOverlayState.shared.setLoadingProgress(Double(progress), status: status)
 }

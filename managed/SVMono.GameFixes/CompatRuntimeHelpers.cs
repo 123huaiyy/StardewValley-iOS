@@ -174,6 +174,8 @@ public static class CompatFileIo
         if (string.IsNullOrWhiteSpace(path))
             return path;
         string p = NormalizeSeparators(path);
+        if (!SmapiRuntimeHooks.StartupCompleted && SmapiRuntimeHooks.IsPostLoadMods)
+            SmapiRuntimeHooks.OnStartupModFileActivity(p);
         if (File.Exists(p) || Directory.Exists(p))
             return p;
         return ResolveCaseInsensitive(p) ?? p;
