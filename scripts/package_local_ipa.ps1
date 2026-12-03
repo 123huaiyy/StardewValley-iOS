@@ -16,9 +16,9 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -AssemblyName System.Drawing
 
-$shellIpa = Join-Path $CiArtifactDir "StardewValley-iOS-Shell-unsigned.ipa"
-$dotnetZip = Join-Path $CiArtifactDir "SVMono-dotnet-base.zip"
-$patcherExe = Join-Path $CiArtifactDir "SVMono.SmapiPatcher.exe"
+$shellIpa = (Get-ChildItem -LiteralPath $CiArtifactDir -Recurse -Filter "StardewValley-iOS-Shell-unsigned.ipa" -File | Select-Object -First 1).FullName
+$dotnetZip = (Get-ChildItem -LiteralPath $CiArtifactDir -Recurse -Filter "SVMono-dotnet-base.zip" -File | Select-Object -First 1).FullName
+$patcherExe = (Get-ChildItem -LiteralPath $CiArtifactDir -Recurse -Filter "SVMono.SmapiPatcher.exe" -File | Select-Object -First 1).FullName
 
 foreach ($req in @($shellIpa, $dotnetZip, $patcherExe, (Join-Path $PcGameDir "Stardew Valley.dll"), (Join-Path $PcGameDir "Content"))) {
     if (!(Test-Path -LiteralPath $req)) {

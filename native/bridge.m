@@ -680,15 +680,19 @@ static int boot_mono_and_run(void) {
     if (rc != 0)
         return rc;
 
-    mono_gc_init_finalizer_thread();
-    install_crash_logger();
-
     typedef int (*sv_entry_fn)(void);
     sv_entry_fn entry = NULL;
     rc = monovm_create_delegate("SVMono.Bootstrap", "SVMono.Bootstrap.EntryPoint", "Run", (void **)&entry);
     sv_blog("monovm_create_delegate(SVMono.Bootstrap) -> 0x%x, fn=%p", rc, (void *)entry);
     if (rc != 0 || !entry)
         return rc ? rc : -1;
+
+    // Mono lazily initializes the VM inside the first monovm_create_delegate() call.
+    // Start the GC finalizer thread and install our crash logger ONLY after Mono is live
+    // (otherwise mono_gc_init_finalizer_thread asserts in mono-threads-coop.h:48).
+    mono_gc_init_finalizer_thread();
+    sv_blog("finalizer thread started");
+    install_crash_logger();
 
     sv_blog("entering SVMono.Bootstrap.EntryPoint.Run()");
     int game_rc = entry();

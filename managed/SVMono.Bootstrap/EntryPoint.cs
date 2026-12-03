@@ -43,7 +43,7 @@ public static class EntryPoint
                 if (main == null)
                     throw new InvalidOperationException("StardewModdingAPI.Program.Main not found");
 
-                string[] args = new[] { "--mods-path", ModControlStore.ModsDir };
+                string[] args = new[] { "--no-terminal", "--mods-path", ModControlStore.ModsDir };
                 main.Invoke(null, new object[] { args });
                 return 0;
             }

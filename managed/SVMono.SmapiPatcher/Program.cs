@@ -140,6 +140,27 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
         Console.WriteLine($"  Redirected Constants.DataPath ({pathEdits} site)");
     }
 
+    // 4b. Force Constants.GetContentFolderPath() -> Path.Combine(EarlyConstants.GamePath, "Content")
+    //     On macOS/Darwin, upstream SMAPI looks for ../../Resources/Content instead of GamePath/Content!
+    MethodDefinition? getContentFolder = constType?.Methods.FirstOrDefault(m => m.Name == "GetContentFolderPath" && m.Parameters.Count == 0);
+    TypeDefinition? earlyConstType = mod.GetType("StardewModdingAPI.EarlyConstants");
+    MethodDefinition? getGamePath = earlyConstType?.Methods.FirstOrDefault(m => m.Name == "get_GamePath");
+    if (getContentFolder != null && getContentFolder.HasBody && getGamePath != null)
+    {
+        MethodReference pathCombine2 = mod.ImportReference(typeof(Path).GetMethod("Combine", new[] { typeof(string), typeof(string) })!);
+        var body = getContentFolder.Body;
+        body.Instructions.Clear();
+        body.ExceptionHandlers.Clear();
+        body.Variables.Clear();
+        body.InitLocals = false;
+        ILProcessor il = body.GetILProcessor();
+        il.Emit(OpCodes.Call, getGamePath);
+        il.Emit(OpCodes.Ldstr, "Content");
+        il.Emit(OpCodes.Call, pathCombine2);
+        il.Emit(OpCodes.Ret);
+        Console.WriteLine("  Redirected Constants.GetContentFolderPath -> GamePath/Content");
+    }
+
     // 5. Intercept AssemblyLoader.Load -> SmapiRuntimeHooks.LoadModAssemblyFromBytes2 & LoadModAssemblyFromFile
     TypeDefinition loaderType = mod.GetType("StardewModdingAPI.Framework.ModLoading.AssemblyLoader")
         ?? throw new InvalidOperationException("AssemblyLoader not found in StardewModdingAPI.dll");
