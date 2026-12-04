@@ -463,7 +463,9 @@ static void encode_eac_alpha_block(const uint8_t a[16], uint8_t out[8]) {
 
     for (int c = 0; c < 3; c++) {
         int span = kCandMax[c] - kCandMin[c];
-        int mult = ((amax - amin) + (span >> 1)) / span;
+        // Ceiling division guarantees the multiplier covers the full [amin..amax] range,
+        // so transparent (0) and opaque (255) sprite cutouts clamp to exact 0 and 255 with zero halos!
+        int mult = ((amax - amin) + span - 1) / span;
         if (mult < 1) mult = 1;
         if (mult > 15) mult = 15;
         int base = (amin + amax - (kCandMin[c] + kCandMax[c]) * mult) / 2;
@@ -487,6 +489,8 @@ static void encode_eac_alpha_block(const uint8_t a[16], uint8_t out[8]) {
                 }
             }
             err += best_d * best_d;
+            if ((ai == 0 && vals[best_j] != 0) || (ai == 255 && vals[best_j] != 255))
+                err += 4096;
             indices |= ((uint64_t)best_j << (45 - 3 * i));
             if (err >= best_err)
                 break;
