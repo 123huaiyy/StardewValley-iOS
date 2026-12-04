@@ -69,7 +69,6 @@ public static class MobileTouchController
     private static FieldInfo? farmerControllerField;
     private static Type? pointType;
     private static ConstructorInfo? pathFindCtor;
-    private static object? cachedOptions;
     private static object? lastTextSubscriber;
     private static int autoAttackCooldown;
     private static int frameTickCounter;
@@ -138,7 +137,8 @@ public static class MobileTouchController
             if (resigning)
                 return;
 
-            object? options = cachedOptions ?? (cachedOptions = optionsField?.GetValue(null));
+            // Always read Game1.options fresh (loading a save replaces Game1.options with a new Options instance).
+            object? options = optionsField?.GetValue(null);
             if (options != null && (frameTickCounter & 3) == 0)
             {
                 int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;

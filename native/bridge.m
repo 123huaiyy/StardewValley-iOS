@@ -54,6 +54,7 @@ extern int monovm_create_delegate(const char *assemblyName, const char *typeName
 extern void *mono_aot_module_System_Private_CoreLib_info;
 extern int mono_interp_redirect_method(void *from, void *to);
 extern void mono_sv_set_jit_arena(void *rx_base, void *rw_base, size_t size);
+extern void mono_sv_get_jit_arena_stats(size_t *used_bytes, size_t *total_bytes, size_t *chunk_count);
 extern void mono_threads_request_thread_dump(void);
 
 // LWJGL LZ4 exports
@@ -378,7 +379,8 @@ static void sv_txm_detach_debugger(void) {
 
 // Tier 1: Non-TXM W^X Dual-Mapped Arena (iOS 16-18.x CS_DEBUGGED / LiveContainer / StikDebug).
 static int sv_try_wx_dualmap_arena(void) {
-    static const size_t kSizes[] = { 96u * 1024u * 1024u, 64u * 1024u * 1024u, 32u * 1024u * 1024u };
+    // 124 MB stays strictly within ARM64 +/-128 MB direct BL immediate range (zero intra-arena thunks).
+    static const size_t kSizes[] = { 124u * 1024u * 1024u, 96u * 1024u * 1024u, 64u * 1024u * 1024u, 32u * 1024u * 1024u };
     for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
         size_t sz = kSizes[i];
         // Order A: vm_allocate -> vm_protect(RX) -> vm_remap(RW)
@@ -442,7 +444,9 @@ static int sv_try_wx_dualmap_arena(void) {
 static int sv_try_txm_dualmap_arena(int *out_trapped_locally) {
     if (out_trapped_locally) *out_trapped_locally = 0;
 #if defined(__arm64__)
-    static const size_t kSizes[] = { 96u * 1024u * 1024u, 64u * 1024u * 1024u, 32u * 1024u * 1024u };
+    // 124 MB stays strictly within ARM64 +/-128 MB direct BL immediate range; falls back cleanly to 96/64/32 MB.
+    static const size_t kSizes[] = { 124u * 1024u * 1024u, 96u * 1024u * 1024u, 64u * 1024u * 1024u, 32u * 1024u * 1024u };
+    int debugger_attached = 0;
     for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
         size_t sz = kSizes[i];
         // Prefer mmap(PROT_READ | PROT_EXEC) first (RetroArch exact path), else let universal.js allocate (NULL).
@@ -459,6 +463,7 @@ static int sv_try_txm_dualmap_arena(int *out_trapped_locally) {
                 munmap(rx_mmap, sz);
             return 0;
         }
+        debugger_attached = 1;
 
         void *rx_base = rx_out ? rx_out : req_in;
         if (!rx_base || rx_base == (void *)(uintptr_t)0xE0000069ULL) {
@@ -491,14 +496,14 @@ static int sv_try_txm_dualmap_arena(int *out_trapped_locally) {
 
         sv_blog("SVMono JIT: TXM DualMap (%zu MB) exec probe failed (sig=%d, rx=%p, rw=%p)",
                 sz >> 20, probe_sig, rx_base, rw_base);
-        sv_txm_detach_debugger();
         vm_deallocate(mach_task_self(), (vm_address_t)rw_base, (vm_size_t)sz);
         if (rx_mmap != MAP_FAILED && rx_base == rx_mmap)
             munmap(rx_mmap, sz);
         else
             vm_deallocate(mach_task_self(), (vm_address_t)rx_base, (vm_size_t)sz);
-        return 0;
     }
+    if (debugger_attached)
+        sv_txm_detach_debugger();
 #endif
     return 0;
 }
@@ -702,9 +707,17 @@ static void *memory_monitor_thread(void *arg) {
         int vram_etc = 0, vram_raw = 0, fps = 0, frame_ms = 0;
         sv_gl_get_vram_stats_mb(&vram_etc, &vram_raw);
         sv_sdl_get_fps_snapshot(&fps, &frame_ms);
-        sv_blog("memory: footprint %llu MB, %zu MB left before iOS limit (vram: %d MB etc2 + %d MB raw, fps=%d [%dms], mode=%s)",
-                footprint_mb(), os_proc_available_memory() >> 20, vram_etc, vram_raw,
-                fps, frame_ms, atomic_load(&g_jit_active) ? "JIT" : "Interp");
+        if (atomic_load(&g_jit_active)) {
+            size_t jit_used = 0, jit_total = 0, jit_chunks = 0;
+            mono_sv_get_jit_arena_stats(&jit_used, &jit_total, &jit_chunks);
+            sv_blog("memory: footprint %llu MB, %zu MB left before iOS limit (vram: %d MB etc2 + %d MB raw, fps=%d [%dms], mode=JIT [arena %zu/%zu MB, %zu chunks])",
+                    footprint_mb(), os_proc_available_memory() >> 20, vram_etc, vram_raw,
+                    fps, frame_ms, jit_used >> 20, jit_total >> 20, jit_chunks);
+        } else {
+            sv_blog("memory: footprint %llu MB, %zu MB left before iOS limit (vram: %d MB etc2 + %d MB raw, fps=%d [%dms], mode=Interp)",
+                    footprint_mb(), os_proc_available_memory() >> 20, vram_etc, vram_raw,
+                    fps, frame_ms);
+        }
         sleep(15);
     }
     return NULL;

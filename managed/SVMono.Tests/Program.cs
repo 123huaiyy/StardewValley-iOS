@@ -486,6 +486,52 @@ static void TestDualMapJitCoverage(Action<bool, string> assert)
 
     var p = DualMapJitExerciser.GenericEcho(new PairVal { A = 7, B = 3.5 });
     assert(p.A == 7 && Math.Abs(p.B - 3.5) < 1e-9, "JIT GSharedVT value-type generic trampoline executed cleanly");
+
+    // 12f. Stress-test 400 collectible AssemblyBuilders (Harmony DMD pattern) + 400 DynamicMethods inside
+    //      the fixed 64 MB SVMONO_TEST_DUALMAP_JIT arena. Without compact 2 KB progressive CodeManager
+    //      chunking, 400 * 256 KB = 100 MB overflows 64 MB and crashes with SIGSEGV at NULL + thunks_offset!
+    long collectibleSum = 0;
+    for (int i = 0; i < 400; i++)
+    {
+        var ab = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName($"SvDmdTest_{i}"),
+            System.Reflection.Emit.AssemblyBuilderAccess.RunAndCollect);
+        var mb = ab.DefineDynamicModule("m");
+        var tb = mb.DefineType("T", System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.Abstract | System.Reflection.TypeAttributes.Sealed);
+        var met = tb.DefineMethod("Eval", System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static, typeof(int), new[] { typeof(int) });
+        var il = met.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4, i);
+        il.Emit(System.Reflection.Emit.OpCodes.Add);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var created = tb.CreateType()!;
+        var fn = (Func<int, int>)created.GetMethod("Eval")!.CreateDelegate(typeof(Func<int, int>));
+        collectibleSum += fn(1);
+        if (i == 200)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+    }
+    long expectedCollectibleSum = 400L + (399L * 400L) / 2L;
+    assert(collectibleSum == expectedCollectibleSum,
+        $"JIT 400 collectible AssemblyBuilders (Harmony DMD compaction test) returned {collectibleSum} (expected {expectedCollectibleSum})");
+
+    long dmdSum = 0;
+    for (int i = 0; i < 400; i++)
+    {
+        var dm = new System.Reflection.Emit.DynamicMethod($"SvDyn_{i}", typeof(int), new[] { typeof(int) }, typeof(DualMapJitExerciser).Module, true);
+        var il = dm.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4, i);
+        il.Emit(System.Reflection.Emit.OpCodes.Add);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var fn = (Func<int, int>)dm.CreateDelegate(typeof(Func<int, int>));
+        dmdSum += fn(2);
+    }
+    long expectedDmdSum = 800L + (399L * 400L) / 2L;
+    assert(dmdSum == expectedDmdSum,
+        $"JIT 400 DynamicMethods inside DualMap arena returned {dmdSum} (expected {expectedDmdSum})");
 }
 
 public class FakeContentManagerBase

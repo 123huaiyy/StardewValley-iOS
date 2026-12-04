@@ -969,6 +969,7 @@ void mono_codeman_disable_write (void);
 
 /* SVMono: Dual-mapped RX/RW JIT arena for iOS W^X & iOS 26 TXM. */
 MONO_API void mono_sv_set_jit_arena (void *rx_base, void *rw_base, gsize size);
+MONO_API void mono_sv_get_jit_arena_stats (gsize *used_bytes, gsize *total_bytes, gsize *chunk_count);
 void *mono_codeman_to_rw (void *p);
 void *mono_codeman_to_rx (void *p);
 gboolean mono_codeman_is_dual_mapped (void);
@@ -998,6 +999,8 @@ static guint8 *sv_jit_rx_base = NULL;
 static guint8 *sv_jit_rw_base = NULL;
 static gsize sv_jit_arena_size = 0;
 static gsize sv_jit_arena_pos = 0;
+static gsize sv_jit_arena_hwm = 0;
+static gsize sv_jit_arena_chunks = 0;
 static mono_mutex_t sv_arena_mutex;
 static gboolean sv_arena_mutex_inited = FALSE;
 static SvArenaFreeBlock *sv_arena_free_list = NULL;
@@ -1009,6 +1012,16 @@ ${T}sv_jit_rx_base = (guint8 *)rx_base;
 ${T}sv_jit_rw_base = (guint8 *)rw_base;
 ${T}sv_jit_arena_size = size;
 ${T}sv_jit_arena_pos = 0;
+${T}sv_jit_arena_hwm = 0;
+${T}sv_jit_arena_chunks = 0;
+}
+
+void
+mono_sv_get_jit_arena_stats (gsize *used_bytes, gsize *total_bytes, gsize *chunk_count)
+{
+${T}if (used_bytes) *used_bytes = sv_jit_arena_pos;
+${T}if (total_bytes) *total_bytes = sv_jit_arena_size;
+${T}if (chunk_count) *chunk_count = sv_jit_arena_chunks;
 }
 
 gboolean
@@ -1054,10 +1067,10 @@ ${T}${T}alloc_sz = 16u;
 
 ${T}mono_os_mutex_lock (&sv_arena_mutex);
 
-${T}/* Reuse exact or splittable free block (important for Harmony DynamicMethod churn). */
+${T}/* Reuse exact or splittable free block (important for Harmony DynamicMethod & collectible assembly churn). */
 ${T}SvArenaFreeBlock **prev = &sv_arena_free_list;
 ${T}for (SvArenaFreeBlock *blk = sv_arena_free_list; blk; prev = &blk->next, blk = blk->next) {
-${T}${T}if (blk->size == alloc_sz || (blk->size >= alloc_sz + 32u && blk->size <= alloc_sz + 4096u)) {
+${T}${T}if (blk->size == alloc_sz || (blk->size >= alloc_sz + 32u && blk->size <= alloc_sz + 8192u)) {
 ${T}${T}${T}guint8 *rx = blk->rx_ptr;
 ${T}${T}${T}if (blk->size > alloc_sz) {
 ${T}${T}${T}${T}blk->rx_ptr += alloc_sz;
@@ -1066,6 +1079,7 @@ ${T}${T}${T}} else {
 ${T}${T}${T}${T}*prev = blk->next;
 ${T}${T}${T}${T}g_free (blk);
 ${T}${T}${T}}
+${T}${T}${T}sv_jit_arena_chunks++;
 ${T}${T}${T}mono_os_mutex_unlock (&sv_arena_mutex);
 ${T}${T}${T}memset (mono_codeman_to_rw (rx), 0, alloc_sz);
 ${T}${T}${T}return rx;
@@ -1078,24 +1092,34 @@ ${T}${T}prev = &sv_arena_free_list;
 ${T}${T}for (SvArenaFreeBlock *blk = sv_arena_free_list; blk; prev = &blk->next, blk = blk->next) {
 ${T}${T}${T}if (blk->size >= alloc_sz) {
 ${T}${T}${T}${T}guint8 *rx = blk->rx_ptr;
-${T}${T}${T}${T}if (blk->size - alloc_sz >= 32u) {
+${T}${T}${T}${T}if (blk->size > alloc_sz) {
 ${T}${T}${T}${T}${T}blk->rx_ptr += alloc_sz;
 ${T}${T}${T}${T}${T}blk->size -= alloc_sz;
 ${T}${T}${T}${T}} else {
 ${T}${T}${T}${T}${T}*prev = blk->next;
 ${T}${T}${T}${T}${T}g_free (blk);
 ${T}${T}${T}${T}}
+${T}${T}${T}${T}sv_jit_arena_chunks++;
 ${T}${T}${T}${T}mono_os_mutex_unlock (&sv_arena_mutex);
 ${T}${T}${T}${T}memset (mono_codeman_to_rw (rx), 0, alloc_sz);
 ${T}${T}${T}${T}return rx;
 ${T}${T}${T}}
 ${T}${T}}
 ${T}${T}mono_os_mutex_unlock (&sv_arena_mutex);
+${T}${T}fprintf (stderr, "[SVMono] ERROR: JIT arena exhausted (req=%u, pos=%llu/%llu MB, chunks=%llu)\n",
+${T}${T}         alloc_sz, (unsigned long long)(sv_jit_arena_pos >> 20),
+${T}${T}         (unsigned long long)(sv_jit_arena_size >> 20), (unsigned long long)sv_jit_arena_chunks);
 ${T}${T}return NULL;
 ${T}}
 ${T}guint8 *rx = sv_jit_rx_base + pos;
+${T}gsize need_zero = (pos < sv_jit_arena_hwm) ? MIN ((gsize)alloc_sz, sv_jit_arena_hwm - pos) : 0;
 ${T}sv_jit_arena_pos = pos + alloc_sz;
+${T}if (sv_jit_arena_pos > sv_jit_arena_hwm)
+${T}${T}sv_jit_arena_hwm = sv_jit_arena_pos;
+${T}sv_jit_arena_chunks++;
 ${T}mono_os_mutex_unlock (&sv_arena_mutex);
+${T}if (need_zero > 0)
+${T}${T}memset (mono_codeman_to_rw (rx), 0, need_zero);
 ${T}return rx;
 }
 
@@ -1111,18 +1135,51 @@ ${T}${T}return;
 ${T}guint32 alloc_sz = (size + 15u) & ~15u;
 ${T}if (alloc_sz < 16u)
 ${T}${T}alloc_sz = 16u;
-${T}SvArenaFreeBlock *blk = (SvArenaFreeBlock *)g_malloc (sizeof (SvArenaFreeBlock));
-${T}if (!blk)
-${T}${T}return;
-${T}blk->rx_ptr = (guint8 *)rx_ptr;
-${T}blk->size = alloc_sz;
 ${T}if (!sv_arena_mutex_inited) {
 ${T}${T}mono_os_mutex_init_recursive (&sv_arena_mutex);
 ${T}${T}sv_arena_mutex_inited = TRUE;
 ${T}}
 ${T}mono_os_mutex_lock (&sv_arena_mutex);
-${T}blk->next = sv_arena_free_list;
-${T}sv_arena_free_list = blk;
+${T}/* Insert sorted by address and coalesce adjacent blocks so freed Harmony chunks stay contiguous. */
+${T}SvArenaFreeBlock **pp = &sv_arena_free_list;
+${T}SvArenaFreeBlock *prev_blk = NULL;
+${T}while (*pp && (*pp)->rx_ptr < (guint8 *)rx_ptr) {
+${T}${T}prev_blk = *pp;
+${T}${T}pp = &(*pp)->next;
+${T}}
+${T}SvArenaFreeBlock *node = NULL;
+${T}if (prev_blk && prev_blk->rx_ptr + prev_blk->size == (guint8 *)rx_ptr) {
+${T}${T}prev_blk->size += alloc_sz;
+${T}${T}node = prev_blk;
+${T}} else {
+${T}${T}node = (SvArenaFreeBlock *)g_malloc (sizeof (SvArenaFreeBlock));
+${T}${T}if (!node) {
+${T}${T}${T}mono_os_mutex_unlock (&sv_arena_mutex);
+${T}${T}${T}return;
+${T}${T}}
+${T}${T}node->rx_ptr = (guint8 *)rx_ptr;
+${T}${T}node->size = alloc_sz;
+${T}${T}node->next = *pp;
+${T}${T}*pp = node;
+${T}}
+${T}if (node->next && node->rx_ptr + node->size == node->next->rx_ptr) {
+${T}${T}SvArenaFreeBlock *nxt = node->next;
+${T}${T}node->size += nxt->size;
+${T}${T}node->next = nxt->next;
+${T}${T}g_free (nxt);
+${T}}
+${T}/* If the coalesced block reaches the bump tail, pull sv_jit_arena_pos back immediately. */
+${T}if (!node->next && node->rx_ptr + node->size == sv_jit_rx_base + sv_jit_arena_pos) {
+${T}${T}sv_jit_arena_pos = (gsize)(node->rx_ptr - sv_jit_rx_base);
+${T}${T}SvArenaFreeBlock **rm = &sv_arena_free_list;
+${T}${T}while (*rm && *rm != node)
+${T}${T}${T}rm = &(*rm)->next;
+${T}${T}if (*rm == node)
+${T}${T}${T}*rm = NULL;
+${T}${T}g_free (node);
+${T}}
+${T}if (sv_jit_arena_chunks > 0)
+${T}${T}sv_jit_arena_chunks--;
 ${T}mono_os_mutex_unlock (&sv_arena_mutex);
 }
 "@.Replace("`r`n", "`n").TrimEnd("`n")
@@ -1198,6 +1255,55 @@ ${T}${T}}
     @(
         "${T}for (chunk = cman->current; chunk; chunk = chunk->next)`n${T}${T}memset (chunk->data, fill_value, chunk->size);`n${T}for (chunk = cman->full; chunk; chunk = chunk->next)`n${T}${T}memset (chunk->data, fill_value, chunk->size);",
         "${T}for (chunk = cman->current; chunk; chunk = chunk->next)`n${T}${T}memset (mono_codeman_to_rw (chunk->data), fill_value, chunk->size);`n${T}for (chunk = cman->full; chunk; chunk = chunk->next)`n${T}${T}memset (mono_codeman_to_rw (chunk->data), fill_value, chunk->size);"
+    ),
+    @(
+        "${T}if (dynamic) {`n${T}${T}chunk_size = size;`n${T}} else {`n${T}${T}const int minsize = MAX (pagesize * MIN_PAGES, valloc_granule);`n${T}${T}if (size < minsize)`n${T}${T}${T}chunk_size = minsize;`n${T}${T}else {`n${T}${T}${T}/* Allocate MIN_ALIGN-1 more than we need so we can still */`n${T}${T}${T}/* guarantee MIN_ALIGN alignment for individual allocs${T}  */`n${T}${T}${T}/* from mono_code_manager_reserve_align.${T}${T}  */`n${T}${T}${T}size += MIN_ALIGN - 1;`n${T}${T}${T}size &= ~(MIN_ALIGN - 1);`n${T}${T}${T}chunk_size = size;`n${T}${T}${T}chunk_size += valloc_granule - 1;`n${T}${T}${T}chunk_size &= ~ (valloc_granule - 1);`n${T}${T}}`n${T}}",
+        @"
+${T}if (sv_jit_rx_base && !no_exec) {
+${T}${T}if (dynamic) {
+${T}${T}${T}chunk_size = size;
+${T}${T}} else {
+${T}${T}${T}/* Progressive sizing inside contiguous dual-mapped arena:
+${T}${T}${T} * Harmony DMDs create thousands of collectible AssemblyBuilders (each with its own
+${T}${T}${T} * non-dynamic MonoCodeManager holding 1-2 small ~400 B methods). Using 2 KB for the
+${T}${T}${T} * first chunk eliminates 256 KB/patch bloat (128x savings), while large assemblies and
+${T}${T}${T} * the global code manager ramp smoothly up to 16 KB -> 64 KB. */
+${T}${T}${T}const int minsize = cman->full ? 65536 : (cman->current ? 16384 : 2048);
+${T}${T}${T}size = (size + MIN_ALIGN - 1) & ~(MIN_ALIGN - 1);
+${T}${T}${T}chunk_size = (size < minsize) ? minsize : ((size + 15) & ~15);
+${T}${T}}
+${T}} else if (dynamic) {
+${T}${T}chunk_size = size;
+${T}} else {
+${T}${T}const int minsize = MAX (pagesize * MIN_PAGES, valloc_granule);
+${T}${T}if (size < minsize)
+${T}${T}${T}chunk_size = minsize;
+${T}${T}else {
+${T}${T}${T}/* Allocate MIN_ALIGN-1 more than we need so we can still */
+${T}${T}${T}/* guarantee MIN_ALIGN alignment for individual allocs${T}  */
+${T}${T}${T}/* from mono_code_manager_reserve_align.${T}${T}  */
+${T}${T}${T}size += MIN_ALIGN - 1;
+${T}${T}${T}size &= ~(MIN_ALIGN - 1);
+${T}${T}${T}chunk_size = size;
+${T}${T}${T}chunk_size += valloc_granule - 1;
+${T}${T}${T}chunk_size &= ~ (valloc_granule - 1);
+${T}${T}}
+${T}}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "${T}if (chunk_size - size < bsize) {`n${T}${T}chunk_size = size + bsize;`n${T}${T}if (!dynamic) {`n${T}${T}${T}chunk_size += valloc_granule - 1;`n${T}${T}${T}chunk_size &= ~ (valloc_granule - 1);`n${T}${T}}`n${T}}",
+        @"
+${T}if (chunk_size - size < bsize) {
+${T}${T}chunk_size = size + bsize;
+${T}${T}if (sv_jit_rx_base && !no_exec) {
+${T}${T}${T}chunk_size = (chunk_size + 15) & ~15;
+${T}${T}} else if (!dynamic) {
+${T}${T}${T}chunk_size += valloc_granule - 1;
+${T}${T}${T}chunk_size &= ~ (valloc_granule - 1);
+${T}${T}}
+${T}}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
     ),
     @(
         "${T}if (flags == CODE_FLAG_MALLOC) {`n${T}${T}ptr = mono_codeman_malloc (chunk_size + MIN_ALIGN - 1);`n${T}${T}if (!ptr)`n${T}${T}${T}return NULL;`n${T}} else {`n${T}${T}/* Try to allocate code chunks next to each other to help the VM */`n${T}${T}ptr = NULL;`n${T}${T}if (last)`n${T}${T}${T}ptr = codechunk_valloc ((guint8*)last->data + last->size, chunk_size, no_exec);`n${T}${T}if (!ptr)`n${T}${T}${T}ptr = codechunk_valloc (NULL, chunk_size, no_exec);`n${T}${T}if (!ptr)`n${T}${T}${T}return NULL;`n${T}}",
