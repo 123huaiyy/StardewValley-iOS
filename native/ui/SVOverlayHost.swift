@@ -61,9 +61,14 @@ final class SVOverlayState: ObservableObject {
     @Published var loadingElapsedSeconds: Int = 0
     @Published var loadingMemoryText: String = ""
     @Published var loadingMemoryRatio: Double = 0.0
+    @Published var liveMemoryShortText: String = ""
+    @Published var liveMemoryFullText: String = ""
+    @Published var liveMemoryRatio: Double = 0.0
+    @Published var liveVramText: String = ""
 
     private var toastTimer: Timer?
     private var loadingTimer: Timer?
+    private var memoryHudTimer: Timer?
     private var loadingStartDate: Date = Date()
 
     private init() {
@@ -74,6 +79,7 @@ final class SVOverlayState: ObservableObject {
             if !self.loadingStatus.isEmpty {
                 self.startLoadingTimerLocked()
             }
+            self.startMemoryHudTimerLocked()
         }
     }
 
@@ -126,8 +132,38 @@ final class SVOverlayState: ObservableObject {
         if total > 0 {
             let fpGb = Double(fp) / 1024.0
             let totalGb = Double(total) / 1024.0
+            let ratio = min(1.0, max(0.0, Double(fp) / Double(total)))
             loadingMemoryText = String(format: "%.1f/%.1fG", fpGb, totalGb)
-            loadingMemoryRatio = min(1.0, max(0.0, Double(fp) / Double(total)))
+            loadingMemoryRatio = ratio
+            liveMemoryShortText = String(format: "%.1fG", fpGb)
+            liveMemoryFullText = String(format: "%.2f / %.1f GB（剩余 %d MB）", fpGb, totalGb, max(0, Int(total - fp)))
+            liveMemoryRatio = ratio
+        }
+        var etc2Mb: Int32 = 0
+        var rawMb: Int32 = 0
+        sv_bridge_get_vram_snapshot(&etc2Mb, &rawMb)
+        liveVramText = "ETC2 \(etc2Mb) MB + 无损 \(rawMb) MB"
+    }
+
+    private func startMemoryHudTimerLocked() {
+        memoryHudTimer?.invalidate()
+        refreshLoadingMemoryLocked()
+        memoryHudTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.refreshLoadingMemoryLocked()
+        }
+    }
+
+    func refreshMemoryNow() {
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshLoadingMemoryLocked()
+        }
+    }
+
+    func requestMemoryPurge() {
+        sv_bridge_request_memory_purge()
+        showToast("🧹 正在深度释放内存...", duration: 2.2)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.refreshLoadingMemoryLocked()
         }
     }
 
@@ -451,4 +487,14 @@ public func sv_overlay_set_loading_progress_i(_ permille: Int32, _ statusPtr: Un
 @_cdecl("sv_overlay_notify_game_loop_started")
 public func sv_overlay_notify_game_loop_started() {
     SVOverlayHost.shared.notifyGameLoopStarted()
+}
+
+@_cdecl("sv_overlay_show_toast")
+public func sv_overlay_show_toast(_ msgPtr: UnsafePointer<CChar>?) {
+    guard let msgPtr else { return }
+    let msg = String(cString: msgPtr)
+    if !msg.isEmpty {
+        SVOverlayState.shared.showToast(msg, duration: 3.2)
+        SVOverlayState.shared.refreshMemoryNow()
+    }
 }

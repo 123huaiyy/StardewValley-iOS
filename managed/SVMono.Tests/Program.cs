@@ -145,8 +145,10 @@ try
     Assert(releasedAgain == 0 && ModControlStore.TryGetQuarantine("Test.RealCrashMod", out _),
         "Same engine version preserves newly quarantined mods");
     MemoryPressureGuard.OnTextureAllocating(4096, 4096);
+    MemoryPressureGuard.StartBackgroundWatchdog();
+    MemoryPressureGuard.PerformDeepMemoryPurge("unit-test-deep", userInitiated: false, allowTempContentUnload: false);
     MemoryPressureGuard.ForceReclaim("unit-test");
-    Assert(true, "MemoryPressureGuard & ModCompatRewriter.ReleaseCachedGameModule executed cleanly");
+    Assert(true, "MemoryPressureGuard watchdog, deep purge & Cecil cache release executed cleanly");
 
     // 10. Verify SMAPI duplicate-log storm throttle & in-game transition banner lifecycle
     SmapiRuntimeHooks.ResetLogThrottleForTesting();

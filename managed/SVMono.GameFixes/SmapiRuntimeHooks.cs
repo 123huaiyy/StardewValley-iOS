@@ -337,6 +337,7 @@ public static class SmapiRuntimeHooks
         transitionBaseLabel = "";
         transitionAssetCount = 0;
         ReportLoadingProgress(1.0f, "");
+        MemoryPressureGuard.PerformDeepMemoryPurge("post-transition", userInitiated: false, allowTempContentUnload: false);
     }
 
     /// <summary>
@@ -378,7 +379,8 @@ public static class SmapiRuntimeHooks
                 UpdateInGameTransition(0.84f, "正在预热模组资产...");
                 break;
             case 8: // Loaded
-                UpdateInGameTransition(0.90f, "存档已就绪 · 正在运行模组开局脚本...");
+                UpdateInGameTransition(0.90f, "存档已就绪 · 正在整理内存并运行开局脚本...");
+                MemoryPressureGuard.PerformDeepMemoryPurge("pre-save-loaded", userInitiated: false, allowTempContentUnload: true);
                 break;
             case 9: // Ready
                 UpdateInGameTransition(0.96f, "正在完成开局事件与界面初始化...");
@@ -393,7 +395,8 @@ public static class SmapiRuntimeHooks
     {
         if (!StartupCompleted)
             return;
-        BeginInGameTransition(0.25f, "正在进入新的一天 · 模组刷新中...");
+        BeginInGameTransition(0.25f, "正在进入新的一天 · 释放内存并刷新模组...");
+        MemoryPressureGuard.PerformDeepMemoryPurge("new-day", userInitiated: false, allowTempContentUnload: true);
     }
 
     public static void OnSaveGameStarted()
@@ -500,6 +503,7 @@ public static class SmapiRuntimeHooks
                 Console.WriteLine($"[SVMono] Auto-quarantined previously crashing mod: {crashed.ModId} ({crashed.ModName})");
             }
             ModControlStore.FlushReport();
+            MemoryPressureGuard.StartBackgroundWatchdog();
             Console.WriteLine($"[SVMono] Session initialized (Docs={ModControlStore.DocumentsDir}, AutoCompat={ModControlStore.IsAutoCompatEnabled})");
         }
         catch (Exception ex)

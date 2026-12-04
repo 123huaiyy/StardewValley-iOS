@@ -521,7 +521,39 @@ struct SVModManagerView: View {
                 Button("恢复默认触控布局") { state.resetDefaults() }
             }
 
-            Section("性能与纹理预载缓存") {
+            Section("实时内存释放与纹理预载缓存") {
+                if !state.liveMemoryFullText.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("物理内存占用")
+                            Spacer()
+                            Text(state.liveMemoryFullText)
+                                .font(.caption)
+                                .foregroundColor(state.liveMemoryRatio >= 0.85 ? .red : .secondary)
+                                .monospacedDigit()
+                        }
+                        ProgressView(value: state.liveMemoryRatio)
+                            .tint(state.liveMemoryRatio >= 0.85 ? .red : (state.liveMemoryRatio >= 0.72 ? .orange : .green))
+                    }
+                }
+                if !state.liveVramText.isEmpty {
+                    HStack {
+                        Text("GPU 纹理显存")
+                        Spacer()
+                        Text(state.liveVramText)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                Button {
+                    state.requestMemoryPurge()
+                } label: {
+                    Label("立即一键深度释放内存", systemImage: "sparkles")
+                        .font(.body.weight(.semibold))
+                }
+                .tint(.green)
+
                 HStack {
                     Text("ETC2 纹理预载缓存")
                     Spacer()

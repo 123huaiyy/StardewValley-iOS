@@ -990,9 +990,9 @@ static _Atomic int g_startup_complete = 0;
 static _Atomic uint64_t g_live_compressed_bytes = 0;
 static _Atomic uint64_t g_live_uncompressed_bytes = 0;
 
-// Persistent on-disk ETC2 texture pre-cache (Documents/svetc2_cache, bounded at 512 MB).
-#define SV_ETC2_CACHE_MAX_BYTES (512ULL * 1024ULL * 1024ULL)
-#define SV_ETC2_CACHE_MIN_RGBA_BYTES (1024u * 1024u)
+// Persistent on-disk ETC2 texture pre-cache (Documents/svetc2_cache, bounded at 768 MB).
+#define SV_ETC2_CACHE_MAX_BYTES (768ULL * 1024ULL * 1024ULL)
+#define SV_ETC2_CACHE_MIN_RGBA_BYTES (512u * 1024u)
 static char g_etc2_cache_dir[1024] = {0};
 static _Atomic uint64_t g_etc2_cache_bytes = 0;
 
@@ -1533,33 +1533,32 @@ static int sv_readback_texture_rgba8(GLuint texId, GLint level, int lw, int lh, 
 static uint8_t should_compress_texture_etc2(GLsizei width, GLsizei height) {
     size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
     int avail_mb = sv_bridge_get_available_memory_mb();
-    // Before Title Screen finishes, keep all < 16 MB UI/font/cursor sheets in lossless 32-bit RGBA8.
-    // Once Title Screen is ready (g_startup_complete == 1), immediately ETC2-compress EVERY >= 256 KB
-    // mod texture from texture #1 (eliminating ~400-600 MB of early-load uncompressed RGBA8 leakage!),
-    // and down to >= 64 KB when free RAM drops below 2200 MB.
-    if (rgba8_bytes >= (16u * 1024u * 1024u))
+    // Before Title Screen finishes, keep all < 4 MB UI/font/cursor sheets in lossless 32-bit RGBA8,
+    // while immediately ETC2-compressing >= 4 MB mod sheets to avoid ~120+ MB of pre-title raw VRAM bloat.
+    // Once Title Screen is ready (g_startup_complete == 1), immediately ETC2-compress EVERY >= 64 KB
+    // mod texture from texture #1 (and down to >= 16 KB when free RAM drops below 2200 MB).
+    if (rgba8_bytes >= (4u * 1024u * 1024u))
         return 1;
     if (atomic_load(&g_startup_complete)) {
-        if (rgba8_bytes >= (256u * 1024u))
+        if (rgba8_bytes >= (64u * 1024u))
             return 1;
-        if (rgba8_bytes >= (64u * 1024u) && avail_mb > 0 && avail_mb < 2200)
+        if (rgba8_bytes >= (16u * 1024u) && avail_mb > 0 && avail_mb < 2200)
             return 1;
         return 0;
     }
-    if ((rgba8_bytes >= (4u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4600) ||
-        (rgba8_bytes >= (2u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4000) ||
-        (rgba8_bytes >= (1u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 3200)) {
+    if ((rgba8_bytes >= (2u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4600) ||
+        (rgba8_bytes >= (1u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 3600)) {
         return 1;
     }
     return 0;
 }
 
 static uint8_t should_downsample_2x_before_etc2(GLsizei width, GLsizei height) {
-    // Only downsample truly colossal HD portrait/animation sheets (>= 24 MB RGBA8, >= 1024 on both axes,
-    // e.g. 2496x2496, 4096x4096, 2000x5000, 2000x7000, 2000x10800). Never touches tilesheets or UI!
-    // Combined with ETC2, cuts VRAM by 16x (93.75% alpha / 96.9% opaque) and speeds up loading ~4x.
+    // Downsample colossal HD portrait/animation sheets (>= 12 MB RGBA8, >= 1024 on both axes,
+    // e.g. 2496x2496 [23.8 MB], 2048x2048, 4096x4096, 2000x5000, 2000x7000, 2000x10800).
+    // Never touches tilesheets, fonts, or UI! Cuts VRAM by 16x (93.75% alpha / 96.9% opaque).
     size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
-    return (width >= 1024 && height >= 1024 && rgba8_bytes >= (24u * 1024u * 1024u)) ? 1 : 0;
+    return (width >= 1024 && height >= 1024 && rgba8_bytes >= (12u * 1024u * 1024u)) ? 1 : 0;
 }
 
 static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,

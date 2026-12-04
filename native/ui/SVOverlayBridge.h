@@ -30,12 +30,16 @@ void sv_overlay_set_loading_status(const char *status_utf8);
 void sv_overlay_set_loading_progress(float progress, const char *status_utf8);
 void sv_overlay_set_loading_progress_i(int permille, const char *status_utf8);
 void sv_overlay_notify_game_loop_started(void);
+void sv_overlay_show_toast(const char *message_utf8);
 
-// Helper exports for SwiftUI to query app directories and live memory footprint.
+// Helper exports for SwiftUI to query app directories, live memory/VRAM, and request deep memory purge.
 const char *sv_bridge_get_documents_dir(void);
 const char *sv_bridge_get_mods_dir(void);
 const char *sv_bridge_get_dotnet_dir(void);
 void sv_bridge_get_memory_snapshot(int *out_footprint_mb, int *out_total_mb);
+void sv_bridge_get_vram_snapshot(int *out_etc2_mb, int *out_raw_mb);
+void sv_bridge_request_memory_purge(void);
+int sv_bridge_consume_memory_purge_request(void);
 void sv_bridge_log_line(const char *msg);
 void sv_gl_clear_etc2_cache(void);
 

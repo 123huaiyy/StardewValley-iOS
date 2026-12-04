@@ -213,6 +213,7 @@ static void install_crash_logger(void) {
 }
 
 static _Atomic int g_mem_warning_flag = 0;
+static _Atomic int g_mem_purge_requested = 0;
 
 static unsigned long long footprint_mb(void) {
     task_vm_info_data_t info;
@@ -245,6 +246,21 @@ void sv_bridge_get_memory_snapshot(int *out_footprint_mb, int *out_total_mb) {
         *out_footprint_mb = fp;
     if (out_total_mb)
         *out_total_mb = fp + avail;
+}
+
+__attribute__((visibility("default")))
+void sv_bridge_get_vram_snapshot(int *out_etc2_mb, int *out_raw_mb) {
+    sv_gl_get_vram_stats_mb(out_etc2_mb, out_raw_mb);
+}
+
+__attribute__((visibility("default")))
+void sv_bridge_request_memory_purge(void) {
+    atomic_store(&g_mem_purge_requested, 1);
+}
+
+__attribute__((visibility("default")))
+int sv_bridge_consume_memory_purge_request(void) {
+    return atomic_exchange(&g_mem_purge_requested, 0);
 }
 
 __attribute__((visibility("default")))

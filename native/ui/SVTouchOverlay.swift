@@ -114,6 +114,32 @@ struct SVRootOverlayView: View {
                         }
                     }
                     .opacity(state.isHudHidden ? 0.45 : 0.92)
+
+                    Button {
+                        state.requestMemoryPurge()
+                    } label: {
+                        let memColor: Color = state.liveMemoryRatio >= 0.85
+                            ? Color(red: 1.0, green: 0.42, blue: 0.38)
+                            : (state.liveMemoryRatio >= 0.72
+                                ? Color(red: 1.0, green: 0.80, blue: 0.36)
+                                : Color(red: 0.65, green: 0.94, blue: 0.68))
+                        HStack(spacing: 3) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(state.liveMemoryShortText.isEmpty ? "释放" : state.liveMemoryShortText)
+                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                        }
+                        .foregroundColor(memColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(Color(red: 0.20, green: 0.12, blue: 0.06).opacity(state.isHudHidden ? 0.50 : 0.84))
+                                .overlay(Capsule().stroke(memColor.opacity(0.75), lineWidth: 1))
+                        )
+                    }
+                    .opacity(state.isHudHidden ? 0.48 : 0.92)
                 }
                 .offset(y: gearOffsetY)
                 .svHudHitRegion("gear")

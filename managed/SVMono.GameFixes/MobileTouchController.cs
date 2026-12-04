@@ -41,6 +41,8 @@ public static class MobileTouchController
     private static PropertyInfo? isSavingProp;
     private static PropertyInfo? gameModeProp;
     private static PropertyInfo? fadeAlphaProp;
+    private static PropertyInfo? currentMinigameProp;
+    private static PropertyInfo? currentEventProp;
     private static PropertyInfo? zoomLevelProp;
     private static FieldInfo? zoomLevelField;
     private static FieldInfo? uiScaleField;
@@ -92,7 +94,13 @@ public static class MobileTouchController
             {
                 MemoryPressureGuard.CheckOnTick();
                 if ((frameTickCounter & 7) == 0)
+                {
                     UpdateTransitionBanner();
+                    bool canUnloadTemp = (activeMenuProp?.GetValue(null) == null)
+                        && (currentMinigameProp?.GetValue(null) == null)
+                        && (currentEventProp?.GetValue(null) == null);
+                    MemoryPressureGuard.PollUserPurgeRequest(canUnloadTemp);
+                }
             }
 
             frameTickCounter++;
@@ -179,6 +187,8 @@ public static class MobileTouchController
         isSavingProp = game1Type.GetProperty("IsSaving", BindingFlags.Public | BindingFlags.Static);
         gameModeProp = game1Type.GetProperty("gameMode", BindingFlags.Public | BindingFlags.Static);
         fadeAlphaProp = game1Type.GetProperty("fadeToBlackAlpha", BindingFlags.Public | BindingFlags.Static);
+        currentMinigameProp = game1Type.GetProperty("currentMinigame", BindingFlags.Public | BindingFlags.Static);
+        currentEventProp = game1Type.GetProperty("CurrentEvent", BindingFlags.Public | BindingFlags.Static);
 
         Type? optsType = svAsm.GetType("StardewValley.Options");
         if (optsType != null)
