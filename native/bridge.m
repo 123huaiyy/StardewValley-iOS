@@ -46,7 +46,7 @@
 // Mono CoreCLR-style host API (mono/mini/monovm.c).
 extern int monovm_initialize(int propertyCount, const char **propertyKeys, const char **propertyValues);
 extern int monovm_create_delegate(const char *assemblyName, const char *typeName, const char *methodName, void **delegate);
-extern int sv_register_aot_modules(void);
+extern void *mono_aot_module_System_Private_CoreLib_info;
 extern int mono_interp_redirect_method(void *from, void *to);
 extern void mono_threads_request_thread_dump(void);
 
@@ -803,8 +803,7 @@ static int boot_mono_and_run(void) {
     mono_set_crash_chaining(1);
     mono_debug_init(MONO_DEBUG_FORMAT_MONO);
 
-    int aot_count = sv_register_aot_modules();
-    sv_blog("registered %d arm64 AOT modules (MONO_AOT_MODE_INTERP)", aot_count);
+    mono_aot_register_module((void **)mono_aot_module_System_Private_CoreLib_info);
     mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP);
 
     int rc = monovm_initialize((int)(sizeof(keys) / sizeof(keys[0])), keys, values);

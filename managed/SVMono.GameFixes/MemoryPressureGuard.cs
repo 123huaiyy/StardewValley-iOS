@@ -43,20 +43,21 @@ public static class MemoryPressureGuard
 
             bool shouldCollect =
                 warn != 0
-                || (availMb > 0 && availMb < 1100)
-                || (availMb > 0 && availMb < 1800 && largeTexBytesSinceGc >= 4L * 1024L * 1024L)
-                || (availMb > 0 && availMb < 2800 && largeTexBytesSinceGc >= 24L * 1024L * 1024L)
-                || (availMb > 0 && availMb < 4200 && largeTexBytesSinceGc >= 64L * 1024L * 1024L)
-                || (largeTexBytesSinceGc >= 160L * 1024L * 1024L);
+                || (availMb > 0 && availMb < 950 && largeTexBytesSinceGc >= 8L * 1024L * 1024L)
+                || (availMb > 0 && availMb < 1500 && largeTexBytesSinceGc >= 32L * 1024L * 1024L)
+                || (availMb > 0 && availMb < 2500 && largeTexBytesSinceGc >= 96L * 1024L * 1024L)
+                || (availMb > 0 && availMb < 3800 && largeTexBytesSinceGc >= 192L * 1024L * 1024L)
+                || (largeTexBytesSinceGc >= 320L * 1024L * 1024L);
 
             if (!shouldCollect)
                 return;
 
             long now = Environment.TickCount64;
-            if (warn == 0 && largeTexBytesSinceGc < 32L * 1024L * 1024L && now - lastGcTickMs < 150)
+            if (warn == 0 && (availMb == 0 || availMb >= 1100) && now - lastGcTickMs < 400)
                 return;
 
-            RunReclaim($"tex {width}x{height}", fpBefore);
+            bool deepPass = (warn != 0) || (availMb > 0 && availMb < 1100);
+            RunReclaim($"tex {width}x{height}", fpBefore, deepPass);
         }
         catch
         {
@@ -81,7 +82,7 @@ public static class MemoryPressureGuard
             NativeGetMemoryStats(out int fpBefore, out int availMb, out int warn);
             if (warn != 0 || (availMb > 0 && availMb < 750 && Environment.TickCount64 - lastGcTickMs >= 6000))
             {
-                RunReclaim(warn != 0 ? "ios-memory-warning" : "low-avail-tick", fpBefore);
+                RunReclaim(warn != 0 ? "ios-memory-warning" : "low-avail-tick", fpBefore, deepPass: true);
             }
         }
         catch { }
@@ -96,14 +97,14 @@ public static class MemoryPressureGuard
         ModCompatRewriter.ReleaseCachedGameModule();
         if (!OperatingSystem.IsIOS())
         {
-            RunReclaim(reason, 0);
+            RunReclaim(reason, 0, deepPass: true);
             return;
         }
 
         try
         {
             NativeGetMemoryStats(out int fpBefore, out _, out _);
-            RunReclaim(reason, fpBefore);
+            RunReclaim(reason, fpBefore, deepPass: true);
         }
         catch (Exception ex)
         {
@@ -112,16 +113,21 @@ public static class MemoryPressureGuard
         }
     }
 
-    private static void RunReclaim(string reason, int fpBeforeMb)
+    private static void RunReclaim(string reason, int fpBeforeMb, bool deepPass)
     {
         largeTexBytesSinceGc = 0;
         lastGcTickMs = Environment.TickCount64;
 
         // NOTE: Do NOT set GCSettings.LargeObjectHeapCompactionMode on Mono 9 (not implemented / throws);
         // Mono SGen compacts LOS directly via compacting: true.
+        // Routine texture reclaims run a single fast compacting pass; deep 2-pass + finalizer drain is
+        // reserved for iOS memory warnings, < 1100 MB headroom, and major startup boundaries.
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        GC.WaitForPendingFinalizers();
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        if (deepPass)
+        {
+            GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        }
 
         if (!OperatingSystem.IsIOS())
             return;

@@ -235,12 +235,16 @@ int sv_rgba8_has_alpha(const uint8_t *src, int width, int height, int row_stride
         return 0;
     int stride = (row_stride_px > 0) ? row_stride_px : width;
     for (int y = 0; y < height; y++) {
-        const uint8_t *p = src + ((size_t)y * (size_t)stride) * 4 + 3;
-        for (int x = 0; x < width; x++) {
-            if (*p != 255)
+        const uint8_t *row = src + ((size_t)y * (size_t)stride) * 4u;
+        int x = 0;
+        for (; x + 1 < width; x += 2) {
+            uint64_t two_px;
+            memcpy(&two_px, row + (size_t)x * 4u, 8);
+            if ((two_px & 0xFF000000FF000000ULL) != 0xFF000000FF000000ULL)
                 return 1;
-            p += 4;
         }
+        if (x < width && row[(size_t)x * 4u + 3u] != 255)
+            return 1;
     }
     return 0;
 }

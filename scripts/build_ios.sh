@@ -114,91 +114,19 @@ done
 echo "$NET_VERSION+smapi-$SMAPI_VERSION+b$BRIDGE_VERSION" > "$OUT/dotnet/BUNDLE_STAMP.txt"
 echo "::endgroup::"
 
-# ---- 2. Multi-assembly arm64 AOT compilation (with interpreter support) ------
-# AOT-compiles CoreLib + hot open-source BCL / JSON / XML / Regex / Cecil / GameFixes
-# assemblies into native arm64 machine code while keeping game/SMAPI/mod DLLs interpreted
-# so Harmony's mono_interp_redirect_method remains 100% intact.
-echo "::group::AOT-compile CoreLib + hot open-source BCL/JSON/XML/GameFixes"
+# ---- 2. AOT-compile System.Private.CoreLib with interpreter support ----------
+# NOTE: On iOS MONO_AOT_MODE_INTERP without JIT, ONLY System.Private.CoreLib.dll should be
+# AOT-compiled; AOT-compiling secondary assemblies (e.g. Newtonsoft.Json / System.Linq) causes
+# Mono interp.c:init_jit_call_info SIGABRT whenever interpreted SMAPI/mods cross into an AOT
+# signature lacking a pre-emitted gsharedvt_out_sig trampoline.
+echo "::group::AOT-compile System.Private.CoreLib"
 mkdir -p "$WORK/aot-out"
-AOT_OBJS=()
-AOT_SYMS=()
-AOT_MONO_PATH="$OUT/dotnet:$OUT/dotnet/smapi-internal"
-
-# 2a. Primary CoreLib (carries shared trampoline tables)
 CORE_AOT_ARGS="static,asmonly,direct-icalls,full,interp,mtriple=arm64-ios"
 CORE_AOT_ARGS+=",ntrampolines=16384,nrgctx-trampolines=16384,nimt-trampolines=2048"
 CORE_AOT_ARGS+=",ngsharedvt-trampolines=16384,nftnptr-arg-trampolines=8192,nunbox-arbitrary-trampolines=4096"
 CORE_AOT_ARGS+=",outfile=$WORK/aot-out/System.Private.CoreLib.dll.s"
-MONO_PATH="$AOT_MONO_PATH" "$AOT" --aot="$CORE_AOT_ARGS" "$OUT/dotnet/System.Private.CoreLib.dll"
+MONO_PATH="$NATIVE:$LIB" "$AOT" --aot="$CORE_AOT_ARGS" "$OUT/dotnet/System.Private.CoreLib.dll"
 "$CC" "${CFLAGS[@]}" -c "$WORK/aot-out/System.Private.CoreLib.dll.s" -o "$WORK/aot-out/System.Private.CoreLib.o"
-CORE_SYM="$(nm -gU "$WORK/aot-out/System.Private.CoreLib.o" | awk '/_mono_aot_module_.*_info$/ { sub(/^_/, "", $3); print $3; exit }')"
-[ -n "$CORE_SYM" ] || { echo "Failed to extract CoreLib AOT symbol!" >&2; exit 1; }
-AOT_OBJS+=("$WORK/aot-out/System.Private.CoreLib.o")
-AOT_SYMS+=("$CORE_SYM")
-echo "  AOT [core]: System.Private.CoreLib.dll -> $CORE_SYM"
-
-# 2b. Secondary hot open-source assemblies (massive speedup for LINQ, JSON, SaveGame XML, Regex, Collections, Cecil, GameFixes)
-SECONDARY_AOT_DLLS=(
-    "$OUT/dotnet/System.Linq.dll"
-    "$OUT/dotnet/System.Collections.dll"
-    "$OUT/dotnet/System.Collections.Concurrent.dll"
-    "$OUT/dotnet/System.Collections.Immutable.dll"
-    "$OUT/dotnet/System.Memory.dll"
-    "$OUT/dotnet/System.Text.RegularExpressions.dll"
-    "$OUT/dotnet/System.Text.Json.dll"
-    "$OUT/dotnet/System.Private.Xml.dll"
-    "$OUT/dotnet/System.Private.Xml.Linq.dll"
-    "$OUT/dotnet/System.IO.Compression.dll"
-    "$OUT/dotnet/System.Runtime.Numerics.dll"
-    "$OUT/dotnet/System.Private.Uri.dll"
-    "$OUT/dotnet/System.Linq.Expressions.dll"
-    "$OUT/dotnet/smapi-internal/Newtonsoft.Json.dll"
-    "$OUT/dotnet/smapi-internal/StardewModdingAPI.Toolkit.CoreInterfaces.dll"
-    "$OUT/dotnet/smapi-internal/StardewModdingAPI.Toolkit.dll"
-    "$OUT/dotnet/Mono.Cecil.dll"
-    "$OUT/dotnet/Mono.Cecil.Rocks.dll"
-    "$OUT/dotnet/SVMono.GameFixes.dll"
-)
-
-for dll in "${SECONDARY_AOT_DLLS[@]}"; do
-    if [ ! -f "$dll" ]; then
-        echo "  AOT [skip missing]: $dll"
-        continue
-    fi
-    base="$(basename "$dll" .dll)"
-    s_file="$WORK/aot-out/${base}.dll.s"
-    o_file="$WORK/aot-out/${base}.o"
-    if MONO_PATH="$AOT_MONO_PATH" "$AOT" \
-        --aot="static,asmonly,direct-icalls,full,interp,mtriple=arm64-ios,outfile=$s_file" \
-        "$dll" >"$WORK/aot-out/${base}.log" 2>&1 \
-        && "$CC" "${CFLAGS[@]}" -c "$s_file" -o "$o_file"; then
-        sym="$(nm -gU "$o_file" | awk '/_mono_aot_module_.*_info$/ { sub(/^_/, "", $3); print $3; exit }')"
-        if [ -n "$sym" ]; then
-            AOT_OBJS+=("$o_file")
-            AOT_SYMS+=("$sym")
-            echo "  AOT [ok]: ${base}.dll -> $sym ($(du -h "$o_file" | awk '{print $1}'))"
-        else
-            echo "  AOT [warn no symbol]: ${base}.dll"
-        fi
-    else
-        echo "  AOT [warn fallback to interp]: ${base}.dll ($(tail -n 2 "$WORK/aot-out/${base}.log" | tr '\n' ' '))"
-    fi
-done
-
-cat > "$WORK/aot_modules.c" <<'EOF'
-extern void mono_aot_register_module(void **aot_info);
-EOF
-for sym in "${AOT_SYMS[@]}"; do
-    echo "extern void *${sym};" >> "$WORK/aot_modules.c"
-done
-echo "int sv_register_aot_modules(void) {" >> "$WORK/aot_modules.c"
-for sym in "${AOT_SYMS[@]}"; do
-    echo "    mono_aot_register_module((void **)${sym});" >> "$WORK/aot_modules.c"
-done
-echo "    return ${#AOT_SYMS[@]};" >> "$WORK/aot_modules.c"
-echo "}" >> "$WORK/aot_modules.c"
-"$CC" "${CFLAGS[@]}" -O2 -c "$WORK/aot_modules.c" -o "$WORK/aot_modules.o"
-echo "Total AOT arm64 modules linked: ${#AOT_SYMS[@]}"
 echo "::endgroup::"
 
 # ---- 3. Detect SkiaSharp static vs dynamic framework -------------------------
@@ -307,8 +235,8 @@ mkdir -p "$APP_DIR/Frameworks"
 
 "$CC" "${CFLAGS[@]}" -Wl,-pie -Wl,-export_dynamic -o "$APP_DIR/StardewValley" \
     "$WORK/bridge.o" "$WORK/sdl_shim.o" "$WORK/gl_shim.o" "$WORK/lz4.o" "$WORK/lz4_bridge.o" \
-    "$WORK/SVZipArchive.o" "$WORK/native_syms.o" "$WORK/aot_modules.o" "$WORK/sv_ui.o" \
-    "${AOT_OBJS[@]}" \
+    "$WORK/SVZipArchive.o" "$WORK/native_syms.o" "$WORK/sv_ui.o" \
+    "$WORK/aot-out/System.Private.CoreLib.o" \
     "${LINK_EXTRA[@]}" \
     "$DEPS_DIR/lib/libSDL2.a" \
     "$DEPS_DIR/lib/libopenal.a" \
@@ -338,9 +266,7 @@ codesign --force --sign - "$APP_DIR/StardewValley" || true
 echo "=== otool -L StardewValley ==="
 otool -L "$APP_DIR/StardewValley"
 echo "=== key exports check ==="
-nm -gU "$APP_DIR/StardewValley" | grep -E ' _(main|SDL_main|mono_interp_redirect_method|sv_register_aot_modules|sv_overlay_attach_to_window|sv_gl_set_etc2_cache_dir|sv_gl_clear_etc2_cache)$' || true
-echo "=== linked AOT modules ==="
-nm -gU "$APP_DIR/StardewValley" | grep -E ' _mono_aot_module_.*_info$' || true
+nm -gU "$APP_DIR/StardewValley" | grep -E ' _(main|SDL_main|mono_interp_redirect_method|mono_aot_module_System_Private_CoreLib_info|sv_overlay_attach_to_window|sv_gl_set_etc2_cache_dir|sv_gl_clear_etc2_cache)$' || true
 nm "$APP_DIR/StardewValley" | grep -E ' [Tt] _main$'
 echo "::endgroup::"
 
