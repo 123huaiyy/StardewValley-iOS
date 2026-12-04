@@ -4,9 +4,17 @@ import UIKit
 
 /// Landscape-locked hosting controller for modal Mod Manager & NexusMods Workshop sheets.
 private final class SVLandscapeHostingController<Content: View>: UIHostingController<Content> {
+    var onDismiss: (() -> Void)?
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
     override var prefersStatusBarHidden: Bool { true }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || presentingViewController == nil {
+            onDismiss?()
+        }
+    }
 }
 
 /// Passthrough UIView that routes touches inside registered SwiftUI HUD hit-rects to SwiftUI
@@ -68,8 +76,29 @@ final class SVOverlayState: ObservableObject {
     @Published var liveFps: Int = 0
     @Published var liveFrameMs: Int = 0
     @Published var isJitEnabled: Bool = false
+    @Published var jitStatusText: String = "解释器模式（未开启 JIT）"
     @Published var renderResolutionMode: Int = 0 {
         didSet { saveConfig() }
+    }
+    // Live view/UI scale presets (applied immediately without restart):
+    // 0=Auto, 1=Large/Close, 2=Handheld, 3=Wide, 4=UltraWide/PC, 5=Custom sliders
+    @Published var viewScalePreset: Int = 0 {
+        didSet {
+            sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
+            saveConfig()
+        }
+    }
+    @Published var customZoomLevel: Double = 1.15 {
+        didSet {
+            sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
+            saveConfig()
+        }
+    }
+    @Published var customUiScale: Double = 1.00 {
+        didSet {
+            sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
+            saveConfig()
+        }
     }
 
     private var toastTimer: Timer?
@@ -81,6 +110,7 @@ final class SVOverlayState: ObservableObject {
         loadConfig()
         sv_touch_set_control_mode(Int32(controlMode))
         sv_touch_set_auto_attack(autoAttackEnabled ? 1 : 0)
+        sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
         DispatchQueue.main.async {
             if !self.loadingStatus.isEmpty {
                 self.startLoadingTimerLocked()
@@ -155,6 +185,9 @@ final class SVOverlayState: ObservableObject {
         liveFps = Int(fps)
         liveFrameMs = Int(frameMs)
         isJitEnabled = sv_bridge_is_jit_enabled() != 0
+        if let cstr = sv_bridge_get_jit_status_text() {
+            jitStatusText = String(cString: cstr)
+        }
     }
 
     private func startMemoryHudTimerLocked() {
@@ -216,6 +249,9 @@ final class SVOverlayState: ObservableObject {
         var hudOpacity: Double
         var hudScale: Double
         var renderResolutionMode: Int?
+        var viewScalePreset: Int?
+        var customZoomLevel: Double?
+        var customUiScale: Double?
     }
 
     func loadConfig() {
@@ -229,6 +265,15 @@ final class SVOverlayState: ObservableObject {
         if let resMode = dto.renderResolutionMode, (0...2).contains(resMode) {
             renderResolutionMode = resMode
         }
+        if let preset = dto.viewScalePreset, (0...5).contains(preset) {
+            viewScalePreset = preset
+        }
+        if let z = dto.customZoomLevel {
+            customZoomLevel = max(0.75, min(2.0, z))
+        }
+        if let u = dto.customUiScale {
+            customUiScale = max(0.75, min(1.5, u))
+        }
     }
 
     func saveConfig() {
@@ -238,7 +283,10 @@ final class SVOverlayState: ObservableObject {
             showModHotkeys: showModHotkeys,
             hudOpacity: hudOpacity,
             hudScale: hudScale,
-            renderResolutionMode: renderResolutionMode
+            renderResolutionMode: renderResolutionMode,
+            viewScalePreset: viewScalePreset,
+            customZoomLevel: customZoomLevel,
+            customUiScale: customUiScale
         )
         if let data = try? JSONEncoder().encode(dto) {
             try? data.write(to: configURL, options: .atomic)
@@ -251,8 +299,11 @@ final class SVOverlayState: ObservableObject {
         showModHotkeys = true
         hudOpacity = 0.72
         hudScale = 1.0
+        viewScalePreset = 0
+        customZoomLevel = 1.15
+        customUiScale = 1.00
         isHudHidden = false
-        showToast("已恢复默认触控配置")
+        showToast("已恢复默认触控与界面比例配置")
     }
 }
 
@@ -325,7 +376,7 @@ final class SVOverlayHost {
                 container.frame = win.bounds
                 self.hostingController?.view.frame = container.bounds
             }
-            container.isHidden = false
+            container.isHidden = SVOverlayState.shared.isModManagerPresented
             container.alpha = 1.0
             container.layer.zPosition = 10000
             if win.subviews.last !== container {
@@ -397,8 +448,15 @@ final class SVOverlayHost {
                 return
             }
             guard let presenter = self.topPresenter() else { return }
+            SVOverlayState.shared.isModManagerPresented = true
+            self.overlayContainer?.isHidden = true
             let modal = SVLandscapeHostingController(rootView: SVModManagerView(state: SVOverlayState.shared))
             modal.modalPresentationStyle = .fullScreen
+            modal.onDismiss = { [weak self] in
+                SVOverlayState.shared.isModManagerPresented = false
+                self?.overlayContainer?.isHidden = false
+                self?.ensureOverlayOnTop(in: nil)
+            }
             self.presentedModManager = modal
             presenter.present(modal, animated: true)
         }

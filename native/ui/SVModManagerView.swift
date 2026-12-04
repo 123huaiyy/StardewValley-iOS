@@ -525,9 +525,10 @@ struct SVModManagerView: View {
                 HStack {
                     Text("运行引擎")
                     Spacer()
-                    Text(state.isJitEnabled ? "⚡ 原生 ARM64 JIT（已加速）" : "解释器模式（未开启 JIT）")
+                    Text(state.jitStatusText)
                         .font(.caption.weight(.semibold))
                         .foregroundColor(state.isJitEnabled ? .green : .orange)
+                        .multilineTextAlignment(.trailing)
                 }
                 if state.liveFps > 0 {
                     HStack {
@@ -539,9 +540,27 @@ struct SVModManagerView: View {
                             .monospacedDigit()
                     }
                 }
+                Picker("画面视野与界面预设（实时生效）", selection: $state.viewScalePreset) {
+                    Text("自动适配（推荐，不裁切角色）").tag(0)
+                    Text("近景大界面（角色/按钮最大）").tag(1)
+                    Text("标准掌机比例（均衡清晰）").tag(2)
+                    Text("宽广视野 / 适中界面").tag(3)
+                    Text("极广全景 / PC 小界面").tag(4)
+                    Text("自定义滑块微调").tag(5)
+                }
+                if state.viewScalePreset == 5 {
+                    VStack(alignment: .leading) {
+                        Text("游戏画面缩放: \(Int(state.customZoomLevel * 100))%").font(.caption)
+                        Slider(value: $state.customZoomLevel, in: 0.75...2.0, step: 0.05)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("UI 界面大小: \(Int(state.customUiScale * 100))%").font(.caption)
+                        Slider(value: $state.customUiScale, in: 0.75...1.5, step: 0.05)
+                    }
+                }
                 Picker("渲染分辨率（重启生效）", selection: $state.renderResolutionMode) {
-                    Text("流畅高清 ~760p（推荐）").tag(0)
-                    Text("视网膜 2x").tag(1)
+                    Text("流畅高清 2x（推荐，完整显示捏人）").tag(0)
+                    Text("极限省电 ~760p").tag(1)
                     Text("原生满血 3x").tag(2)
                 }
                 if !state.liveMemoryFullText.isEmpty {

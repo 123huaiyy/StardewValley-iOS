@@ -231,23 +231,11 @@ static void install_crash_logger(void) {
 static _Atomic int g_mem_warning_flag = 0;
 static _Atomic int g_mem_purge_requested = 0;
 static _Atomic int g_jit_active = 0;
+static char g_jit_status_text[160] = "解释器模式（未开启 JIT）";
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define SV_CS_OPS_STATUS 0u
 #define SV_CS_DEBUGGED   0x10000000u
-#ifndef P_TRACED
-#define P_TRACED 0x00000800
-#endif
-
-static int sv_is_debugger_traced(void) {
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
-    struct kinfo_proc kp;
-    memset(&kp, 0, sizeof(kp));
-    size_t sz = sizeof(kp);
-    if (sysctl(mib, 4, &kp, &sz, NULL, 0) != 0)
-        return 0;
-    return (kp.kp_proc.p_flag & P_TRACED) != 0;
-}
 
 static int sv_query_vm_prot(void *addr, vm_prot_t *out_cur, vm_prot_t *out_max) {
     vm_address_t vaddr = (vm_address_t)addr;
@@ -297,45 +285,94 @@ static int sv_safe_exec_probe(void *rx_page, void *rw_page, int *out_sig) {
 static int sv_remap_rw_mirror(void *rx_base, size_t size, void **out_rw) {
     vm_address_t rw_addr = 0;
     vm_prot_t cur_prot = 0, max_prot = 0;
+    // Matches RetroArch iOS 26/27 TXM dual-map: vm_remap(..., VM_INHERIT_DEFAULT) + mprotect(RW).
     kern_return_t kr = vm_remap(
         mach_task_self(), &rw_addr, (vm_size_t)size, 0,
         VM_FLAGS_ANYWHERE,
         mach_task_self(), (vm_address_t)rx_base, FALSE,
-        &cur_prot, &max_prot, VM_INHERIT_NONE);
+        &cur_prot, &max_prot, VM_INHERIT_DEFAULT);
     if (kr != KERN_SUCCESS) {
         sv_blog("SVMono JIT: vm_remap RW mirror failed (kr=%d, rx=%p, size=%zu MB)",
                 (int)kr, rx_base, size >> 20);
         return 0;
     }
-    kr = vm_protect(mach_task_self(), rw_addr, (vm_size_t)size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
-    if (kr != KERN_SUCCESS) {
-        sv_blog("SVMono JIT: vm_protect(RW) mirror failed (kr=%d, cur=0x%x, max=0x%x)",
-                (int)kr, cur_prot, max_prot);
-        vm_deallocate(mach_task_self(), rw_addr, (vm_size_t)size);
-        return 0;
+    if (mprotect((void *)rw_addr, size, PROT_READ | PROT_WRITE) != 0) {
+        int m_err = errno;
+        kr = vm_protect(mach_task_self(), rw_addr, (vm_size_t)size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+        if (kr != KERN_SUCCESS) {
+            sv_blog("SVMono JIT: mprotect/vm_protect(RW) mirror failed (errno=%d, kr=%d, cur=0x%x, max=0x%x)",
+                    m_err, (int)kr, cur_prot, max_prot);
+            vm_deallocate(mach_task_self(), rw_addr, (vm_size_t)size);
+            return 0;
+        }
     }
     *out_rw = (void *)rw_addr;
     return 1;
 }
 
 #if defined(__arm64__)
-// Official StikDebug universal.js iOS 26 TXM JIT syscalls (brk #0xf00d).
-__attribute__((noinline, optnone, naked))
-static void *sv_jit26_prepare_region_raw(void *addr, size_t len) {
-    __asm__ volatile(
-        "mov x16, #1\n"
-        "brk #0xf00d\n"
-        "ret\n"
-    );
+// RetroArch-proven safe SIGTRAP skip handler for StikDebug universal.js `brk #0xf00d`:
+//  - If StikDebug universal.js IS attached, it intercepts `brk #0xf00d`, blesses the region,
+//    advances PC+4 itself, and resumes without delivering SIGTRAP -> g_brk_trapped stays 0.
+//  - If no compatible debugger script is attached, the kernel delivers SIGTRAP here ->
+//    we set g_brk_trapped = 1 and advance PC+4 cleanly with ZERO crash!
+static volatile sig_atomic_t g_brk_trapped = 0;
+
+static void sv_brk_trap_handler(int sig, siginfo_t *info, void *ctx) {
+    (void)sig;
+    (void)info;
+    g_brk_trapped = 1;
+    ucontext_t *uc = (ucontext_t *)ctx;
+    if (uc && uc->uc_mcontext) {
+        uc->uc_mcontext->__ss.__pc += 4;
+    }
 }
 
-__attribute__((noinline, optnone, naked))
-static void sv_jit26_detach_raw(void) {
+// Invoke universal.js CMD_PREPARE_REGION (x16=1, brk #0xf00d) on `rx` (or NULL to let debugger allocate).
+// Returns blessed RX pointer in *out_rx and 1 if debugger intercepted brk #0xf00d, else 0.
+static int sv_txm_bless_region(void *rx_in, size_t len, void **out_rx) {
+    struct sigaction prev, act;
+    memset(&act, 0, sizeof(act));
+    act.sa_sigaction = sv_brk_trap_handler;
+    act.sa_flags = SA_SIGINFO;
+    sigemptyset(&act.sa_mask);
+    sigaction(SIGTRAP, &act, &prev);
+
+    g_brk_trapped = 0;
+    register void *r_x0 __asm__("x0") = rx_in;
+    register size_t r_x1 __asm__("x1") = len;
+    register uint64_t r_x16 __asm__("x16") = 1;
     __asm__ volatile(
-        "mov x16, #0\n"
         "brk #0xf00d\n"
-        "ret\n"
+        : "+r"(r_x0)
+        : "r"(r_x1), "r"(r_x16)
+        : "memory"
     );
+
+    sigaction(SIGTRAP, &prev, NULL);
+    if (out_rx) *out_rx = r_x0;
+    return g_brk_trapped == 0;
+}
+
+// Invoke universal.js CMD_DETACH (x16=0, brk #0xf00d) so debugger detaches after pool blessing.
+static void sv_txm_detach_debugger(void) {
+    struct sigaction prev, act;
+    memset(&act, 0, sizeof(act));
+    act.sa_sigaction = sv_brk_trap_handler;
+    act.sa_flags = SA_SIGINFO;
+    sigemptyset(&act.sa_mask);
+    sigaction(SIGTRAP, &act, &prev);
+
+    g_brk_trapped = 0;
+    register uint64_t r_x16 __asm__("x16") = 0;
+    __asm__ volatile(
+        "brk #0xf00d\n"
+        :
+        : "r"(r_x16)
+        : "memory"
+    );
+
+    sigaction(SIGTRAP, &prev, NULL);
 }
 #endif
 
@@ -345,7 +382,7 @@ static int sv_try_wx_dualmap_arena(void) {
     for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
         size_t sz = kSizes[i];
         // Order A: vm_allocate -> vm_protect(RX) -> vm_remap(RW)
-        // Order B: vm_allocate -> vm_remap(RW) -> vm_protect(RX) (in case kernel prefers remap before RX)
+        // Order B: vm_allocate -> vm_remap(RW) -> vm_protect(RX)
         for (int order = 0; order < 2; order++) {
             vm_address_t rx_addr = 0;
             void *rw_base = NULL;
@@ -381,6 +418,8 @@ static int sv_try_wx_dualmap_arena(void) {
             int probe_sig = 0;
             if (has_x && sv_safe_exec_probe((void *)rx_addr, rw_base, &probe_sig)) {
                 mono_sv_set_jit_arena((void *)rx_addr, rw_base, sz);
+                snprintf(g_jit_status_text, sizeof(g_jit_status_text),
+                         "⚡ 原生 ARM64 JIT（W^X 双映射 · %zu MB）", sz >> 20);
                 sv_blog("SVMono JIT: NATIVE ARM64 JIT ACTIVE [W^X DualMap order=%d, %zu MB, rx=%p, rw=%p, prot=0x%x/0x%x]",
                         order, sz >> 20, (void *)rx_addr, rw_base, cur_p, max_p);
                 return 1;
@@ -390,7 +429,6 @@ static int sv_try_wx_dualmap_arena(void) {
                     order, sz >> 20, has_x, cur_p, max_p, probe_sig);
             vm_deallocate(mach_task_self(), (vm_address_t)rw_base, (vm_size_t)sz);
             vm_deallocate(mach_task_self(), rx_addr, (vm_size_t)sz);
-            // If execution raised SIGBUS on a valid RX page (e.g. iOS 26 TXM), retrying smaller sizes won't help.
             if (probe_sig == SIGBUS || probe_sig == SIGSEGV)
                 return 0;
         }
@@ -398,101 +436,106 @@ static int sv_try_wx_dualmap_arena(void) {
     return 0;
 }
 
-// Tier 2: iOS 26+ TXM Dual-Mapped Arena via StikDebug universal.js (brk #0xf00d).
-static int sv_try_txm_dualmap_arena(void) {
+// Tier 2: iOS 26/27+ TXM Dual-Mapped Arena via StikDebug universal.js (`brk #0xf00d`).
+// Note: Does NOT rely on sysctl(KERN_PROC_PID) P_TRACED, which is blocked (EPERM) in the iOS sandbox!
+// Instead uses RetroArch's safe SIGTRAP PC+4 handler to detect active universal.js instantaneously.
+static int sv_try_txm_dualmap_arena(int *out_trapped_locally) {
+    if (out_trapped_locally) *out_trapped_locally = 0;
 #if defined(__arm64__)
     static const size_t kSizes[] = { 96u * 1024u * 1024u, 64u * 1024u * 1024u, 32u * 1024u * 1024u };
     for (size_t i = 0; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
         size_t sz = kSizes[i];
-        void *volatile rx_base = NULL;
-        int trap_sig = 0;
-        g_jit_probe_sig = 0;
-        if (sigsetjmp(g_jit_probe_jmp, 1) == 0) {
-            g_jit_probe_active = 1;
-            rx_base = sv_jit26_prepare_region_raw(NULL, sz);
-            g_jit_probe_active = 0;
-        } else {
-            g_jit_probe_active = 0;
-            trap_sig = (int)g_jit_probe_sig;
-        }
+        // Prefer mmap(PROT_READ | PROT_EXEC) first (RetroArch exact path), else let universal.js allocate (NULL).
+        void *rx_mmap = mmap(NULL, sz, PROT_READ | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
+        void *req_in = (rx_mmap != MAP_FAILED) ? rx_mmap : NULL;
+        void *rx_out = NULL;
 
-        if (trap_sig != 0) {
-            sv_blog("SVMono JIT: TXM JIT26PrepareRegion(%zu MB) raised signal %d (need StikDebug universal.js)",
-                    sz >> 20, trap_sig);
+        int handled = sv_txm_bless_region(req_in, sz, &rx_out);
+        if (!handled) {
+            if (out_trapped_locally) *out_trapped_locally = 1;
+            sv_blog("SVMono JIT: TXM brk #0xf00d (%zu MB, req=%p) trapped locally -> StikDebug universal.js not attached",
+                    sz >> 20, req_in);
+            if (rx_mmap != MAP_FAILED)
+                munmap(rx_mmap, sz);
             return 0;
         }
+
+        void *rx_base = rx_out ? rx_out : req_in;
         if (!rx_base || rx_base == (void *)(uintptr_t)0xE0000069ULL) {
-            sv_blog("SVMono JIT: TXM JIT26PrepareRegion(%zu MB) returned %p", sz >> 20, rx_base);
+            sv_blog("SVMono JIT: TXM JIT26PrepareRegion(%zu MB) returned invalid addr %p", sz >> 20, rx_base);
+            if (rx_mmap != MAP_FAILED)
+                munmap(rx_mmap, sz);
             continue;
         }
 
         void *rw_base = NULL;
         if (!sv_remap_rw_mirror(rx_base, sz, &rw_base)) {
-            vm_deallocate(mach_task_self(), (vm_address_t)rx_base, (vm_size_t)sz);
+            if (rx_mmap != MAP_FAILED && rx_base == rx_mmap)
+                munmap(rx_mmap, sz);
+            else
+                vm_deallocate(mach_task_self(), (vm_address_t)rx_base, (vm_size_t)sz);
             continue;
         }
 
         int probe_sig = 0;
         if (sv_safe_exec_probe(rx_base, rw_base, &probe_sig)) {
-            // Detach StikDebug cleanly now that the 96 MB TXM arena is live so Mono's SIGSEGV NREs run at full speed.
-            if (sigsetjmp(g_jit_probe_jmp, 1) == 0) {
-                g_jit_probe_active = 1;
-                sv_jit26_detach_raw();
-                g_jit_probe_active = 0;
-            } else {
-                g_jit_probe_active = 0;
-            }
+            // Detach StikDebug cleanly now that the TXM arena is live so Mono's SIGSEGV NREs run at full speed.
+            sv_txm_detach_debugger();
             mono_sv_set_jit_arena(rx_base, rw_base, sz);
-            sv_blog("SVMono JIT: NATIVE ARM64 JIT ACTIVE [iOS 26 TXM DualMap, %zu MB, rx=%p, rw=%p]",
-                    sz >> 20, rx_base, rw_base);
+            snprintf(g_jit_status_text, sizeof(g_jit_status_text),
+                     "⚡ 原生 ARM64 JIT（iOS TXM 双映射 · %zu MB）", sz >> 20);
+            sv_blog("SVMono JIT: NATIVE ARM64 JIT ACTIVE [iOS 26/27 TXM DualMap, %zu MB, rx=%p, rw=%p, req=%p]",
+                    sz >> 20, rx_base, rw_base, req_in);
             return 1;
         }
 
-        sv_blog("SVMono JIT: TXM DualMap (%zu MB) exec probe failed (sig=%d)", sz >> 20, probe_sig);
-        if (sigsetjmp(g_jit_probe_jmp, 1) == 0) {
-            g_jit_probe_active = 1;
-            sv_jit26_detach_raw();
-            g_jit_probe_active = 0;
-        } else {
-            g_jit_probe_active = 0;
-        }
+        sv_blog("SVMono JIT: TXM DualMap (%zu MB) exec probe failed (sig=%d, rx=%p, rw=%p)",
+                sz >> 20, probe_sig, rx_base, rw_base);
+        sv_txm_detach_debugger();
         vm_deallocate(mach_task_self(), (vm_address_t)rw_base, (vm_size_t)sz);
-        vm_deallocate(mach_task_self(), (vm_address_t)rx_base, (vm_size_t)sz);
+        if (rx_mmap != MAP_FAILED && rx_base == rx_mmap)
+            munmap(rx_mmap, sz);
+        else
+            vm_deallocate(mach_task_self(), (vm_address_t)rx_base, (vm_size_t)sz);
         return 0;
     }
 #endif
     return 0;
 }
 
-// Tier 3: Legacy Direct RWX (jailbreak / TrollStore / older iOS where RWX pages execute directly).
+// Tier 3: Legacy Direct RWX (jailbreak / TrollStore / older iOS where RWX or MAP_JIT pages execute directly).
 static int sv_try_legacy_rwx(void) {
     size_t pg = (size_t)sysconf(_SC_PAGESIZE);
     if (pg < 4096) pg = 16384;
-    void *mem = mmap(NULL, pg, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    int used_map_jit = 0;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int mflags = MAP_PRIVATE | MAP_ANONYMOUS;
 #ifdef MAP_JIT
-    if (mem == MAP_FAILED) {
-        mem = mmap(NULL, pg, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
-        used_map_jit = (mem != MAP_FAILED);
-    }
+        if (attempt == 1) mflags |= MAP_JIT;
+#else
+        if (attempt == 1) break;
 #endif
-    if (mem == MAP_FAILED)
-        return 0;
+        void *mem = mmap(NULL, pg, PROT_READ | PROT_WRITE | PROT_EXEC, mflags, -1, 0);
+        if (mem == MAP_FAILED)
+            continue;
 
-    vm_prot_t cur_p = 0, max_p = 0;
-    int has_rwx = sv_query_vm_prot(mem, &cur_p, &max_p) &&
-                  ((cur_p & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) == (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE));
-    int probe_sig = 0;
-    int ok = has_rwx ? sv_safe_exec_probe(mem, mem, &probe_sig) : 0;
-    munmap(mem, pg);
+        vm_prot_t cur_p = 0, max_p = 0;
+        int has_rwx = sv_query_vm_prot(mem, &cur_p, &max_p) &&
+                      ((cur_p & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) ==
+                       (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE));
+        int probe_sig = 0;
+        int ok = has_rwx ? sv_safe_exec_probe(mem, mem, &probe_sig) : 0;
+        munmap(mem, pg);
 
-    if (ok) {
-        sv_blog("SVMono JIT: NATIVE ARM64 JIT ACTIVE [Direct RWX, map_jit=%d, prot=0x%x/0x%x]",
-                used_map_jit, cur_p, max_p);
-        return 1;
+        if (ok) {
+            snprintf(g_jit_status_text, sizeof(g_jit_status_text), "⚡ 原生 ARM64 JIT（RWX 直通）");
+            sv_blog("SVMono JIT: NATIVE ARM64 JIT ACTIVE [Direct RWX, map_jit=%d, prot=0x%x/0x%x]",
+                    attempt, cur_p, max_p);
+            return 1;
+        }
+        sv_blog("SVMono JIT: Direct RWX attempt=%d unavailable (has_rwx=%d, prot=0x%x/0x%x, sig=%d)",
+                attempt, has_rwx, cur_p, max_p, probe_sig);
     }
-    sv_blog("SVMono JIT: Direct RWX unavailable (has_rwx=%d, prot=0x%x/0x%x, sig=%d)",
-            has_rwx, cur_p, max_p, probe_sig);
     return 0;
 }
 
@@ -506,48 +549,50 @@ static int sv_probe_ios_jit(void) {
 
     uint32_t cs_flags = 0;
     int cs_rc = csops(getpid(), SV_CS_OPS_STATUS, &cs_flags, sizeof(cs_flags));
-    int is_traced = sv_is_debugger_traced();
+    int cs_debugged = (cs_rc == 0 && (cs_flags & SV_CS_DEBUGGED) != 0) ? 1 : 0;
 
-    sv_blog("SVMono JIT: probe env (device=%s, iOS=%s [%ld.%ld.%ld], cs_rc=%d, cs_flags=0x%08x, cs_debugged=%d, p_traced=%d)",
+    sv_blog("SVMono JIT: probe env (device=%s, iOS=%s [%ld.%ld.%ld], cs_rc=%d, cs_flags=0x%08x, cs_debugged=%d)",
             machine, osVerStr.UTF8String,
             (long)osVer.majorVersion, (long)osVer.minorVersion, (long)osVer.patchVersion,
-            cs_rc, cs_flags, (cs_rc == 0 && (cs_flags & SV_CS_DEBUGGED) != 0) ? 1 : 0, is_traced);
+            cs_rc, cs_flags, cs_debugged);
 
     char flag_path[1200];
     snprintf(flag_path, sizeof(flag_path), "%s/DISABLE_JIT", g_dotnet_dir);
     if (access(flag_path, F_OK) == 0) {
+        strlcpy(g_jit_status_text, "解释器模式（已手动勾选禁用 JIT）", sizeof(g_jit_status_text));
         sv_blog("SVMono JIT: DISABLE_JIT flag present -> forcing Interpreter + CoreLib AOT");
         return 0;
     }
 
-    if (cs_rc != 0 || (cs_flags & SV_CS_DEBUGGED) == 0) {
+    if (!cs_debugged) {
+        strlcpy(g_jit_status_text, "解释器模式（未开启 JIT）", sizeof(g_jit_status_text));
         sv_blog("SVMono JIT: CS_DEBUGGED not set -> using Interpreter + CoreLib AOT");
         return 0;
     }
 
-    // On iOS 26+ with an active debugger attached (StikDebug universal.js), prepare TXM region first.
-    if (osVer.majorVersion >= 26 && is_traced) {
-        if (sv_try_txm_dualmap_arena())
+    // On iOS 26/27+ (TXM devices like iPhone 15/16/17 Pro), probe universal.js (`brk #0xf00d`) FIRST
+    // using RetroArch's safe SIGTRAP PC+4 handler — zero dependency on sandbox-blocked sysctl P_TRACED!
+    int txm_trapped = 0;
+    if (osVer.majorVersion >= 26) {
+        if (sv_try_txm_dualmap_arena(&txm_trapped))
             return 1;
     }
 
-    // Standard iOS 16-18.x W^X Dual-Mapped RX/RW arena (also works on non-TXM iOS 26 devices).
+    // Standard iOS 16-18.x W^X Dual-Mapped RX/RW arena (also handles non-TXM iOS 26 devices).
     if (sv_try_wx_dualmap_arena())
         return 1;
 
-    // If a debugger is attached on any other iOS version that rejected W^X, try TXM universal.js protocol.
-    if (osVer.majorVersion < 26 && is_traced) {
-        if (sv_try_txm_dualmap_arena())
-            return 1;
-    }
-
-    // Legacy RWX fallback (jailbreak / TrollStore / older iOS).
+    // Legacy RWX / MAP_JIT fallback (jailbreak / TrollStore / older iOS).
     if (sv_try_legacy_rwx())
         return 1;
 
-    if (osVer.majorVersion >= 26 && !is_traced) {
-        sv_blog("SVMono JIT: iOS 26+ TXM requires StikDebug universal.js attached at launch (P_TRACED=0) -> falling back safely to Interpreter + CoreLib AOT");
+    if (osVer.majorVersion >= 26 && txm_trapped) {
+        snprintf(g_jit_status_text, sizeof(g_jit_status_text),
+                 "解释器模式（iOS %ld TXM 需挂载 StikDebug universal.js）", (long)osVer.majorVersion);
+        sv_blog("SVMono JIT: iOS %ld TXM device with CS_DEBUGGED=1 but brk #0xf00d was not intercepted by universal.js -> falling back safely to Interpreter + CoreLib AOT",
+                (long)osVer.majorVersion);
     } else {
+        strlcpy(g_jit_status_text, "解释器模式（JIT 探测未通过，已安全回退）", sizeof(g_jit_status_text));
         sv_blog("SVMono JIT: no executable JIT backend succeeded -> falling back safely to Interpreter + CoreLib AOT");
     }
     return 0;
@@ -594,6 +639,11 @@ void sv_bridge_get_vram_snapshot(int *out_etc2_mb, int *out_raw_mb) {
 __attribute__((visibility("default")))
 int sv_bridge_is_jit_enabled(void) {
     return atomic_load(&g_jit_active);
+}
+
+__attribute__((visibility("default")))
+const char *sv_bridge_get_jit_status_text(void) {
+    return g_jit_status_text;
 }
 
 __attribute__((visibility("default")))

@@ -40,6 +40,10 @@ static volatile int g_has_controller = 0;
 static volatile int g_resigning_active = 0;
 static volatile int g_control_mode = 0; // 0=Hybrid, 1=VirtualPad, 2=TapToMove
 static volatile int g_auto_attack = 1;
+static int g_view_scale_preset = 0;     // 0=Auto, 1=Large, 2=Handheld, 3=Wide, 4=UltraWide, 5=Custom
+static float g_custom_zoom_level = 1.15f;
+static float g_custom_ui_scale = 1.00f;
+static int g_view_scale_version = 1;
 
 // Multi-touch gesture tracking
 typedef struct {
@@ -286,6 +290,30 @@ int sv_touch_get_control_mode(void) { return g_control_mode; }
 void sv_touch_set_control_mode(int mode) { g_control_mode = mode; }
 int sv_touch_get_auto_attack(void) { return g_auto_attack; }
 void sv_touch_set_auto_attack(int enabled) { g_auto_attack = enabled ? 1 : 0; }
+
+void sv_touch_set_view_scale_preset(int preset, float custom_zoom, float custom_ui) {
+    pthread_mutex_lock(&g_input_lock);
+    if (preset < 0 || preset > 5) preset = 0;
+    if (custom_zoom < 0.75f) custom_zoom = 0.75f;
+    if (custom_zoom > 2.00f) custom_zoom = 2.00f;
+    if (custom_ui < 0.75f) custom_ui = 0.75f;
+    if (custom_ui > 1.50f) custom_ui = 1.50f;
+    g_view_scale_preset = preset;
+    g_custom_zoom_level = custom_zoom;
+    g_custom_ui_scale = custom_ui;
+    g_view_scale_version++;
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+int sv_touch_get_view_scale_config(int *out_preset, float *out_custom_zoom, float *out_custom_ui, int *out_version) {
+    pthread_mutex_lock(&g_input_lock);
+    if (out_preset) *out_preset = g_view_scale_preset;
+    if (out_custom_zoom) *out_custom_zoom = g_custom_zoom_level;
+    if (out_custom_ui) *out_custom_ui = g_custom_ui_scale;
+    if (out_version) *out_version = g_view_scale_version;
+    pthread_mutex_unlock(&g_input_lock);
+    return 1;
+}
 static void bring_overlay_to_front_for_window(SDL_Window *window) {
     SDL_Window *w = window ? window : g_main_window;
     if (!w) {
@@ -357,21 +385,24 @@ static CGFloat sv_compute_target_scale(void) {
     if (ptsH < 240.0) ptsH = 440.0;
 
     if (g_render_res_mode == 2) {
+        // Mode 2: Native full Retina (e.g. 3x -> 2868x1320 on iPhone Pro Max)
         return nativeScale;
     }
     if (g_render_res_mode == 1) {
-        return fmin(2.0, nativeScale);
+        // Mode 1: Ultra power-save (~760p -> e.g. 1673x770 on 3x iPhone)
+        if (nativeScale > 2.0 || (ptsH * nativeScale) > 1080.0) {
+            CGFloat desired = ceil((760.0 / ptsH) * 4.0) / 4.0;
+            if (desired < 1.5) desired = 1.5;
+            CGFloat cap = fmin(2.0, nativeScale);
+            if (desired > cap) desired = cap;
+            return desired;
+        }
+        return nativeScale;
     }
-    // Mode 0 (Default: Performance HD ~760p): keeps crisp >720p pixel art (fits all PC mod menus)
-    // while cutting 3x Retina backbuffer pixels & tile/SpriteBatch.Draw loop work by ~2.5-3.0x!
-    if (nativeScale > 2.0 || (ptsH * nativeScale) > 1080.0) {
-        CGFloat desired = ceil((760.0 / ptsH) * 4.0) / 4.0;
-        if (desired < 1.5) desired = 1.5;
-        CGFloat cap = fmin(2.0, nativeScale);
-        if (desired > cap) desired = cap;
-        return desired;
-    }
-    return nativeScale;
+    // Mode 0 (Default: Balanced HD 2x -> e.g. 1912x880 on 3x iPhone):
+    // Keeps >= 850px vertical height so Character Customization & all PC mod menus NEVER clip,
+    // while cutting 3x pixel fill & SpriteBatch workload by 2.25x!
+    return fmin(2.0, nativeScale);
 }
 
 static UIView *sv_find_eagl_view(UIView *root) {

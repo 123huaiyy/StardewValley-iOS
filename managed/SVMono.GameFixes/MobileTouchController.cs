@@ -31,9 +31,15 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "sv_touch_get_drawable_size")]
     private static extern void NativeGetDrawableSize(out int width, out int height);
 
+    [DllImport("__Internal", EntryPoint = "sv_touch_get_view_scale_config")]
+    private static extern int NativeGetViewScaleConfig(out int preset, out float customZoom, out float customUi, out int version);
+
     private static bool reflectionInitialized;
-    private static bool defaultsApplied;
+    private static int lastAppliedViewVersion = -1;
+    private static int lastSeenGameMode = -1;
     private static Type? game1Type;
+    private static FieldInfo? game1InstanceField;
+    private static MethodInfo? refreshWindowSettingsMethod;
     private static FieldInfo? optionsField;
     private static PropertyInfo? activeMenuProp;
     private static PropertyInfo? playerProp;
@@ -48,7 +54,10 @@ public static class MobileTouchController
     private static PropertyInfo? currentEventProp;
     private static PropertyInfo? zoomLevelProp;
     private static FieldInfo? zoomLevelField;
+    private static FieldInfo? spZoomField;
+    private static PropertyInfo? uiScaleProp;
     private static FieldInfo? uiScaleField;
+    private static FieldInfo? spUiScaleField;
     private static FieldInfo? locationCharsField;
     private static PropertyInfo? charsCountProp;
     private static PropertyInfo? characterPosProp;
@@ -130,10 +139,19 @@ public static class MobileTouchController
                 return;
 
             object? options = cachedOptions ?? (cachedOptions = optionsField?.GetValue(null));
-            if (options != null && !defaultsApplied)
+            if (options != null && (frameTickCounter & 3) == 0)
             {
-                defaultsApplied = true;
-                ApplyMobileDefaults(options);
+                int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
+                bool enteredGameplay = (curMode == 3 && lastSeenGameMode != 3);
+                lastSeenGameMode = curMode;
+                if (NativeGetViewScaleConfig(out int preset, out float customZoom, out float customUi, out int ver) != 0)
+                {
+                    if (ver != lastAppliedViewVersion || enteredGameplay)
+                    {
+                        lastAppliedViewVersion = ver;
+                        ApplyViewScalePreset(options, preset, customZoom, customUi, curMode);
+                    }
+                }
             }
 
             // 2. Smooth pinch-to-zoom -> Game1.options.zoomLevel (check every 2 frames)
@@ -195,6 +213,8 @@ public static class MobileTouchController
         if (game1Type == null)
             return;
 
+        game1InstanceField = game1Type.GetField("game1", BindingFlags.Public | BindingFlags.Static);
+        refreshWindowSettingsMethod = game1Type.GetMethod("refreshWindowSettings", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
         optionsField = game1Type.GetField("options", BindingFlags.Public | BindingFlags.Static);
         activeMenuProp = game1Type.GetProperty("activeClickableMenu", BindingFlags.Public | BindingFlags.Static);
         playerProp = game1Type.GetProperty("player", BindingFlags.Public | BindingFlags.Static);
@@ -210,12 +230,12 @@ public static class MobileTouchController
         Type? optsType = svAsm.GetType("StardewValley.Options");
         if (optsType != null)
         {
-            zoomLevelProp = optsType.GetProperty("desiredBaseZoomLevel", BindingFlags.Public | BindingFlags.Instance)
-                ?? optsType.GetProperty("baseZoomLevel", BindingFlags.Public | BindingFlags.Instance);
-            zoomLevelField = optsType.GetField("desiredBaseZoomLevel", BindingFlags.Public | BindingFlags.Instance)
-                ?? optsType.GetField("baseZoomLevel", BindingFlags.Public | BindingFlags.Instance);
-            uiScaleField = optsType.GetField("desiredUIScale", BindingFlags.Public | BindingFlags.Instance)
-                ?? optsType.GetField("baseUIScale", BindingFlags.Public | BindingFlags.Instance);
+            zoomLevelProp = optsType.GetProperty("desiredBaseZoomLevel", BindingFlags.Public | BindingFlags.Instance);
+            spZoomField = optsType.GetField("singlePlayerBaseZoomLevel", BindingFlags.Public | BindingFlags.Instance);
+            zoomLevelField = optsType.GetField("baseZoomLevel", BindingFlags.Public | BindingFlags.Instance);
+            uiScaleProp = optsType.GetProperty("desiredUIScale", BindingFlags.Public | BindingFlags.Instance);
+            spUiScaleField = optsType.GetField("singlePlayerDesiredUIScale", BindingFlags.Public | BindingFlags.Instance);
+            uiScaleField = optsType.GetField("baseUIScale", BindingFlags.Public | BindingFlags.Instance);
         }
 
         Type? kbType = svAsm.GetType("StardewValley.KeyboardDispatcher");
@@ -326,21 +346,68 @@ public static class MobileTouchController
         catch { }
     }
 
-    private static void ApplyMobileDefaults(object options)
+    private static void ApplyViewScalePreset(object options, int preset, float customZoom, float customUi, int gameMode)
     {
         try
         {
-            // Keep 1.0 zoom & UI scale on ~760p performance-scaled drawables (matches PC 720p density),
-            // and boost to 1.25 / 1.15 only on tall 2x/3x Retina backbuffers (>= 1000 px height).
             NativeGetDrawableSize(out _, out int dh);
-            if (dh >= 1000)
+            if (dh < 480) dh = 880;
+            // Normalize against 880p (2x Retina on iPhone Pro Max) so every preset feels consistent
+            // across 760p, 2x (880p), and 3x (1320p) without clipping Character Creation or menus.
+            float ratio = dh / 880.0f;
+
+            float targetZoom;
+            float targetUi;
+            switch (preset)
             {
-                float curZoom = GetFloat(options, zoomLevelProp, zoomLevelField, 1.0f);
-                if (MathF.Abs(curZoom - 1.0f) < 0.01f)
-                    SetFloat(options, zoomLevelProp, zoomLevelField, 1.25f);
-                if (uiScaleField != null && uiScaleField.GetValue(options) is float ui && MathF.Abs(ui - 1.0f) < 0.01f)
-                    uiScaleField.SetValue(options, 1.15f);
+                case 1: // 近景大界面（角色与按钮最大）
+                    targetZoom = 1.30f * ratio;
+                    targetUi = 1.10f * ratio;
+                    break;
+                case 2: // 标准掌机比例（均衡清晰）
+                    targetZoom = 1.10f * ratio;
+                    targetUi = 0.96f * ratio;
+                    break;
+                case 3: // 宽广视野 / 适中界面
+                    targetZoom = 0.88f * ratio;
+                    targetUi = 0.88f * ratio;
+                    break;
+                case 4: // 极广全景 / PC 小界面
+                    targetZoom = 0.75f * ratio;
+                    targetUi = 0.80f * ratio;
+                    break;
+                case 5: // 自定义滑块
+                    targetZoom = customZoom;
+                    targetUi = customUi;
+                    break;
+                default: // 0: 自动适配（推荐）
+                    targetZoom = 1.05f * ratio;
+                    targetUi = 0.95f * ratio;
+                    break;
             }
+
+            // Clamp safely within Stardew Valley 1.6 valid bounds (0.75..2.00 zoom, 0.75..1.50 UI).
+            // Ensure at least ~820 logical vertical UI pixels on Title/Character Creation so menus never clip.
+            float maxSafeUi = Math.Clamp(dh / 820.0f, 0.75f, 1.50f);
+            if (preset == 0 && targetUi > maxSafeUi)
+                targetUi = maxSafeUi;
+
+            targetZoom = Math.Clamp(MathF.Round(targetZoom * 20f) / 20f, 0.75f, 2.00f);
+            targetUi = Math.Clamp(MathF.Round(targetUi * 20f) / 20f, 0.75f, 1.50f);
+
+            // Write both singlePlayer* fields and desired* properties so Stardew applies cleanly on Title & Gameplay.
+            spZoomField?.SetValue(options, targetZoom);
+            SetFloat(options, zoomLevelProp, zoomLevelField, targetZoom);
+            spUiScaleField?.SetValue(options, targetUi);
+            if (uiScaleProp != null && uiScaleProp.CanWrite)
+                uiScaleProp.SetValue(options, targetUi);
+            if (gameMode != 3 && uiScaleField != null)
+                uiScaleField.SetValue(options, targetUi);
+
+            // Trigger immediate viewport & menu layout refresh (Game1._update also tracks desired* automatically).
+            object? g1 = game1InstanceField?.GetValue(null);
+            if (g1 != null)
+                refreshWindowSettingsMethod?.Invoke(g1, null);
         }
         catch { }
     }
@@ -348,7 +415,8 @@ public static class MobileTouchController
     private static void AdjustZoom(object options, float delta)
     {
         float cur = GetFloat(options, zoomLevelProp, zoomLevelField, 1.0f);
-        float next = Math.Clamp(cur + delta, 0.65f, 2.0f);
+        float next = Math.Clamp(cur + delta, 0.75f, 2.0f);
+        spZoomField?.SetValue(options, next);
         SetFloat(options, zoomLevelProp, zoomLevelField, next);
     }
 
