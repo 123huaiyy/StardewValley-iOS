@@ -306,7 +306,7 @@ public static class CompatDesktopStubs
     [DllImport("__Internal", EntryPoint = "sv_bridge_get_memory_snapshot")]
     private static extern void NativeGetMemorySnapshot(out int footprintMb, out int totalMb);
 
-    public static long SafeGetProcessWorkingSet64(Process? _)
+    public static long SafeGetProcessWorkingSet64(Process? process)
     {
         try
         {
@@ -321,11 +321,11 @@ public static class CompatDesktopStubs
         return GC.GetTotalMemory(false);
     }
 
-    public static ProcessPriorityClass SafeGetProcessPriorityClass(Process? _) => ProcessPriorityClass.Normal;
-    public static void NoOpSetProcessPriorityClass(Process? _, ProcessPriorityClass __) { }
-    public static IntPtr SafeGetProcessAffinity(Process? _) => (IntPtr)0x3F;
-    public static void NoOpSetProcessAffinity(Process? _, IntPtr __) { }
-    public static void NoOpProcessVoid(Process? _) { }
+    public static ProcessPriorityClass SafeGetProcessPriorityClass(Process? process) => ProcessPriorityClass.Normal;
+    public static void NoOpSetProcessPriorityClass(Process? process, ProcessPriorityClass priority) { }
+    public static IntPtr SafeGetProcessAffinity(Process? process) => (IntPtr)0x3F;
+    public static void NoOpSetProcessAffinity(Process? process, IntPtr affinity) { }
+    public static void NoOpProcessVoid(Process? process) { }
 
     public static Process? SafeProcessStart(string fileName) => SafeProcessStart(fileName, "");
 
