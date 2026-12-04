@@ -532,6 +532,27 @@ static void TestDualMapJitCoverage(Action<bool, string> assert)
     long expectedDmdSum = 800L + (399L * 400L) / 2L;
     assert(dmdSum == expectedDmdSum,
         $"JIT 400 DynamicMethods inside DualMap arena returned {dmdSum} (expected {expectedDmdSum})");
+
+    // 12g. Regression test for Mono 9.0.22 class-accessors.c:92 crash inside try_prepare_objaddr_callvirt_optimization:
+    //      ownerless DynamicMethod (Harmony DMD pattern, skipVisibility: true) doing ldarg.0 + callvirt on concrete class,
+    //      boxed struct, and multi-dimensional array (dotnet/runtime#109111).
+    var dmCallvirt = new System.Reflection.Emit.DynamicMethod(
+        "SvHarmonyCallvirtTest",
+        typeof(string),
+        new[] { typeof(MultiInterfaceImpl), typeof(int[,]) },
+        typeof(DualMapJitExerciser).Module,
+        skipVisibility: true);
+    var cvIl = dmCallvirt.GetILGenerator();
+    cvIl.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+    cvIl.Emit(System.Reflection.Emit.OpCodes.Callvirt, typeof(object).GetMethod(nameof(object.ToString))!);
+    cvIl.Emit(System.Reflection.Emit.OpCodes.Pop);
+    cvIl.Emit(System.Reflection.Emit.OpCodes.Ldarg_1);
+    cvIl.Emit(System.Reflection.Emit.OpCodes.Callvirt, typeof(System.Collections.IEnumerable).GetMethod(nameof(System.Collections.IEnumerable.GetEnumerator))!);
+    cvIl.Emit(System.Reflection.Emit.OpCodes.Callvirt, typeof(object).GetMethod(nameof(object.ToString))!);
+    cvIl.Emit(System.Reflection.Emit.OpCodes.Ret);
+    var cvFn = (Func<MultiInterfaceImpl, int[,], string>)dmCallvirt.CreateDelegate(typeof(Func<MultiInterfaceImpl, int[,], string>));
+    string cvRes = cvFn(impl, new int[2, 3]);
+    assert(!string.IsNullOrEmpty(cvRes), $"JIT ownerless DynamicMethod ldarg+callvirt (class-accessors.c:92 regression) returned '{cvRes}'");
 }
 
 public class FakeContentManagerBase

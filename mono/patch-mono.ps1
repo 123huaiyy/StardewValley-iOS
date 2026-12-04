@@ -952,6 +952,33 @@ ${T}if (cfg->inline_depth > 10)
     @(
         "${T}${T}${T}if (!dont_verify && !cfg->skip_visibility && !mono_method_can_access_method (method, cmethod))`n${T}${T}${T}${T}emit_method_access_failure (cfg, method, cil_method);",
         "${T}${T}${T}if (cfg->compile_aot && !dont_verify && !cfg->skip_visibility && !mono_method_can_access_method (method, cmethod))`n${T}${T}${T}${T}emit_method_access_failure (cfg, method, cil_method);"
+    ),
+    # SVMono: disable optional JIT ldarg+callvirt and box+callvirt devirtualization.
+    # Upstream Mono 9.0.22 try_prepare_objaddr_callvirt_optimization hits class-accessors.c:92
+    # (g_assert_not_reached in mono_class_get_flags) when compiling Harmony DynamicMethods or
+    # non-class arguments (dotnet/runtime#109111), and devirtualizing virtual calls can also
+    # bypass Harmony virtual detours.
+    @(
+        "${T}g_assert(param_type);`n${T}MonoClass *klass = mono_class_from_mono_type_internal (param_type);`n`n${T}// TODO: relax the _is_def requirement?`n${T}if (cfg->compile_aot || cfg->compile_llvm || !klass || !mono_class_is_def (klass))`n${T}${T}return NULL;",
+        "${T}g_assert(param_type);`n${T}if (!cfg->compile_aot)`n${T}${T}return NULL;`n${T}MonoClass *klass = mono_class_from_mono_type_internal (param_type);`n`n${T}// TODO: relax the _is_def requirement?`n${T}if (cfg->compile_aot || cfg->compile_llvm || !klass || !mono_class_is_def (klass))`n${T}${T}return NULL;"
+    ),
+    @(
+        "${T}${T}${T}${T}${T}${T}${T}struct_method_sig->has_type_parameters ||`n${T}${T}${T}${T}${T}${T}${T}!mono_method_can_access_method (method, struct_method)) {",
+        "${T}${T}${T}${T}${T}${T}${T}struct_method_sig->has_type_parameters ||`n${T}${T}${T}${T}${T}${T}${T}!cfg->compile_aot ||`n${T}${T}${T}${T}${T}${T}${T}!mono_method_can_access_method (method, struct_method)) {"
+    )
+)
+
+# SVMono: guard mono_method_can_access_field / mono_method_can_access_method_full against
+# ownerless/dynamic Harmony methods (method->dynamic || method->skip_visibility) so no runtime
+# caller can ever trigger class-accessors.c:92 in mono_class_get_flags on a DynamicMethod.
+Edit-Source "src/mono/mono/metadata/class.c" @(
+    @(
+        "mono_method_can_access_field (MonoMethod *method, MonoClassField *field)`n{`n${T}/* FIXME: check all overlapping fields */",
+        "mono_method_can_access_field (MonoMethod *method, MonoClassField *field)`n{`n${T}if (!method || method->wrapper_type != MONO_WRAPPER_NONE || method->dynamic || method->skip_visibility || !method->klass)`n${T}${T}return TRUE;`n${T}/* FIXME: check all overlapping fields */"
+    ),
+    @(
+        "${T}/* Wrappers are except from access checks */`n${T}if (method->wrapper_type != MONO_WRAPPER_NONE || called->wrapper_type != MONO_WRAPPER_NONE)`n${T}${T}return TRUE;",
+        "${T}/* Wrappers and skip-visibility/dynamic Harmony methods are exempt from access checks */`n${T}if (!method || !called || method->wrapper_type != MONO_WRAPPER_NONE || called->wrapper_type != MONO_WRAPPER_NONE || method->dynamic || method->skip_visibility || !method->klass || !called->klass)`n${T}${T}return TRUE;"
     )
 )
 
