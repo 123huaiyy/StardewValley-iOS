@@ -331,21 +331,24 @@ public static class SmapiRuntimeHooks
         ReportLoadingProgress(progress, label);
     }
 
-    public static void EndInGameTransition()
+    public static void EndInGameTransition() => EndInGameTransitionCore(unloadTempContent: false);
+
+    private static void EndInGameTransitionCore(bool unloadTempContent)
     {
-        if (!InGameTransitionActive)
+        if (!InGameTransitionActive && !unloadTempContent)
             return;
         InGameTransitionActive = false;
         TrackAssetLoads = false;
         transitionBaseLabel = "";
         transitionAssetCount = 0;
         ReportLoadingProgress(1.0f, "");
-        MemoryPressureGuard.PerformDeepMemoryPurge("post-transition", userInitiated: false, allowTempContentUnload: false);
+        MemoryPressureGuard.PerformDeepMemoryPurge(unloadTempContent ? "return-to-title" : "post-transition", userInitiated: false, allowTempContentUnload: unloadTempContent);
     }
 
     /// <summary>
     /// Hooked into SMAPI SCore.OnLoadStageChanged(LoadStage) so new-game creation, save loading,
-    /// and post-intro Day 1 initialization show a live non-blocking progress banner instead of a silent black screen.
+    /// and post-intro Day 1 initialization show a live non-blocking progress banner instead of a silent black screen,
+    /// while reclaiming transient buffers and finalized GL textures between heavy load phases.
     /// </summary>
     public static void OnLoadStageChanged(int stage)
     {
@@ -362,6 +365,7 @@ public static class SmapiRuntimeHooks
                 break;
             case 2: // CreatedLocations
                 UpdateInGameTransition(0.55f, "正在加载模组地图与角色立绘...");
+                MemoryPressureGuard.PerformDeepMemoryPurge("created-locations", userInitiated: false, allowTempContentUnload: false);
                 break;
             case 3: // CreatedSaveFile
                 UpdateInGameTransition(0.76f, "存档已建立 · 正在初始化第一天...");
@@ -377,6 +381,7 @@ public static class SmapiRuntimeHooks
                 break;
             case 6: // SaveLoadedLocations
                 UpdateInGameTransition(0.72f, "正在载入地图实体与贴图...");
+                MemoryPressureGuard.PerformDeepMemoryPurge("loaded-locations", userInitiated: false, allowTempContentUnload: false);
                 break;
             case 7: // Preloaded
                 UpdateInGameTransition(0.84f, "正在预热模组资产...");
@@ -387,9 +392,10 @@ public static class SmapiRuntimeHooks
                 break;
             case 9: // Ready
                 UpdateInGameTransition(0.96f, "正在完成开局事件与界面初始化...");
+                MemoryPressureGuard.PerformDeepMemoryPurge("save-ready", userInitiated: false, allowTempContentUnload: true);
                 break;
             case 12: // ReturningToTitle
-                EndInGameTransition();
+                EndInGameTransitionCore(unloadTempContent: true);
                 break;
         }
     }
@@ -517,8 +523,11 @@ public static class SmapiRuntimeHooks
             Directory.CreateDirectory(ModControlStore.DocumentsDir);
             Directory.CreateDirectory(ModControlStore.ModsDir);
             Directory.CreateDirectory(ModControlStore.StardewDataDir);
-            Directory.CreateDirectory(Path.Combine(ModControlStore.StardewDataDir, "Saves"));
+            string savesDir = Path.Combine(ModControlStore.StardewDataDir, "Saves");
+            Directory.CreateDirectory(savesDir);
             Directory.CreateDirectory(Path.Combine(ModControlStore.StardewDataDir, "ErrorLogs"));
+            EnsureAppDataAlias(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), ModControlStore.StardewDataDir);
+            RepairIncompleteSaveFolders(savesDir);
 
             ModControlStore.BeginSessionReport("1.6.15");
             ModControlStore.MigrateEngineVersionIfNeeded(ModCompatRewriter.EngineVersion);
@@ -539,6 +548,185 @@ public static class SmapiRuntimeHooks
 
     public static string GetIOSAppDataPath() => ModControlStore.StardewDataDir;
     public static string GetIOSModsPath() => ModControlStore.ModsDir;
+
+    /// <summary>
+    /// Ensures &lt;appDataRoot&gt;/StardewValley symlinks to actualStardewDataDir whenever .NET's
+    /// SpecialFolder.ApplicationData differs from DocumentsDir (e.g. iOS/Darwin "~/.config").
+    /// Prevents FileNotFoundException crashes in mods like Custom Farm Loader when drawing LoadGameMenu.
+    /// </summary>
+    public static bool EnsureAppDataAlias(string? appDataRoot, string actualStardewDataDir)
+    {
+        if (string.IsNullOrWhiteSpace(appDataRoot) || string.IsNullOrWhiteSpace(actualStardewDataDir))
+            return false;
+
+        try
+        {
+            string normTarget = Path.GetFullPath(actualStardewDataDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string linkPath = Path.Combine(Path.GetFullPath(appDataRoot), "StardewValley");
+            string normLink = linkPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(normLink, normTarget, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            Directory.CreateDirectory(Path.GetFullPath(appDataRoot));
+            Directory.CreateDirectory(normTarget);
+
+            var linkInfo = new DirectoryInfo(normLink);
+            if (linkInfo.Exists)
+            {
+                if (linkInfo.LinkTarget != null)
+                {
+                    string resolved = Path.GetFullPath(Path.IsPathRooted(linkInfo.LinkTarget)
+                        ? linkInfo.LinkTarget
+                        : Path.Combine(Path.GetDirectoryName(normLink)!, linkInfo.LinkTarget))
+                        .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (string.Equals(resolved, normTarget, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                    linkInfo.Delete();
+                }
+                else
+                {
+                    // Non-destructively merge any stray files before replacing with symlink.
+                    MergeDirectoryNonDestructively(normLink, normTarget);
+                    if (Directory.EnumerateFileSystemEntries(normLink).Any())
+                        return false;
+                    Directory.Delete(normLink, recursive: false);
+                }
+            }
+            else if (File.Exists(normLink))
+            {
+                return false;
+            }
+
+            Directory.CreateSymbolicLink(normLink, normTarget);
+            Console.WriteLine($"[SVMono] Linked AppData alias '{normLink}' -> '{normTarget}'");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[SVMono] EnsureAppDataAlias warning: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void MergeDirectoryNonDestructively(string srcDir, string dstDir)
+    {
+        Directory.CreateDirectory(dstDir);
+        foreach (string entry in Directory.EnumerateFileSystemEntries(srcDir))
+        {
+            string name = Path.GetFileName(entry);
+            string dst = Path.Combine(dstDir, name);
+            if (Directory.Exists(entry))
+            {
+                if (!Directory.Exists(dst) && !File.Exists(dst))
+                    Directory.Move(entry, dst);
+                else if (Directory.Exists(dst))
+                {
+                    MergeDirectoryNonDestructively(entry, dst);
+                    if (!Directory.EnumerateFileSystemEntries(entry).Any())
+                        Directory.Delete(entry, recursive: false);
+                }
+            }
+            else if (File.Exists(entry) && !File.Exists(dst) && !Directory.Exists(dst))
+            {
+                File.Move(entry, dst);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Audits StardewValley/Saves/* at startup:
+    /// 1) Auto-recovers save folders missing their primary &lt;slot&gt; XML from case-mismatch, &lt;slot&gt;_old, or _STARDEWVALLEYTMP.
+    /// 2) Moves genuinely unloadable crash-stub folders (SaveGameInfo present but zero save XML files) into
+    ///    Saves/.incomplete/&lt;slot&gt; without deleting user files so mods like Custom Farm Loader never crash
+    ///    LoadGameMenu and kick the user back to the Title Screen.
+    /// Returns the number of folders repaired or safely tucked aside.
+    /// </summary>
+    public static int RepairIncompleteSaveFolders(string? savesDir)
+    {
+        if (string.IsNullOrWhiteSpace(savesDir) || !Directory.Exists(savesDir))
+            return 0;
+
+        int handled = 0;
+        try
+        {
+            foreach (string slotDir in Directory.EnumerateDirectories(savesDir))
+            {
+                string slotName = Path.GetFileName(slotDir);
+                if (string.IsNullOrWhiteSpace(slotName) || slotName.StartsWith('.'))
+                    continue;
+
+                string saveInfoPath = Path.Combine(slotDir, "SaveGameInfo");
+                if (!File.Exists(saveInfoPath))
+                    continue;
+
+                string mainSavePath = Path.Combine(slotDir, slotName);
+                if (File.Exists(mainSavePath) && new FileInfo(mainSavePath).Length > 0)
+                    continue;
+
+                // 1. Check case-insensitive match (APFS case sensitivity).
+                string? caseMatch = Directory.EnumerateFiles(slotDir)
+                    .FirstOrDefault(f => string.Equals(Path.GetFileName(f), slotName, StringComparison.OrdinalIgnoreCase)
+                                         && new FileInfo(f).Length > 0);
+                if (caseMatch != null)
+                {
+                    if (!string.Equals(caseMatch, mainSavePath, StringComparison.Ordinal))
+                    {
+                        File.Copy(caseMatch, mainSavePath, overwrite: true);
+                        Console.WriteLine($"[SVMono] Repaired save casing '{slotName}' from '{Path.GetFileName(caseMatch)}'");
+                        handled++;
+                    }
+                    continue;
+                }
+
+                // 2. Auto-recover from Stardew's built-in _old backup or _STARDEWVALLEYTMP if non-empty.
+                string oldBackup = Path.Combine(slotDir, slotName + "_old");
+                string tmpBackup = Path.Combine(slotDir, slotName + "_STARDEWVALLEYTMP");
+                if (File.Exists(oldBackup) && new FileInfo(oldBackup).Length > 0)
+                {
+                    File.Copy(oldBackup, mainSavePath, overwrite: true);
+                    Console.WriteLine($"[SVMono] Auto-recovered missing save '{slotName}' from '{slotName}_old'");
+                    handled++;
+                    continue;
+                }
+                if (File.Exists(tmpBackup) && new FileInfo(tmpBackup).Length > 0)
+                {
+                    File.Copy(tmpBackup, mainSavePath, overwrite: true);
+                    Console.WriteLine($"[SVMono] Auto-recovered missing save '{slotName}' from '{slotName}_STARDEWVALLEYTMP'");
+                    handled++;
+                    continue;
+                }
+
+                // 3. Conservative check: if any other large non-metadata file exists in the folder, leave it untouched.
+                bool hasOtherLargeData = Directory.EnumerateFiles(slotDir).Any(f =>
+                {
+                    string fn = Path.GetFileName(f);
+                    if (fn.StartsWith("SaveGameInfo", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                        || fn.EndsWith(".bak", StringComparison.OrdinalIgnoreCase))
+                        return false;
+                    return new FileInfo(f).Length > 1024;
+                });
+                if (hasOtherLargeData)
+                    continue;
+
+                // 4. Unloadable orphan crash stub (SaveGameInfo only, zero save XML): tuck into Saves/.incomplete/
+                //    so nothing is deleted while preventing Custom Farm Loader from crashing LoadGameMenu.
+                string quarantineRoot = Path.Combine(savesDir, ".incomplete");
+                Directory.CreateDirectory(quarantineRoot);
+                string dst = Path.Combine(quarantineRoot, slotName);
+                if (Directory.Exists(dst))
+                    dst = Path.Combine(quarantineRoot, $"{slotName}_{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}");
+                Directory.Move(slotDir, dst);
+                Console.WriteLine($"[SVMono] Moved incomplete crash-stub save '{slotName}' -> '.incomplete/{Path.GetFileName(dst)}' to protect LoadGameMenu");
+                handled++;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[SVMono] RepairIncompleteSaveFolders warning: {ex.Message}");
+        }
+        return handled;
+    }
 
     /// <summary>
     /// Returns StardewValley.LocalizedContentManager.LanguageCode matching the iOS system locale

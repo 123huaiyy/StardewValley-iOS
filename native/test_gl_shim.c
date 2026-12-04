@@ -260,6 +260,40 @@ int main(void) {
     check(ds_bgra_out[0] == 40 && ds_bgra_out[1] == 100 && ds_bgra_out[2] == 200 && ds_bgra_out[3] == 255,
           "2x box-filter downsample swizzles BGRA -> RGBA accurately");
 
+    // 11b. 4x4 box-filter downsample (used before ETC2 on colossal >= 12 MB HD portrait sheets like 2160x15120)
+    uint8_t ds4_src[8 * 4 * 4];
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 8; x++) {
+            uint8_t *p = ds4_src + (y * 8 + x) * 4;
+            if (x < 4) {
+                // Left 4x4 block: solid RGBA green (0, 240, 0, 255)
+                p[0] = 0; p[1] = 240; p[2] = 0; p[3] = 255;
+            } else {
+                // Right 4x4 block: half opaque red (255,0,0,255), half transparent (0,0,0,0) -> (128,0,0,128)
+                int on = ((x + y) & 1) == 0;
+                p[0] = on ? 255 : 0; p[1] = 0; p[2] = 0; p[3] = on ? 255 : 0;
+            }
+        }
+    }
+    uint8_t ds4_out[2 * 1 * 4] = {0};
+    sv_rgba8_downsample_4x(ds4_src, 8, 4, 0, 0, ds4_out);
+    check(ds4_out[0] == 0 && ds4_out[1] == 240 && ds4_out[2] == 0 && ds4_out[3] == 255 &&
+          ds4_out[4] == 128 && ds4_out[5] == 0 && ds4_out[6] == 0 && ds4_out[7] == 128,
+          "4x box-filter downsample preserves solid block and exact 50% checkerboard alpha average");
+
+    // BGRA input to 4x downsample swaps R/B cleanly into RGBA output
+    uint8_t ds4_bgra[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) {
+        ds4_bgra[i * 4 + 0] = 220; // B
+        ds4_bgra[i * 4 + 1] = 80;  // G
+        ds4_bgra[i * 4 + 2] = 30;  // R
+        ds4_bgra[i * 4 + 3] = 255; // A
+    }
+    uint8_t ds4_bgra_out[4] = {0};
+    sv_rgba8_downsample_4x(ds4_bgra, 4, 4, 0, 1, ds4_bgra_out);
+    check(ds4_bgra_out[0] == 30 && ds4_bgra_out[1] == 80 && ds4_bgra_out[2] == 220 && ds4_bgra_out[3] == 255,
+          "4x box-filter downsample swizzles BGRA -> RGBA accurately");
+
     // 12. 128-bit pixel content hash & ETC2 disk cache header codec
     uint64_t h_a[2] = {0}, h_b[2] = {0}, h_c[2] = {0};
     sv_rgba8_hash128(split_a, 4, 4, 0, 1, 1, h_a);
@@ -286,6 +320,10 @@ int main(void) {
           "ETC2 cache header round-trips exact dimensions, alpha flag, and byte size");
     check(sv_etc2_cache_decode_header(hdr, 2000, 10800, 1, &enc_w, &enc_h, &wa, &dsz) == 0,
           "ETC2 cache header rejects mismatched scale");
+    check(sv_etc2_cache_encode_header(hdr, 2160, 15120, 540, 3780, 1, 4, 135u * 945u * 16u) == 1 &&
+          sv_etc2_cache_decode_header(hdr, 2160, 15120, 4, &enc_w, &enc_h, &wa, &dsz) == 1 &&
+          enc_w == 540 && enc_h == 3780 && wa == 1 && dsz == 135u * 945u * 16u,
+          "ETC2 cache header round-trips 4x-downsampled 2160x15120 -> 540x3780 metadata");
     hdr[0] ^= 0xFF;
     check(sv_etc2_cache_decode_header(hdr, 2000, 10800, 2, &enc_w, &enc_h, &wa, &dsz) == 0,
           "ETC2 cache header rejects corrupted magic");

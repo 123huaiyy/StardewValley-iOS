@@ -178,6 +178,19 @@ public static class CompatFileIo
             SmapiRuntimeHooks.OnStartupModFileActivity(p);
         if (File.Exists(p) || Directory.Exists(p))
             return p;
+        // Fallback for mods querying Environment.SpecialFolder.ApplicationData (".../.config/StardewValley/...")
+        // when actual saves/data live in "<Documents>/StardewValley/...".
+        const string dotConfigMarker = "/.config/StardewValley";
+        int cfgIdx = p.IndexOf(dotConfigMarker, StringComparison.OrdinalIgnoreCase);
+        if (cfgIdx >= 0)
+        {
+            string redirected = p.Substring(0, cfgIdx) + "/StardewValley" + p.Substring(cfgIdx + dotConfigMarker.Length);
+            if (File.Exists(redirected) || Directory.Exists(redirected))
+                return redirected;
+            string? ciRedirected = ResolveCaseInsensitive(redirected);
+            if (ciRedirected != null)
+                return ciRedirected;
+        }
         return ResolveCaseInsensitive(p) ?? p;
     }
 

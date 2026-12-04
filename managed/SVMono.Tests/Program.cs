@@ -186,6 +186,58 @@ try
     // 12. Exercise all ARM64 JIT codegen & trampoline paths (vital for strict dual-mapped RX/RW verification):
     //     switch jump-table, exception filter/catch/rethrow, IMT dispatch, delegates, and GSharedVT structs.
     TestDualMapJitCoverage(Assert);
+
+    // 13. Regression tests for iOS LoadGameMenu bounce-back fix (Custom Farm Loader FileNotFoundException):
+    //     AppData/.config/StardewValley symlink, CompatFileIo /.config/ fallback, and incomplete save recovery.
+    string aliasSandbox = Path.Combine(tempRoot, "appdata_test");
+    string actualSvDir = Path.Combine(aliasSandbox, "StardewValley");
+    string actualSaves = Path.Combine(actualSvDir, "Saves");
+    string validSlot = Path.Combine(actualSaves, "w_456068895");
+    Directory.CreateDirectory(validSlot);
+    File.WriteAllText(Path.Combine(validSlot, "SaveGameInfo"), "<Farmer />");
+    File.WriteAllText(Path.Combine(validSlot, "w_456068895"), "<SaveGame>ok</SaveGame>");
+
+    // 13a. CompatFileIo /.config/StardewValley/ fallback resolves even before symlink exists
+    string dotConfigQuery = Path.Combine(aliasSandbox, ".config", "StardewValley", "Saves", "w_456068895", "w_456068895");
+    string resolvedFallback = CompatFileIo.NormalizeReadPath(dotConfigQuery);
+    Assert(File.Exists(resolvedFallback) && File.ReadAllText(resolvedFallback).Contains("<SaveGame>ok</SaveGame>"),
+        $"CompatFileIo /.config/StardewValley fallback resolved to existing save '{resolvedFallback}'");
+
+    // 13b. EnsureAppDataAlias migrates stray .config/StardewValley files non-destructively and creates symlink
+    string fakeAppData = Path.Combine(aliasSandbox, ".config");
+    string strayDir = Path.Combine(fakeAppData, "StardewValley", "ErrorLogs");
+    Directory.CreateDirectory(strayDir);
+    File.WriteAllText(Path.Combine(strayDir, "stray.log"), "kept");
+    bool aliased = SmapiRuntimeHooks.EnsureAppDataAlias(fakeAppData, actualSvDir);
+    Assert(aliased && File.Exists(dotConfigQuery) && new FileInfo(dotConfigQuery).Length > 0,
+        "EnsureAppDataAlias linked .config/StardewValley -> StardewValley so FileInfo.Length succeeds");
+    Assert(File.Exists(Path.Combine(actualSvDir, "ErrorLogs", "stray.log")),
+        "EnsureAppDataAlias preserved stray files non-destructively before symlinking");
+
+    // 13c. RepairIncompleteSaveFolders: recovers _old & _STARDEWVALLEYTMP, tucks empty crash-stub into .incomplete/
+    string oldSlot = Path.Combine(actualSaves, "old_111");
+    Directory.CreateDirectory(oldSlot);
+    File.WriteAllText(Path.Combine(oldSlot, "SaveGameInfo"), "<Farmer />");
+    File.WriteAllText(Path.Combine(oldSlot, "old_111_old"), "<SaveGame>from_old</SaveGame>");
+
+    string tmpSlot = Path.Combine(actualSaves, "tmp_222");
+    Directory.CreateDirectory(tmpSlot);
+    File.WriteAllText(Path.Combine(tmpSlot, "SaveGameInfo"), "<Farmer />");
+    File.WriteAllText(Path.Combine(tmpSlot, "tmp_222_STARDEWVALLEYTMP"), "<SaveGame>from_tmp</SaveGame>");
+
+    string stubSlot = Path.Combine(actualSaves, "stub_333");
+    Directory.CreateDirectory(stubSlot);
+    File.WriteAllText(Path.Combine(stubSlot, "SaveGameInfo"), "<Farmer />");
+
+    int repaired = SmapiRuntimeHooks.RepairIncompleteSaveFolders(actualSaves);
+    Assert(repaired == 3, $"RepairIncompleteSaveFolders handled 3 broken save folders (got {repaired})");
+    Assert(File.Exists(Path.Combine(validSlot, "w_456068895")), "Intact save folder remained untouched");
+    Assert(File.Exists(Path.Combine(oldSlot, "old_111")) && File.ReadAllText(Path.Combine(oldSlot, "old_111")).Contains("from_old"),
+        "Missing save file auto-recovered from _old backup");
+    Assert(File.Exists(Path.Combine(tmpSlot, "tmp_222")) && File.ReadAllText(Path.Combine(tmpSlot, "tmp_222")).Contains("from_tmp"),
+        "Missing save file auto-recovered from _STARDEWVALLEYTMP backup");
+    Assert(!Directory.Exists(stubSlot) && File.Exists(Path.Combine(actualSaves, ".incomplete", "stub_333", "SaveGameInfo")),
+        "Empty crash-stub save safely tucked into Saves/.incomplete/stub_333 without deletion");
 }
 finally
 {

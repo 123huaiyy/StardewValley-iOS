@@ -41,9 +41,11 @@ int sv_rgba8_has_alpha(const uint8_t *src, int width, int height, int row_stride
 size_t sv_rgba8_to_etc2(const uint8_t *src, int width, int height, int row_stride_px,
                         int is_bgra, int with_alpha, uint8_t *dst);
 
-// 2x2 box-filter downsample (always outputs tightly-packed RGBA8 of size (width/2) x (height/2))
-// used before ETC2 encoding for colossal >= 24 MB HD portrait/animation sheets (16x total VRAM reduction).
+// 2x2 and 4x4 box-filter downsamples (always output tightly-packed RGBA8 of size (width/scale) x (height/scale))
+// used before ETC2 encoding for colossal HD portrait/animation sheets (16x..64x total VRAM reduction).
 void sv_rgba8_downsample_2x(const uint8_t *src, int width, int height, int row_stride_px,
+                            int is_bgra, uint8_t *dst_rgba);
+void sv_rgba8_downsample_4x(const uint8_t *src, int width, int height, int row_stride_px,
                             int is_bgra, uint8_t *dst_rgba);
 
 // Fast 128-bit content hash & 32-byte header codec for persistent on-disk ETC2 texture pre-cache.

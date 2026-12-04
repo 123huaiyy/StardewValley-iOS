@@ -1012,6 +1012,65 @@ static void stage_runtime_directories(void) {
         [fm createDirectoryAtPath:saves withIntermediateDirectories:YES attributes:nil error:nil];
         [fm createDirectoryAtPath:errorLogs withIntermediateDirectories:YES attributes:nil error:nil];
 
+        // On iOS/Darwin, .NET's Environment.GetFolderPath(SpecialFolder.ApplicationData) ignores
+        // XDG_CONFIG_HOME and resolves to "<Documents>/.config", whereas Stardew Valley + SMAPI store
+        // saves in "<Documents>/StardewValley/Saves". Symlink "<Documents>/.config/StardewValley" ->
+        // "../StardewValley" so mods reading ApplicationData (e.g. Custom Farm Loader on LoadGameMenu)
+        // always see the exact same Saves/ directory without FileNotFoundException crashes.
+        BOOL appDataLinkCreated = NO;
+        NSString *dotConfig = [docs stringByAppendingPathComponent:@".config"];
+        NSString *dotConfigSV = [dotConfig stringByAppendingPathComponent:@"StardewValley"];
+        [fm createDirectoryAtPath:dotConfig withIntermediateDirectories:YES attributes:nil error:nil];
+        NSDictionary *cfgAttrs = [fm attributesOfItemAtPath:dotConfigSV error:nil];
+        if (cfgAttrs) {
+            if ([cfgAttrs.fileType isEqualToString:NSFileTypeSymbolicLink]) {
+                NSString *dest = [fm destinationOfSymbolicLinkAtPath:dotConfigSV error:nil];
+                if (![dest isEqualToString:@"../StardewValley"]) {
+                    [fm removeItemAtPath:dotConfigSV error:nil];
+                    appDataLinkCreated = [fm createSymbolicLinkAtPath:dotConfigSV withDestinationPath:@"../StardewValley" error:nil];
+                } else {
+                    appDataLinkCreated = YES;
+                }
+            } else if ([cfgAttrs.fileType isEqualToString:NSFileTypeDirectory]) {
+                // Non-destructively merge any stray files written earlier by mods into Documents/StardewValley.
+                NSArray<NSString *> *strays = [fm contentsOfDirectoryAtPath:dotConfigSV error:nil];
+                BOOL allMoved = YES;
+                for (NSString *sub in strays) {
+                    NSString *src = [dotConfigSV stringByAppendingPathComponent:sub];
+                    NSString *dst = [svData stringByAppendingPathComponent:sub];
+                    if (![fm fileExistsAtPath:dst]) {
+                        if (![fm moveItemAtPath:src toPath:dst error:nil])
+                            allMoved = NO;
+                    } else {
+                        // Keep existing Documents/StardewValley content; move non-conflicting children if dir.
+                        BOOL srcDir = NO, dstDir = NO;
+                        [fm fileExistsAtPath:src isDirectory:&srcDir];
+                        [fm fileExistsAtPath:dst isDirectory:&dstDir];
+                        if (srcDir && dstDir) {
+                            for (NSString *child in [fm contentsOfDirectoryAtPath:src error:nil]) {
+                                NSString *cSrc = [src stringByAppendingPathComponent:child];
+                                NSString *cDst = [dst stringByAppendingPathComponent:child];
+                                if (![fm fileExistsAtPath:cDst])
+                                    [fm moveItemAtPath:cSrc toPath:cDst error:nil];
+                            }
+                            if ([[fm contentsOfDirectoryAtPath:src error:nil] count] == 0)
+                                [fm removeItemAtPath:src error:nil];
+                            else
+                                allMoved = NO;
+                        } else {
+                            allMoved = NO;
+                        }
+                    }
+                }
+                if (allMoved && [[fm contentsOfDirectoryAtPath:dotConfigSV error:nil] count] == 0) {
+                    [fm removeItemAtPath:dotConfigSV error:nil];
+                    appDataLinkCreated = [fm createSymbolicLinkAtPath:dotConfigSV withDestinationPath:@"../StardewValley" error:nil];
+                }
+            }
+        } else {
+            appDataLinkCreated = [fm createSymbolicLinkAtPath:dotConfigSV withDestinationPath:@"../StardewValley" error:nil];
+        }
+
         strlcpy(g_docs_dir, docs.fileSystemRepresentation, sizeof(g_docs_dir));
         strlcpy(g_dotnet_dir, dotnet.fileSystemRepresentation, sizeof(g_dotnet_dir));
         strlcpy(g_mods_dir, mods.fileSystemRepresentation, sizeof(g_mods_dir));
@@ -1022,6 +1081,8 @@ static void stage_runtime_directories(void) {
         sv_blog("SVMono %s (Mono %s) starting", BRIDGE_VERSION, RUNTIME_VERSION);
         sv_blog("docs=%s", g_docs_dir);
         sv_blog("bundle=%s", bundlePath.UTF8String);
+        if (appDataLinkCreated)
+            sv_blog("linked .config/StardewValley -> ../StardewValley");
 
         // Seed bundled dotnet files into Documents/dotnet whenever the bundle stamp changes,
         // so installing an updated IPA upgrades runtime/SMAPI/GameFixes automatically while

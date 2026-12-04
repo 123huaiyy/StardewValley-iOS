@@ -690,6 +690,80 @@ void sv_rgba8_downsample_2x(const uint8_t *src, int width, int height, int row_s
     downsample_2x_row_slice(src, stride, out_w, r_off, b_off, 0, out_h, dst_rgba);
 }
 
+static void downsample_4x_row_slice(const uint8_t *src, int stride, int out_w,
+                                    int r_off, int b_off, int oy_start, int oy_end,
+                                    uint8_t *dst_rgba) {
+    for (int oy = oy_start; oy < oy_end; oy++) {
+        const uint8_t *row0 = src + ((size_t)(oy * 4)     * (size_t)stride) * 4;
+        const uint8_t *row1 = src + ((size_t)(oy * 4 + 1) * (size_t)stride) * 4;
+        const uint8_t *row2 = src + ((size_t)(oy * 4 + 2) * (size_t)stride) * 4;
+        const uint8_t *row3 = src + ((size_t)(oy * 4 + 3) * (size_t)stride) * 4;
+        uint8_t *dst = dst_rgba + ((size_t)oy * (size_t)out_w) * 4;
+        for (int ox = 0; ox < out_w; ox++) {
+            size_t x0 = (size_t)(ox * 4) * 4;
+            unsigned sr = 0, sg = 0, sb = 0, sa = 0;
+            const uint8_t *rows[4] = { row0 + x0, row1 + x0, row2 + x0, row3 + x0 };
+            for (int r = 0; r < 4; r++) {
+                const uint8_t *p = rows[r];
+                sr += (unsigned)p[r_off] + p[4 + r_off] + p[8 + r_off] + p[12 + r_off];
+                sg += (unsigned)p[1]     + p[5]         + p[9]         + p[13];
+                sb += (unsigned)p[b_off] + p[4 + b_off] + p[8 + b_off] + p[12 + b_off];
+                sa += (unsigned)p[3]     + p[7]         + p[11]        + p[15];
+            }
+            dst[0] = (uint8_t)((sr + 8u) >> 4);
+            dst[1] = (uint8_t)((sg + 8u) >> 4);
+            dst[2] = (uint8_t)((sb + 8u) >> 4);
+            dst[3] = (uint8_t)((sa + 8u) >> 4);
+            dst += 4;
+        }
+    }
+}
+
+#if defined(__APPLE__) && !defined(SVMONO_GL_SHIM_TEST)
+static void sv_downsample4x_parallel_worker(void *raw_ctx, size_t slice_idx) {
+    const SvDownsampleParallelCtx *c = (const SvDownsampleParallelCtx *)raw_ctx;
+    int y0 = (int)slice_idx * c->rows_per_slice;
+    int y1 = y0 + c->rows_per_slice;
+    if (y1 > c->out_h) y1 = c->out_h;
+    if (y0 < y1) {
+        downsample_4x_row_slice(c->src, c->stride, c->out_w, c->r_off, c->b_off, y0, y1, c->dst_rgba);
+    }
+}
+#endif
+
+void sv_rgba8_downsample_4x(const uint8_t *src, int width, int height, int row_stride_px,
+                            int is_bgra, uint8_t *dst_rgba) {
+    if (!src || !dst_rgba || width < 4 || height < 4)
+        return;
+    int stride = (row_stride_px > 0) ? row_stride_px : width;
+    int out_w = width / 4;
+    int out_h = height / 4;
+    int r_off = is_bgra ? 2 : 0;
+    int b_off = is_bgra ? 0 : 2;
+
+#if defined(__APPLE__) && !defined(SVMONO_GL_SHIM_TEST)
+    if ((size_t)out_w * (size_t)out_h >= 65536u && out_h >= 128) {
+        int rows_per_slice = 64;
+        size_t slices = (size_t)((out_h + rows_per_slice - 1) / rows_per_slice);
+        SvDownsampleParallelCtx ctx = {
+            .src = src,
+            .dst_rgba = dst_rgba,
+            .stride = stride,
+            .out_w = out_w,
+            .out_h = out_h,
+            .r_off = r_off,
+            .b_off = b_off,
+            .rows_per_slice = rows_per_slice,
+        };
+        dispatch_apply_f(slices, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                         &ctx, sv_downsample4x_parallel_worker);
+        return;
+    }
+#endif
+
+    downsample_4x_row_slice(src, stride, out_w, r_off, b_off, 0, out_h, dst_rgba);
+}
+
 // ---- Fast 128-bit Pixel Hash & On-Disk ETC2 Pre-Cache Codec -----------------
 
 static inline uint64_t sv_rotl64(uint64_t x, int k) {
@@ -1013,6 +1087,7 @@ void sv_gl_set_etc2_cache_dir(const char *dir_path) {
 
     uint64_t total = 0;
     uint32_t count = 0;
+    uint32_t pruned = 0;
     DIR *d = opendir(g_etc2_cache_dir);
     if (d) {
         struct dirent *ent;
@@ -1027,6 +1102,29 @@ void sv_gl_set_etc2_cache_dir(const char *dir_path) {
             }
             struct stat st;
             if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
+                // Prune legacy 2x-downsampled cache files that now qualify for 4x downsampling,
+                // immediately freeing hundreds of MB in full caches while keeping all warm 1x sheets!
+                int should_prune = 0;
+                if (st.st_size >= 32) {
+                    FILE *cf = fopen(full, "rb");
+                    if (cf) {
+                        uint8_t hdr[32];
+                        if (fread(hdr, 1, 32, cf) == 32 && sv_read_le32(hdr) == SV_ETC2_CACHE_MAGIC) {
+                            int ow = (int)sv_read_le32(hdr + 8);
+                            int oh = (int)sv_read_le32(hdr + 12);
+                            uint8_t sc = hdr[25];
+                            uint64_t orig_rgba = (uint64_t)(ow > 0 ? ow : 0) * (uint64_t)(oh > 0 ? oh : 0) * 4ULL;
+                            if (sc == 2 && ow >= 1200 && oh >= 1200 && orig_rgba >= (12ULL * 1024ULL * 1024ULL))
+                                should_prune = 1;
+                        }
+                        fclose(cf);
+                    }
+                }
+                if (should_prune) {
+                    unlink(full);
+                    pruned++;
+                    continue;
+                }
                 total += (uint64_t)st.st_size;
                 count++;
             }
@@ -1034,9 +1132,9 @@ void sv_gl_set_etc2_cache_dir(const char *dir_path) {
         closedir(d);
     }
     atomic_store(&g_etc2_cache_bytes, total);
-    char msg[220];
-    snprintf(msg, sizeof(msg), "gl_shim: ETC2 disk cache ready (%u files, %llu MB / %llu MB max)",
-             count, (unsigned long long)(total >> 20), (unsigned long long)(SV_ETC2_CACHE_MAX_BYTES >> 20));
+    char msg[260];
+    snprintf(msg, sizeof(msg), "gl_shim: ETC2 disk cache ready (%u files, %llu MB / %llu MB max, pruned %u legacy 2x)",
+             count, (unsigned long long)(total >> 20), (unsigned long long)(SV_ETC2_CACHE_MAX_BYTES >> 20), pruned);
     sv_bridge_log_line(msg);
 }
 
@@ -1533,33 +1631,38 @@ static int sv_readback_texture_rgba8(GLuint texId, GLint level, int lw, int lh, 
 static uint8_t should_compress_texture_etc2(GLsizei width, GLsizei height) {
     size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
     int avail_mb = sv_bridge_get_available_memory_mb();
-    // Before Title Screen finishes, keep all < 4 MB UI/font/cursor sheets in lossless 32-bit RGBA8,
-    // while immediately ETC2-compressing >= 4 MB mod sheets to avoid ~120+ MB of pre-title raw VRAM bloat.
-    // Once Title Screen is ready (g_startup_complete == 1), immediately ETC2-compress EVERY >= 64 KB
-    // mod texture from texture #1 (and down to >= 16 KB when free RAM drops below 2200 MB).
-    if (rgba8_bytes >= (4u * 1024u * 1024u))
+    // Before Title Screen finishes, keep small < 1 MB UI/font sheets in lossless 32-bit RGBA8,
+    // while immediately ETC2-compressing >= 1 MB sheets (cuts pre-title raw VRAM from ~128 MB -> ~40 MB).
+    // Once Title Screen is ready (g_startup_complete == 1), immediately ETC2-compress EVERY >= 16 KB
+    // mod texture from texture #1 (eliminates +113 MB raw leak from thousands of 16-64 KB mod sheets).
+    if (rgba8_bytes >= (1024u * 1024u))
         return 1;
     if (atomic_load(&g_startup_complete)) {
-        if (rgba8_bytes >= (64u * 1024u))
-            return 1;
-        if (rgba8_bytes >= (16u * 1024u) && avail_mb > 0 && avail_mb < 2200)
-            return 1;
-        return 0;
+        return (rgba8_bytes >= (16u * 1024u)) ? 1 : 0;
     }
-    if ((rgba8_bytes >= (2u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4600) ||
-        (rgba8_bytes >= (1u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 3600)) {
+    if (rgba8_bytes >= (512u * 1024u) && avail_mb > 0 && avail_mb < 4200)
         return 1;
-    }
     return 0;
 }
 
-static uint8_t should_downsample_2x_before_etc2(GLsizei width, GLsizei height) {
-    // Downsample colossal HD portrait/animation sheets (>= 5.5 MB RGBA8, >= 960 on both axes,
-    // e.g. 1000x1500 [6.0 MB], 1024x1536 [6.3 MB], 2496x2496 [23.8 MB], 4096x4096, 2000x10800).
-    // Never touches tilesheets (<= 512 wide), fonts, or UI (<= 704 wide)!
-    // Cuts VRAM by 16x (93.75% alpha / 96.9% opaque) and speeds up loading ~4x.
+static uint8_t choose_etc2_downsample_scale(GLsizei width, GLsizei height) {
+    // Never touch pixel-art tilesheets (<= 512 wide), vanilla fonts, or LooseSprites/Cursors (704x2256)!
+    if (width < 960 || height < 960)
+        return 1;
     size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
-    return (width >= 960 && height >= 960 && rgba8_bytes >= (5632u * 1024u)) ? 1 : 0;
+    int avail_mb = sv_bridge_get_available_memory_mb();
+    // 4x box-downsample (64x alpha / 128x opaque VRAM savings!) for colossal HD portrait/animation sheets:
+    //   e.g. 2160x15120 (130 MB -> 2.0 MB), 2000x10800 (86 MB -> 1.35 MB), 4096x4096 (67 MB -> 1.0 MB),
+    //   2496x2496, 2400x4792, 2000x5000..7000, 1280x3840, 1600x2400 -> still >= 250px/portrait on iPhone!
+    if (width >= 1200 && height >= 1200 && rgba8_bytes >= (12u * 1024u * 1024u))
+        return 4;
+    // Under memory pressure (< 2.4 GB free), also 4x-downsample >= 5.5 MB HD portraits (e.g. 1000x1500 -> 250x375).
+    if (rgba8_bytes >= (5632u * 1024u) && avail_mb > 0 && avail_mb < 2400)
+        return 4;
+    // Standard 2x box-downsample (16x VRAM savings) for large >= 3.5 MB HD sheets (e.g. 960x1280, 1000x1500, 1792x1008).
+    if (rgba8_bytes >= (3584u * 1024u))
+        return 2;
+    return 1;
 }
 
 static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
@@ -1603,8 +1706,7 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         if (level == 0) {
             if (should_compress_texture_etc2(width, height)) {
                 want_etc2 = 1;
-                if (should_downsample_2x_before_etc2(width, height))
-                    target_scale = 2;
+                target_scale = choose_etc2_downsample_scale(width, height);
             }
         } else if (bound_tex) {
             uint8_t base_mode = SV_TEX_MODE_RGBA8;
@@ -1612,7 +1714,12 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
             if (tex_table_get(bound_tex, NULL, NULL, NULL, &base_mode, &base_scale) && base_mode != SV_TEX_MODE_RGBA8) {
                 want_etc2 = 1;
                 target_mode = base_mode;
-                target_scale = (base_scale == 2 && width >= 2 && height >= 2) ? 2 : 1;
+                if (base_scale == 4 && width >= 4 && height >= 4)
+                    target_scale = 4;
+                else if (base_scale >= 2 && width >= 2 && height >= 2)
+                    target_scale = 2;
+                else
+                    target_scale = 1;
             }
         }
 
@@ -1649,15 +1756,29 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                 int enc_stride = row_len;
                 int enc_bgra = orig_is_bgra;
                 const uint8_t *enc_src = (const uint8_t *)pixels;
-                uint8_t *half_buf = NULL;
+                uint8_t *down_buf = NULL;
 
-                if (target_scale == 2 && width >= 2 && height >= 2) {
+                if (target_scale == 4 && width >= 4 && height >= 4) {
+                    enc_w = width / 4;
+                    enc_h = height / 4;
+                    down_buf = (uint8_t *)malloc((size_t)enc_w * (size_t)enc_h * 4u);
+                    if (down_buf) {
+                        sv_rgba8_downsample_4x((const uint8_t *)pixels, width, height, row_len, orig_is_bgra, down_buf);
+                        enc_src = down_buf;
+                        enc_stride = enc_w;
+                        enc_bgra = 0;
+                    } else {
+                        target_scale = 1;
+                        enc_w = width;
+                        enc_h = height;
+                    }
+                } else if (target_scale == 2 && width >= 2 && height >= 2) {
                     enc_w = width / 2;
                     enc_h = height / 2;
-                    half_buf = (uint8_t *)malloc((size_t)enc_w * (size_t)enc_h * 4u);
-                    if (half_buf) {
-                        sv_rgba8_downsample_2x((const uint8_t *)pixels, width, height, row_len, orig_is_bgra, half_buf);
-                        enc_src = half_buf;
+                    down_buf = (uint8_t *)malloc((size_t)enc_w * (size_t)enc_h * 4u);
+                    if (down_buf) {
+                        sv_rgba8_downsample_2x((const uint8_t *)pixels, width, height, row_len, orig_is_bgra, down_buf);
+                        enc_src = down_buf;
                         enc_stride = enc_w;
                         enc_bgra = 0;
                     } else {
@@ -1677,7 +1798,7 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                         etc2_cache_store(cache_hash, width, height, enc_w, enc_h, with_alpha, target_scale, etc_buf, etc_size);
                     }
                 }
-                if (half_buf) free(half_buf);
+                if (down_buf) free(down_buf);
             }
 
             if (etc_buf) {
@@ -1701,7 +1822,7 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                                  g_vram_compressed_count, g_vram_cache_hits, (unsigned long long)saved_mb,
                                  live_etc, live_raw, (int)width, (int)height,
                                  with_alpha ? "RGBA8bpp" : "RGB4bpp",
-                                 target_scale == 2 ? " 2x-down" : "",
+                                 target_scale == 4 ? " 4x-down" : (target_scale == 2 ? " 2x-down" : ""),
                                  cache_hit ? " [cache]" : "");
                         sv_bridge_log_line(msg);
                     }
@@ -1801,59 +1922,90 @@ static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
                     }
                 }
 
-                // Exact fallback for unaligned sub-rects, 2x-downsampled sheets, or opaque->alpha patches:
-                // read back full logical level via GPU blit, patch CPU rect, and re-encode ETC2!
-                uint8_t *full_rgba = (uint8_t *)malloc((size_t)lw * (size_t)lh * 4);
-                if (full_rgba && sv_readback_texture_rgba8(bound_tex, level, lw, lh, full_rgba)) {
+                // Low-peak fallback for unaligned sub-rects, 2x/4x-downsampled sheets, or opaque->alpha patches:
+                // read back directly at the encoded GPU resolution (enc_w x enc_h, up to 16x smaller than lw x lh!),
+                // patch the incoming sub-rect directly into enc_rgba, and re-encode ETC2 without 260 MB RAM spikes!
+                uint8_t new_scale = (tex_scale == 4 && lw >= 4 && lh >= 4) ? 4
+                                  : ((tex_scale >= 2 && lw >= 2 && lh >= 2) ? 2 : 1);
+                int enc_w = lw / new_scale;
+                int enc_h = lh / new_scale;
+                uint8_t *enc_rgba = (uint8_t *)malloc((size_t)enc_w * (size_t)enc_h * 4u);
+                if (enc_rgba && sv_readback_texture_rgba8(bound_tex, level, enc_w, enc_h, enc_rgba)) {
                     int src_stride = (prev_row_len > 0) ? prev_row_len : width;
                     const uint8_t *src_bytes = (const uint8_t *)pixels;
-                    for (int row = 0; row < height; row++) {
-                        int dy = yoffset + row;
-                        if (dy < 0 || dy >= lh) continue;
-                        uint8_t *dst_row = full_rgba + ((size_t)dy * (size_t)lw + (size_t)xoffset) * 4;
-                        const uint8_t *src_row = src_bytes + ((size_t)row * (size_t)src_stride) * 4;
-                        for (int col = 0; col < width; col++) {
-                            int dx = xoffset + col;
-                            if (dx < 0 || dx >= lw) continue;
-                            dst_row[col * 4 + 0] = orig_is_bgra ? src_row[col * 4 + 2] : src_row[col * 4 + 0];
-                            dst_row[col * 4 + 1] = src_row[col * 4 + 1];
-                            dst_row[col * 4 + 2] = orig_is_bgra ? src_row[col * 4 + 0] : src_row[col * 4 + 2];
-                            dst_row[col * 4 + 3] = src_row[col * 4 + 3];
+                    int r_off = orig_is_bgra ? 2 : 0;
+                    int b_off = orig_is_bgra ? 0 : 2;
+                    if (new_scale == 1) {
+                        for (int row = 0; row < height; row++) {
+                            int dy = yoffset + row;
+                            if (dy < 0 || dy >= enc_h) continue;
+                            uint8_t *dst_row = enc_rgba + ((size_t)dy * (size_t)enc_w) * 4u;
+                            const uint8_t *src_row = src_bytes + ((size_t)row * (size_t)src_stride) * 4u;
+                            for (int col = 0; col < width; col++) {
+                                int dx = xoffset + col;
+                                if (dx < 0 || dx >= enc_w) continue;
+                                dst_row[(size_t)dx * 4u + 0] = src_row[(size_t)col * 4u + r_off];
+                                dst_row[(size_t)dx * 4u + 1] = src_row[(size_t)col * 4u + 1];
+                                dst_row[(size_t)dx * 4u + 2] = src_row[(size_t)col * 4u + b_off];
+                                dst_row[(size_t)dx * 4u + 3] = src_row[(size_t)col * 4u + 3];
+                            }
+                        }
+                    } else {
+                        int y_min = yoffset / (int)new_scale;
+                        int y_max = (yoffset + height - 1) / (int)new_scale;
+                        int x_min = xoffset / (int)new_scale;
+                        int x_max = (xoffset + width - 1) / (int)new_scale;
+                        if (y_min < 0) y_min = 0;
+                        if (y_max >= enc_h) y_max = enc_h - 1;
+                        if (x_min < 0) x_min = 0;
+                        if (x_max >= enc_w) x_max = enc_w - 1;
+                        for (int oy = y_min; oy <= y_max; oy++) {
+                            int sy_start = oy * (int)new_scale;
+                            int sy_end = sy_start + (int)new_scale;
+                            if (sy_start < yoffset) sy_start = yoffset;
+                            if (sy_end > yoffset + height) sy_end = yoffset + height;
+                            for (int ox = x_min; ox <= x_max; ox++) {
+                                int sx_start = ox * (int)new_scale;
+                                int sx_end = sx_start + (int)new_scale;
+                                if (sx_start < xoffset) sx_start = xoffset;
+                                if (sx_end > xoffset + width) sx_end = xoffset + width;
+                                unsigned sr = 0, sg = 0, sb = 0, sa = 0, cnt = 0;
+                                for (int sy = sy_start; sy < sy_end; sy++) {
+                                    const uint8_t *srow = src_bytes + ((size_t)(sy - yoffset) * (size_t)src_stride) * 4u;
+                                    for (int sx = sx_start; sx < sx_end; sx++) {
+                                        const uint8_t *p = srow + (size_t)(sx - xoffset) * 4u;
+                                        sr += p[r_off]; sg += p[1]; sb += p[b_off]; sa += p[3];
+                                        cnt++;
+                                    }
+                                }
+                                if (cnt > 0) {
+                                    uint8_t *dp = enc_rgba + ((size_t)oy * (size_t)enc_w + (size_t)ox) * 4u;
+                                    dp[0] = (uint8_t)((sr + cnt / 2u) / cnt);
+                                    dp[1] = (uint8_t)((sg + cnt / 2u) / cnt);
+                                    dp[2] = (uint8_t)((sb + cnt / 2u) / cnt);
+                                    dp[3] = (uint8_t)((sa + cnt / 2u) / cnt);
+                                }
+                            }
                         }
                     }
                     int with_alpha = (tex_mode == SV_TEX_MODE_ETC2_RGBA) || sub_has_alpha;
-                    int enc_w = lw, enc_h = lh;
-                    uint8_t new_scale = (tex_scale == 2 && lw >= 2 && lh >= 2) ? 2 : 1;
-                    const uint8_t *enc_src = full_rgba;
-                    uint8_t *half_buf = NULL;
-                    if (new_scale == 2) {
-                        enc_w = lw / 2; enc_h = lh / 2;
-                        half_buf = (uint8_t *)malloc((size_t)enc_w * (size_t)enc_h * 4);
-                        if (half_buf) {
-                            sv_rgba8_downsample_2x(full_rgba, lw, lh, lw, 0, half_buf);
-                            enc_src = half_buf;
-                        } else {
-                            new_scale = 1; enc_w = lw; enc_h = lh;
-                        }
-                    }
                     size_t bw = (size_t)((enc_w + 3) / 4);
                     size_t bh = (size_t)((enc_h + 3) / 4);
                     size_t etc_size = bw * bh * (with_alpha ? 16u : 8u);
                     uint8_t *etc_buf = (uint8_t *)malloc(etc_size);
                     if (etc_buf) {
-                        sv_rgba8_to_etc2(enc_src, enc_w, enc_h, enc_w, 0, with_alpha, etc_buf);
+                        sv_rgba8_to_etc2(enc_rgba, enc_w, enc_h, enc_w, 0, with_alpha, etc_buf);
                         GLenum etc_fmt = with_alpha ? GL_COMPRESSED_RGBA8_ETC2_EAC : GL_COMPRESSED_RGB8_ETC2;
                         glCompressedTexImage2D(target, level, etc_fmt, enc_w, enc_h, 0, (GLsizei)etc_size, etc_buf);
                         free(etc_buf);
                         if (level == 0)
                             tex_table_set(bound_tex, lw, lh, GL_RGBA, with_alpha ? SV_TEX_MODE_ETC2_RGBA : SV_TEX_MODE_ETC2_RGB, new_scale, (uint32_t)etc_size);
                     }
-                    if (half_buf) free(half_buf);
-                    free(full_rgba);
+                    free(enc_rgba);
                     return;
                 }
-                if (full_rgba)
-                    free(full_rgba);
+                if (enc_rgba)
+                    free(enc_rgba);
             }
 
             if (tex_mode == SV_TEX_MODE_RGBA4) {
