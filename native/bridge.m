@@ -258,6 +258,29 @@ void sv_bridge_trim_memory(void) {
     malloc_zone_pressure_relief(NULL, 0);
 }
 
+// Maps iOS system preferred language to StardewValley.LocalizedContentManager.LanguageCode enum:
+// en=0, ja=1, ru=2, zh=3, pt=4, es=5, de=6, th=7, fr=8, ko=9, it=10, tr=11, hu=12
+__attribute__((visibility("default")))
+int sv_bridge_get_preferred_language_code(void) {
+    @autoreleasepool {
+        NSString *lang = NSLocale.preferredLanguages.firstObject.lowercaseString;
+        if (!lang) return 0;
+        if ([lang hasPrefix:@"zh"]) return 3;
+        if ([lang hasPrefix:@"ja"]) return 1;
+        if ([lang hasPrefix:@"ru"]) return 2;
+        if ([lang hasPrefix:@"pt"]) return 4;
+        if ([lang hasPrefix:@"es"]) return 5;
+        if ([lang hasPrefix:@"de"]) return 6;
+        if ([lang hasPrefix:@"th"]) return 7;
+        if ([lang hasPrefix:@"fr"]) return 8;
+        if ([lang hasPrefix:@"ko"]) return 9;
+        if ([lang hasPrefix:@"it"]) return 10;
+        if ([lang hasPrefix:@"tr"]) return 11;
+        if ([lang hasPrefix:@"hu"]) return 12;
+        return 0;
+    }
+}
+
 static void *memory_monitor_thread(void *arg) {
     (void)arg;
     pthread_setname_np("SVMono memory");

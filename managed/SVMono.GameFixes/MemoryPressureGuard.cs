@@ -1,4 +1,3 @@
-using System.Runtime;
 using System.Runtime.InteropServices;
 
 namespace SVMono.GameFixes;
@@ -97,7 +96,7 @@ public static class MemoryPressureGuard
         ModCompatRewriter.ReleaseCachedGameModule();
         if (!OperatingSystem.IsIOS())
         {
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            RunReclaim(reason, 0);
             return;
         }
 
@@ -106,8 +105,9 @@ public static class MemoryPressureGuard
             NativeGetMemoryStats(out int fpBefore, out _, out _);
             RunReclaim(reason, fpBefore);
         }
-        catch
+        catch (Exception ex)
         {
+            Console.WriteLine($"[SVMono.MemGuard] ForceReclaim fallback ({reason}): {ex.GetType().Name}: {ex.Message}");
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         }
     }
@@ -117,16 +117,18 @@ public static class MemoryPressureGuard
         largeTexBytesSinceGc = 0;
         lastGcTickMs = Environment.TickCount64;
 
-        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+        // NOTE: Do NOT set GCSettings.LargeObjectHeapCompactionMode on Mono 9 (not implemented / throws);
+        // Mono SGen compacts LOS directly via compacting: true.
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         GC.WaitForPendingFinalizers();
-        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+        if (!OperatingSystem.IsIOS())
+            return;
 
         try
         {
-            if (OperatingSystem.IsIOS())
-                NativeTrimMemory();
+            NativeTrimMemory();
             NativeGetMemoryStats(out int fpAfterMb, out int availAfterMb, out _);
             int freed = fpBeforeMb - fpAfterMb;
             if (freed >= 32 || reason.StartsWith("post-", StringComparison.Ordinal) || reason.StartsWith("ios-", StringComparison.Ordinal))

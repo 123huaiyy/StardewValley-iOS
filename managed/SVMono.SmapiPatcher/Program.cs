@@ -765,6 +765,23 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             Console.WriteLine("  Stardew Valley.dll: AudioCueModificationManager -> iOS OGG streaming boost (>= 64 KB)");
         }
 
+        // Auto-detect iOS system language (e.g. zh=3 on Chinese iPhones) on first launch since NullSDKHelper has no Steam language query.
+        TypeDefinition? lcmType = mod.GetType("StardewValley.LocalizedContentManager");
+        MethodDefinition? getDefaultLang = lcmType?.Methods.FirstOrDefault(m => m.Name == "GetDefaultLanguageCode" && m.Parameters.Count == 0 && m.HasBody);
+        if (getDefaultLang != null && hooksForGame != null)
+        {
+            MethodReference getIosLang = mod.ImportReference(RequireMethod(hooksForGame, "GetIOSDefaultLanguageCode", 0));
+            ClearDebugInfo(getDefaultLang);
+            getDefaultLang.Body.Instructions.Clear();
+            getDefaultLang.Body.ExceptionHandlers.Clear();
+            getDefaultLang.Body.Variables.Clear();
+            getDefaultLang.Body.InitLocals = false;
+            ILProcessor il = getDefaultLang.Body.GetILProcessor();
+            il.Emit(OpCodes.Call, getIosLang);
+            il.Emit(OpCodes.Ret);
+            Console.WriteLine("  Stardew Valley.dll: LocalizedContentManager.GetDefaultLanguageCode -> iOS system locale");
+        }
+
         resolver.SynthesizeMissing(mod);
         if (preserveEmbeddedPdb && mod.HasSymbols)
         {

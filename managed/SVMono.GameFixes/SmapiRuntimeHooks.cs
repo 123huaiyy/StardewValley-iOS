@@ -21,6 +21,9 @@ public static class SmapiRuntimeHooks
     [DllImport("__Internal", EntryPoint = "sv_gl_set_startup_complete")]
     private static extern void NativeSetGlStartupComplete(int complete);
 
+    [DllImport("__Internal", EntryPoint = "sv_bridge_get_preferred_language_code")]
+    private static extern int NativeGetPreferredLanguageCode();
+
     public static string? ActiveModId { get; private set; }
     public static string? ActiveModName { get; private set; }
     public static string? ActiveModDir { get; private set; }
@@ -297,6 +300,25 @@ public static class SmapiRuntimeHooks
 
     public static string GetIOSAppDataPath() => ModControlStore.StardewDataDir;
     public static string GetIOSModsPath() => ModControlStore.ModsDir;
+
+    /// <summary>
+    /// Returns StardewValley.LocalizedContentManager.LanguageCode matching the iOS system locale
+    /// (e.g. zh = 3 on Chinese iPhones) so fresh installs boot directly into Chinese without Steam SDK.
+    /// </summary>
+    public static int GetIOSDefaultLanguageCode()
+    {
+        if (!OperatingSystem.IsIOS())
+            return 0;
+        try
+        {
+            int code = NativeGetPreferredLanguageCode();
+            return (code >= 0 && code <= 12) ? code : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
 
     /// <summary>
     /// Checked at the start of SMAPI SCore.TryLoadMod. Returns true if the mod must be skipped
