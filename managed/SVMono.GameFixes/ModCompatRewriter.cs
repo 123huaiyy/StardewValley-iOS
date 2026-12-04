@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 4;
+    public const int EngineVersion = 5;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -374,16 +374,49 @@ public static class ModCompatRewriter
                             if (replacement != null)
                                 actionNote = "Windows 路径反斜杠自动归一化";
                         }
-                        else if (decl == "System.Diagnostics.Process" && mr.Name == "Start")
+                        else if (decl == "System.Diagnostics.Process")
                         {
-                            if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
-                                replacement = FindMethodBySig(desktopType, "SafeProcessStart", "System.String");
-                            else if (mr.Parameters.Count == 2 && AllStrings(mr.Parameters))
-                                replacement = FindMethodBySig(desktopType, "SafeProcessStart", "System.String", "System.String");
-                            else if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.Diagnostics.ProcessStartInfo")
-                                replacement = FindMethodBySig(desktopType, "SafeProcessStart", "System.Diagnostics.ProcessStartInfo");
-                            if (replacement != null)
-                                actionNote = "Process.Start 桌面进程调用已安全拦截并适配 iOS 链接打开";
+                            if (mr.Name == "Start")
+                            {
+                                if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
+                                    replacement = FindMethodBySig(desktopType, "SafeProcessStart", "System.String");
+                                else if (mr.Parameters.Count == 2 && AllStrings(mr.Parameters))
+                                    replacement = FindMethodBySig(desktopType, "SafeProcessStart", "System.String", "System.String");
+                                else if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.Diagnostics.ProcessStartInfo")
+                                    replacement = FindMethodBySig(desktopType, "SafeProcessStart", "System.Diagnostics.ProcessStartInfo");
+                                if (replacement != null)
+                                    actionNote = "Process.Start 桌面进程调用已安全拦截并适配 iOS 链接打开";
+                            }
+                            else if (mr.Parameters.Count == 0 && (mr.Name == "get_WorkingSet64" || mr.Name == "get_PrivateMemorySize64" || mr.Name == "get_PagedMemorySize64" || mr.Name == "get_VirtualMemorySize64" || mr.Name == "get_PeakWorkingSet64"))
+                            {
+                                replacement = FindMethod(desktopType, "SafeGetProcessWorkingSet64", 1);
+                                actionNote = "Process 内存水位查询已桥接至 iOS 真实物理内存统计";
+                            }
+                            else if (mr.Name == "Refresh" && mr.Parameters.Count == 0)
+                            {
+                                replacement = FindMethod(desktopType, "NoOpProcessVoid", 1);
+                                actionNote = "Process 内存水位查询已桥接至 iOS 真实物理内存统计";
+                            }
+                            else if (mr.Name == "get_PriorityClass" && mr.Parameters.Count == 0)
+                            {
+                                replacement = FindMethod(desktopType, "SafeGetProcessPriorityClass", 1);
+                                actionNote = "Process 优先级/CPU 亲和度已替换为 iOS 安全垫片";
+                            }
+                            else if (mr.Name == "set_PriorityClass" && mr.Parameters.Count == 1)
+                            {
+                                replacement = FindMethod(desktopType, "NoOpSetProcessPriorityClass", 2);
+                                actionNote = "Process 优先级/CPU 亲和度已替换为 iOS 安全垫片";
+                            }
+                            else if (mr.Name == "get_ProcessorAffinity" && mr.Parameters.Count == 0)
+                            {
+                                replacement = FindMethod(desktopType, "SafeGetProcessAffinity", 1);
+                                actionNote = "Process 优先级/CPU 亲和度已替换为 iOS 安全垫片";
+                            }
+                            else if (mr.Name == "set_ProcessorAffinity" && mr.Parameters.Count == 1)
+                            {
+                                replacement = FindMethod(desktopType, "NoOpSetProcessAffinity", 2);
+                                actionNote = "Process 优先级/CPU 亲和度已替换为 iOS 安全垫片";
+                            }
                         }
                         else if ((decl == "TextCopy.ClipboardService" || decl == "TextCopy.Clipboard") && mr.Name == "GetText" && mr.Parameters.Count == 0)
                         {

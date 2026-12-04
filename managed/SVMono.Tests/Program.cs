@@ -101,6 +101,10 @@ try
     object? consoleRes = entryType.GetMethod("TestIosConsoleAndApt")!.Invoke(null, null);
     Assert(consoleRes is string cs && cs == "ok", $"Rewritten Console/SetApartmentState executed safely (got '{consoleRes}')");
 
+    // 5f2. Call rewritten Process.WorkingSet64 / Refresh / PriorityClass -> returns > 0 without PNSE!
+    object? wsRes = entryType.GetMethod("TestProcessMemory")!.Invoke(null, null);
+    Assert(wsRes is long ws && ws > 0, $"Rewritten Process.WorkingSet64/PriorityClass returned {wsRes} bytes safely");
+
     // 5g. Verify intermediate concrete override of an ancestor abstract method is NOT clobbered by empty AutoCompat stub!
     Type? derivedObjType = loadedMod.GetType("BrokenWinMod.ModDerivedObject");
     Assert(derivedObjType != null, "ModDerivedObject loaded cleanly");
@@ -301,6 +305,23 @@ static void CreateSyntheticBrokenModDll(string outPath, string fakeGamePath)
     il6.Emit(OpCodes.Ldstr, "ok");
     il6.Emit(OpCodes.Ret);
     tester.Methods.Add(testConsole);
+
+    // 6b. Process.GetCurrentProcess().Refresh() + WorkingSet64 + PriorityClass (StardewLoadingOptimizer pattern)
+    var testProcMem = new MethodDefinition("TestProcessMemory", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int64);
+    var il6b = testProcMem.Body.GetILProcessor();
+    var pCur = mod.ImportReference(typeof(System.Diagnostics.Process).GetMethod("GetCurrentProcess", Type.EmptyTypes)!);
+    var pRefresh = mod.ImportReference(typeof(System.Diagnostics.Process).GetMethod("Refresh", Type.EmptyTypes)!);
+    var pWs64 = mod.ImportReference(typeof(System.Diagnostics.Process).GetProperty("WorkingSet64")!.GetGetMethod()!);
+    var pSetPrio = mod.ImportReference(typeof(System.Diagnostics.Process).GetProperty("PriorityClass")!.GetSetMethod()!);
+    il6b.Emit(OpCodes.Call, pCur);
+    il6b.Emit(OpCodes.Dup);
+    il6b.Emit(OpCodes.Callvirt, pRefresh);
+    il6b.Emit(OpCodes.Dup);
+    il6b.Emit(OpCodes.Ldc_I4, (int)System.Diagnostics.ProcessPriorityClass.High);
+    il6b.Emit(OpCodes.Callvirt, pSetPrio);
+    il6b.Emit(OpCodes.Callvirt, pWs64);
+    il6b.Emit(OpCodes.Ret);
+    tester.Methods.Add(testProcMem);
 
     // 7. Subclass of ConcreteGameObject (inherits concrete override of AbstractBaseItem.GetLabel)
     var concreteObjRef = new TypeReference("StardewValley", "ConcreteGameObject", mod, gameRef);

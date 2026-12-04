@@ -303,6 +303,30 @@ public static class CompatDesktopStubs
     [DllImport("__Internal", EntryPoint = "svmono_set_clipboard")]
     private static extern void NativeSetClipboard(string text);
 
+    [DllImport("__Internal", EntryPoint = "sv_bridge_get_memory_snapshot")]
+    private static extern void NativeGetMemorySnapshot(out int footprintMb, out int totalMb);
+
+    public static long SafeGetProcessWorkingSet64(Process? _)
+    {
+        try
+        {
+            if (OperatingSystem.IsIOS())
+            {
+                NativeGetMemorySnapshot(out int fpMb, out _);
+                if (fpMb > 0)
+                    return (long)fpMb * 1024L * 1024L;
+            }
+        }
+        catch { }
+        return GC.GetTotalMemory(false);
+    }
+
+    public static ProcessPriorityClass SafeGetProcessPriorityClass(Process? _) => ProcessPriorityClass.Normal;
+    public static void NoOpSetProcessPriorityClass(Process? _, ProcessPriorityClass __) { }
+    public static IntPtr SafeGetProcessAffinity(Process? _) => (IntPtr)0x3F;
+    public static void NoOpSetProcessAffinity(Process? _, IntPtr __) { }
+    public static void NoOpProcessVoid(Process? _) { }
+
     public static Process? SafeProcessStart(string fileName) => SafeProcessStart(fileName, "");
 
     public static Process? SafeProcessStart(string fileName, string arguments)
