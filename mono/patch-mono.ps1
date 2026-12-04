@@ -206,21 +206,21 @@ ${T}MONO_ENTER_GC_UNSAFE;
 #if !defined(DISABLE_JIT) && defined(TARGET_ARM64)
 ${T}if (!mono_use_interpreter) {
 ${T}${T}result = sv_jit_redirect_method_arm64 (from, to);
-${T}${T}MONO_EXIT_GC_UNSAFE;
-${T}${T}return result;
-${T}}
+${T}} else
 #endif
-${T}MonoMethodSignature *sig = mono_method_signature_internal (from);
-${T}if (sig && !mono_interp_jit_call_supported (from, sig)) {
-${T}${T}InterpMethod *source = mono_interp_get_imethod (from);
-${T}${T}InterpMethod *target = to ? mono_interp_get_imethod (to) : NULL;
-${T}${T}if (target == source)
-${T}${T}${T}target = NULL;
-${T}${T}mono_memory_barrier ();
-${T}${T}source->redirect = target;
-${T}${T}if (source->optimized_imethod)
-${T}${T}${T}source->optimized_imethod->redirect = target;
-${T}${T}result = 0;
+${T}{
+${T}${T}MonoMethodSignature *sig = mono_method_signature_internal (from);
+${T}${T}if (sig && !mono_interp_jit_call_supported (from, sig)) {
+${T}${T}${T}InterpMethod *source = mono_interp_get_imethod (from);
+${T}${T}${T}InterpMethod *target = to ? mono_interp_get_imethod (to) : NULL;
+${T}${T}${T}if (target == source)
+${T}${T}${T}${T}target = NULL;
+${T}${T}${T}mono_memory_barrier ();
+${T}${T}${T}source->redirect = target;
+${T}${T}${T}if (source->optimized_imethod)
+${T}${T}${T}${T}source->optimized_imethod->redirect = target;
+${T}${T}${T}result = 0;
+${T}${T}}
 ${T}}
 ${T}MONO_EXIT_GC_UNSAFE;
 ${T}return result;
