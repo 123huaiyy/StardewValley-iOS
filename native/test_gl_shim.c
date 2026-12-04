@@ -16,6 +16,96 @@ static void check(int cond, const char *msg) {
     }
 }
 
+static int ref_clamp255(int v) {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return v;
+}
+
+static uint64_t ref_read_be64(const uint8_t b[8]) {
+    return ((uint64_t)b[0] << 56) | ((uint64_t)b[1] << 48) | ((uint64_t)b[2] << 40) | ((uint64_t)b[3] << 32) |
+           ((uint64_t)b[4] << 24) | ((uint64_t)b[5] << 16) | ((uint64_t)b[6] <<  8) | ((uint64_t)b[7]);
+}
+
+// Reference Khronos OpenGL ES 3.0 Spec Appendix C ETC2 RGB + EAC Alpha decoder for bit-exact verification.
+static void ref_decode_etc2_block(const uint8_t *blk, int with_alpha, uint8_t out_rgba[4][4][4]) {
+    static const int kEtcMod[8][4] = {
+        { 2, 8, -2, -8 }, { 5, 17, -5, -17 }, { 9, 29, -9, -29 }, { 13, 42, -13, -42 },
+        { 18, 60, -18, -60 }, { 24, 80, -24, -80 }, { 33, 106, -33, -106 }, { 47, 183, -47, -183 },
+    };
+    static const int kEacMod[16][8] = {
+        { -3, -6, -9, -15, 2, 5, 8, 14 }, { -3, -7, -10, -13, 2, 6, 9, 12 },
+        { -2, -5, -8, -13, 1, 4, 7, 12 }, { -2, -4, -6, -13, 1, 3, 5, 12 },
+        { -3, -6, -8, -12, 2, 5, 7, 11 }, { -3, -7, -9, -11, 2, 6, 8, 10 },
+        { -4, -7, -8, -11, 3, 6, 7, 10 }, { -3, -5, -8, -11, 2, 4, 7, 10 },
+        { -2, -6, -8, -10, 1, 5, 7, 9 },  { -2, -5, -8, -10, 1, 4, 7, 9 },
+        { -2, -4, -8, -10, 1, 3, 7, 9 },  { -2, -5, -7, -10, 1, 4, 6, 9 },
+        { -3, -4, -7, -10, 2, 3, 6, 9 },  { -1, -2, -3, -10, 0, 1, 2, 9 },
+        { -4, -6, -8, -9,  3, 5, 7, 8 },  { -3, -5, -7, -9,  2, 4, 6, 8 },
+    };
+
+    const uint8_t *rgb_blk = blk;
+    if (with_alpha) {
+        uint64_t aw = ref_read_be64(blk);
+        int base = (int)((aw >> 56) & 0xFF);
+        int mult = (int)((aw >> 52) & 0xF);
+        int tbl  = (int)((aw >> 48) & 0xF);
+        for (int px = 0; px < 4; px++) {
+            for (int py = 0; py < 4; py++) {
+                int i = px * 4 + py;
+                int idx = (int)((aw >> (45 - 3 * i)) & 7);
+                out_rgba[py][px][3] = (uint8_t)ref_clamp255(base + kEacMod[tbl][idx] * mult);
+            }
+        }
+        rgb_blk = blk + 8;
+    } else {
+        for (int py = 0; py < 4; py++)
+            for (int px = 0; px < 4; px++)
+                out_rgba[py][px][3] = 255;
+    }
+
+    uint64_t rw = ref_read_be64(rgb_blk);
+    int diff = (int)((rw >> 33) & 1);
+    int flip = (int)((rw >> 32) & 1);
+    int cw1  = (int)((rw >> 37) & 7);
+    int cw2  = (int)((rw >> 34) & 7);
+    int br[2], bg[2], bb[2];
+
+    if (diff) {
+        int r1 = (int)((rw >> 59) & 31);
+        int dr = (int)((rw >> 56) & 7); if (dr >= 4) dr -= 8;
+        int g1 = (int)((rw >> 51) & 31);
+        int dg = (int)((rw >> 48) & 7); if (dg >= 4) dg -= 8;
+        int b1 = (int)((rw >> 43) & 31);
+        int db = (int)((rw >> 40) & 7); if (db >= 4) db -= 8;
+        int r2 = r1 + dr, g2 = g1 + dg, b2 = b1 + db;
+        // Verify encoder NEVER accidentally overflows into ETC2 T/H/Planar mode!
+        check(r2 >= 0 && r2 <= 31 && g2 >= 0 && g2 <= 31 && b2 >= 0 && b2 <= 31,
+              "ETC2 differential block stays strictly in valid [0..31] range");
+        br[0] = (r1 << 3) | (r1 >> 2); bg[0] = (g1 << 3) | (g1 >> 2); bb[0] = (b1 << 3) | (b1 >> 2);
+        br[1] = (r2 << 3) | (r2 >> 2); bg[1] = (g2 << 3) | (g2 >> 2); bb[1] = (b2 << 3) | (b2 >> 2);
+    } else {
+        int r1 = (int)((rw >> 60) & 15), r2 = (int)((rw >> 56) & 15);
+        int g1 = (int)((rw >> 52) & 15), g2 = (int)((rw >> 48) & 15);
+        int b1 = (int)((rw >> 44) & 15), b2 = (int)((rw >> 40) & 15);
+        br[0] = (r1 << 4) | r1; bg[0] = (g1 << 4) | g1; bb[0] = (b1 << 4) | b1;
+        br[1] = (r2 << 4) | r2; bg[1] = (g2 << 4) | g2; bb[1] = (b2 << 4) | b2;
+    }
+
+    for (int px = 0; px < 4; px++) {
+        for (int py = 0; py < 4; py++) {
+            int i = px * 4 + py;
+            int msb = (int)((rw >> (16 + i)) & 1);
+            int lsb = (int)((rw >> i) & 1);
+            int sub = flip ? (py >= 2) : (px >= 2);
+            int m = kEtcMod[sub ? cw2 : cw1][(msb << 1) | lsb];
+            out_rgba[py][px][0] = (uint8_t)ref_clamp255(br[sub] + m);
+            out_rgba[py][px][1] = (uint8_t)ref_clamp255(bg[sub] + m);
+            out_rgba[py][px][2] = (uint8_t)ref_clamp255(bb[sub] + m);
+        }
+    }
+}
+
 int main(void) {
     // 1. DXT1 solid red block: c0 = 0xF800 (red), c1 = 0x001F (blue), all indices = 0 (c0)
     uint8_t dxt1[8] = { 0x00, 0xF8, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00 };
@@ -85,6 +175,67 @@ int main(void) {
     uint16_t dst_sub = 0;
     sv_rgba8_to_rgba4444_dither(gray1, 1, 1, 1, 0, 0, &dst_sub);
     check(dst_sub == 0x888F, "RGBA4444 sub-rect Bayer phase (xoff=1,yoff=0) aligns seamlessly");
+
+    // 9. ETC2 RGB8 (4 bpp = 87.5% savings): solid black, solid white, asymmetric vertical split, BGRA swizzle
+    uint8_t solid_blk[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) { solid_blk[i*4+0] = 0; solid_blk[i*4+1] = 0; solid_blk[i*4+2] = 0; solid_blk[i*4+3] = 255; }
+    check(sv_rgba8_has_alpha(solid_blk, 4, 4, 0) == 0, "Opaque 4x4 block detected as has_alpha == 0");
+    uint8_t etc_rgb[8];
+    uint8_t dec[4][4][4];
+    check(sv_rgba8_to_etc2(solid_blk, 4, 4, 0, 0, 0, etc_rgb) == 8, "ETC2 RGB8 4x4 block is 8 bytes (4 bpp)");
+    ref_decode_etc2_block(etc_rgb, 0, dec);
+    check(dec[0][0][0] == 0 && dec[0][0][1] == 0 && dec[0][0][2] == 0 && dec[3][3][3] == 255,
+          "ETC2 RGB8 encodes pure black bit-accurately");
+
+    for (int i = 0; i < 16; i++) { solid_blk[i*4+0] = 255; solid_blk[i*4+1] = 255; solid_blk[i*4+2] = 255; solid_blk[i*4+3] = 255; }
+    sv_rgba8_to_etc2(solid_blk, 4, 4, 0, 0, 0, etc_rgb);
+    ref_decode_etc2_block(etc_rgb, 0, dec);
+    check(dec[2][1][0] == 255 && dec[2][1][1] == 255 && dec[2][1][2] == 255,
+          "ETC2 RGB8 encodes pure white bit-accurately");
+
+    // Asymmetric vertical split (left half red, right half blue) -> verifies column-major pixel ordering!
+    uint8_t split_v[4 * 4 * 4];
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            uint8_t *p = split_v + (y * 4 + x) * 4;
+            p[0] = (x < 2) ? 240 : 16;
+            p[1] = 20;
+            p[2] = (x < 2) ? 16 : 240;
+            p[3] = 255;
+        }
+    }
+    sv_rgba8_to_etc2(split_v, 4, 4, 0, 0, 0, etc_rgb);
+    ref_decode_etc2_block(etc_rgb, 0, dec);
+    check(dec[0][0][0] > 220 && dec[0][0][2] < 40 && dec[3][1][0] > 220 &&
+          dec[0][2][2] > 220 && dec[0][2][0] < 40 && dec[3][3][2] > 220,
+          "ETC2 RGB8 vertical high-contrast split preserves column-major orientation");
+
+    // 10. ETC2 RGBA8 EAC (8 bpp = 75% savings): horizontal alpha cutout + BGRA input + non-multiple-of-4 size (5x7)
+    uint8_t split_a[4 * 4 * 4];
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            uint8_t *p = split_a + (y * 4 + x) * 4;
+            // BGRA: blue=240 on top 2 rows (opaque), green=220 on bottom 2 rows (alpha=0 for y=3, alpha=128 for y=2)
+            p[0] = (y < 2) ? 240 : 0;   // B
+            p[1] = (y < 2) ? 10 : 220;  // G
+            p[2] = 0;                   // R
+            p[3] = (y < 2) ? 255 : ((y == 2) ? 128 : 0);
+        }
+    }
+    check(sv_rgba8_has_alpha(split_a, 4, 4, 0) == 1, "Translucent 4x4 block detected as has_alpha == 1");
+    uint8_t etc_rgba[16];
+    check(sv_rgba8_to_etc2(split_a, 4, 4, 0, 1, 1, etc_rgba) == 16, "ETC2 RGBA8 EAC 4x4 block is 16 bytes (8 bpp)");
+    ref_decode_etc2_block(etc_rgba, 1, dec);
+    check(dec[0][3][2] > 220 && dec[0][3][0] < 30 && dec[0][3][3] == 255 &&
+          dec[2][1][1] > 190 && abs((int)dec[2][1][3] - 128) <= 32 &&
+          dec[3][2][3] == 0,
+          "ETC2 RGBA8 EAC preserves BGRA swizzle, exact 0/255 alpha cutouts, and mid alpha");
+
+    // Non-multiple-of-4 dimensions (5x7 -> 2x2 = 4 blocks -> 64 bytes RGBA8_ETC2_EAC)
+    uint8_t odd5x7[5 * 7 * 4];
+    memset(odd5x7, 200, sizeof(odd5x7));
+    uint8_t etc_odd[4 * 16];
+    check(sv_rgba8_to_etc2(odd5x7, 5, 7, 0, 0, 1, etc_odd) == 64, "ETC2 handles odd 5x7 non-multiple-of-4 dimensions");
 
     printf(failures == 0 ? "\nALL GL_SHIM TESTS PASSED!\n" : "\n%d GL_SHIM TEST(S) FAILED!\n", failures);
     return failures == 0 ? 0 : 1;

@@ -24,6 +24,16 @@ void sv_dxt5_decode_rgba(const uint8_t *src, int width, int height, uint8_t *dst
 // (cuts live GPU VRAM in half for giant HD mod textures while preserving exact pixel dimensions).
 void sv_rgba8_to_rgba4444_dither(const uint8_t *src, int width, int height, int xoff, int yoff, int is_bgra, uint16_t *dst);
 
+// Check whether any pixel in an RGBA8/BGRA8 buffer has alpha < 255 (1 = has transparency, 0 = fully opaque).
+int sv_rgba8_has_alpha(const uint8_t *src, int width, int height, int row_stride_px);
+
+// Encode 32-bit RGBA8/BGRA8 pixels into OpenGL ES 3.0 core hardware ETC2 compressed blocks:
+//   with_alpha == 0 -> GL_COMPRESSED_RGB8_ETC2      (4 bpp = 87.5% VRAM savings, 8 bytes / 4x4 block)
+//   with_alpha != 0 -> GL_COMPRESSED_RGBA8_ETC2_EAC (8 bpp = 75.0% VRAM savings, 16 bytes / 4x4 block)
+// row_stride_px == 0 means tightly packed rows of `width` pixels. Returns compressed byte size.
+size_t sv_rgba8_to_etc2(const uint8_t *src, int width, int height, int row_stride_px,
+                        int is_bgra, int with_alpha, uint8_t *dst);
+
 // Returns a newly malloc'd sanitized GLSL ES shader string (caller frees).
 char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader);
 

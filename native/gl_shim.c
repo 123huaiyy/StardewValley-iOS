@@ -201,6 +201,348 @@ void sv_rgba8_to_rgba4444_dither(const uint8_t *src, int width, int height,
     }
 }
 
+// ---- OpenGL ES 3.0 Core Hardware ETC2 / EAC Compressor ----------------------
+// Compresses 32-bit RGBA8/BGRA8 textures into:
+//   * GL_COMPRESSED_RGB8_ETC2      (4 bpp = 87.5% VRAM savings) when fully opaque
+//   * GL_COMPRESSED_RGBA8_ETC2_EAC (8 bpp = 75.0% VRAM savings) when transparent
+
+static inline int sv_clamp255(int v) {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return v;
+}
+
+static inline void sv_write_be64(uint8_t out[8], uint64_t v) {
+    out[0] = (uint8_t)(v >> 56);
+    out[1] = (uint8_t)(v >> 48);
+    out[2] = (uint8_t)(v >> 40);
+    out[3] = (uint8_t)(v >> 32);
+    out[4] = (uint8_t)(v >> 24);
+    out[5] = (uint8_t)(v >> 16);
+    out[6] = (uint8_t)(v >>  8);
+    out[7] = (uint8_t)(v);
+}
+
+int sv_rgba8_has_alpha(const uint8_t *src, int width, int height, int row_stride_px) {
+    if (!src || width <= 0 || height <= 0)
+        return 0;
+    int stride = (row_stride_px > 0) ? row_stride_px : width;
+    for (int y = 0; y < height; y++) {
+        const uint8_t *p = src + ((size_t)y * (size_t)stride) * 4 + 3;
+        for (int x = 0; x < width; x++) {
+            if (*p != 255)
+                return 1;
+            p += 4;
+        }
+    }
+    return 0;
+}
+
+static const int kEtcModTable[8][4] = {
+    // Indexed by (msb << 1) | lsb per OpenGL ES 3.0 Spec Tables C.4 & C.5:
+    // 00 -> +small, 01 -> +large, 10 -> -small, 11 -> -large
+    {   2,   8,  -2,   -8 },
+    {   5,  17,  -5,  -17 },
+    {   9,  29,  -9,  -29 },
+    {  13,  42, -13,  -42 },
+    {  18,  60, -18,  -60 },
+    {  24,  80, -24,  -80 },
+    {  33, 106, -33, -106 },
+    {  47, 183, -47, -183 },
+};
+
+static uint32_t encode_etc_subblock(const uint8_t rgb[16][3], const uint8_t idx[8],
+                                    int br, int bg, int bb,
+                                    uint32_t *out_msb, uint32_t *out_lsb) {
+    int delta3[8];
+    for (int k = 0; k < 8; k++) {
+        int i = idx[k];
+        delta3[k] = ((int)rgb[i][0] - br) + ((int)rgb[i][1] - bg) + ((int)rgb[i][2] - bb);
+    }
+
+    int best_cw = 0;
+    int best_err = 0x7FFFFFFF;
+    uint8_t best_codes[8] = {0};
+
+    for (int cw = 0; cw < 8; cw++) {
+        int mid3 = (3 * (kEtcModTable[cw][0] + kEtcModTable[cw][1])) >> 1;
+        int err = 0;
+        uint8_t codes[8];
+        for (int k = 0; k < 8; k++) {
+            int d = delta3[k];
+            uint8_t code;
+            if (d >= 0)
+                code = (d > mid3) ? 1u : 0u;
+            else
+                code = (-d > mid3) ? 3u : 2u;
+            codes[k] = code;
+            int m = kEtcModTable[cw][code];
+            int i = idx[k];
+            int er = sv_clamp255(br + m) - (int)rgb[i][0];
+            int eg = sv_clamp255(bg + m) - (int)rgb[i][1];
+            int eb = sv_clamp255(bb + m) - (int)rgb[i][2];
+            err += er * er + eg * eg + eb * eb;
+            if (err >= best_err)
+                break;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_cw = cw;
+            memcpy(best_codes, codes, 8);
+            if (err == 0)
+                break;
+        }
+    }
+
+    uint32_t msb = *out_msb;
+    uint32_t lsb = *out_lsb;
+    for (int k = 0; k < 8; k++) {
+        uint8_t code = best_codes[k];
+        uint32_t bit = 1u << idx[k];
+        if (code & 2u) msb |= bit;
+        if (code & 1u) lsb |= bit;
+    }
+    *out_msb = msb;
+    *out_lsb = lsb;
+    return (uint32_t)best_cw;
+}
+
+static void encode_etc2_rgb_block(const uint8_t rgb[16][3], uint8_t out[8]) {
+    // Fast path for flat/constant 4x4 blocks (extremely common in Stardew sprites & transparent areas).
+    int r0 = rgb[0][0], g0 = rgb[0][1], b0 = rgb[0][2];
+    int all_same = 1;
+    for (int i = 1; i < 16; i++) {
+        if (rgb[i][0] != r0 || rgb[i][1] != g0 || rgb[i][2] != b0) {
+            all_same = 0;
+            break;
+        }
+    }
+    if (all_same) {
+        int r5 = (r0 * 31 + 127) / 255;
+        int g5 = (g0 * 31 + 127) / 255;
+        int b5 = (b0 * 31 + 127) / 255;
+        int br = (r5 << 3) | (r5 >> 2);
+        int bg = (g5 << 3) | (g5 >> 2);
+        int bb = (b5 << 3) | (b5 >> 2);
+        int best_code = 0;
+        int best_err = 0x7FFFFFFF;
+        for (int c = 0; c < 4; c++) {
+            int m = kEtcModTable[0][c];
+            int er = sv_clamp255(br + m) - r0;
+            int eg = sv_clamp255(bg + m) - g0;
+            int eb = sv_clamp255(bb + m) - b0;
+            int err = er * er + eg * eg + eb * eb;
+            if (err < best_err) {
+                best_err = err;
+                best_code = c;
+            }
+        }
+        uint64_t hi = ((uint64_t)r5 << 59) | ((uint64_t)g5 << 51) | ((uint64_t)b5 << 43) | (1ULL << 33);
+        uint32_t msb = (best_code & 2) ? 0xFFFFu : 0u;
+        uint32_t lsb = (best_code & 1) ? 0xFFFFu : 0u;
+        sv_write_be64(out, hi | ((uint64_t)msb << 16) | (uint64_t)lsb);
+        return;
+    }
+
+    static const uint8_t kVertSub[2][8] = {
+        { 0, 1, 2, 3, 4, 5, 6, 7 },
+        { 8, 9, 10, 11, 12, 13, 14, 15 },
+    };
+    static const uint8_t kHorizSub[2][8] = {
+        { 0, 1, 4, 5, 8, 9, 12, 13 },
+        { 2, 3, 6, 7, 10, 11, 14, 15 },
+    };
+
+    // Choose vertical (flip=0) vs horizontal (flip=1) 2-subblock split by lower L1 color spread.
+    int v_avg[2][3], h_avg[2][3];
+    for (int s = 0; s < 2; s++) {
+        int vr = 0, vg = 0, vb = 0, hr = 0, hg = 0, hb = 0;
+        for (int k = 0; k < 8; k++) {
+            int vi = kVertSub[s][k];
+            int hi = kHorizSub[s][k];
+            vr += rgb[vi][0]; vg += rgb[vi][1]; vb += rgb[vi][2];
+            hr += rgb[hi][0]; hg += rgb[hi][1]; hb += rgb[hi][2];
+        }
+        v_avg[s][0] = (vr + 4) >> 3; v_avg[s][1] = (vg + 4) >> 3; v_avg[s][2] = (vb + 4) >> 3;
+        h_avg[s][0] = (hr + 4) >> 3; h_avg[s][1] = (hg + 4) >> 3; h_avg[s][2] = (hb + 4) >> 3;
+    }
+    int v_spread = 0, h_spread = 0;
+    for (int s = 0; s < 2; s++) {
+        for (int k = 0; k < 8; k++) {
+            int vi = kVertSub[s][k];
+            int hi = kHorizSub[s][k];
+            v_spread += abs((int)rgb[vi][0] - v_avg[s][0]) + abs((int)rgb[vi][1] - v_avg[s][1]) + abs((int)rgb[vi][2] - v_avg[s][2]);
+            h_spread += abs((int)rgb[hi][0] - h_avg[s][0]) + abs((int)rgb[hi][1] - h_avg[s][1]) + abs((int)rgb[hi][2] - h_avg[s][2]);
+        }
+    }
+
+    int flip = (h_spread < v_spread) ? 1 : 0;
+    const uint8_t (*subs)[8] = flip ? kHorizSub : kVertSub;
+    int (*avg)[3] = flip ? h_avg : v_avg;
+
+    int r1_5 = (avg[0][0] * 31 + 127) / 255;
+    int g1_5 = (avg[0][1] * 31 + 127) / 255;
+    int b1_5 = (avg[0][2] * 31 + 127) / 255;
+    int r2_5 = (avg[1][0] * 31 + 127) / 255;
+    int g2_5 = (avg[1][1] * 31 + 127) / 255;
+    int b2_5 = (avg[1][2] * 31 + 127) / 255;
+    int dr = r2_5 - r1_5;
+    int dg = g2_5 - g1_5;
+    int db = b2_5 - b1_5;
+
+    uint64_t header;
+    int br1, bg1, bb1, br2, bg2, bb2;
+    // Differential mode (5:5:5 base colors) whenever deltas fit [-4..+3] (guarantees no ETC2 T/H/Planar overflow).
+    if (dr >= -4 && dr <= 3 && dg >= -4 && dg <= 3 && db >= -4 && db <= 3) {
+        br1 = (r1_5 << 3) | (r1_5 >> 2);
+        bg1 = (g1_5 << 3) | (g1_5 >> 2);
+        bb1 = (b1_5 << 3) | (b1_5 >> 2);
+        br2 = (r2_5 << 3) | (r2_5 >> 2);
+        bg2 = (g2_5 << 3) | (g2_5 >> 2);
+        bb2 = (b2_5 << 3) | (b2_5 >> 2);
+        header = ((uint64_t)r1_5 << 59) | ((uint64_t)(dr & 7) << 56) |
+                 ((uint64_t)g1_5 << 51) | ((uint64_t)(dg & 7) << 48) |
+                 ((uint64_t)b1_5 << 43) | ((uint64_t)(db & 7) << 40) |
+                 (1ULL << 33) | ((uint64_t)flip << 32);
+    } else {
+        // Individual mode (two independent 4:4:4 base colors) for sharp high-contrast edges.
+        int r1_4 = (avg[0][0] * 15 + 127) / 255;
+        int g1_4 = (avg[0][1] * 15 + 127) / 255;
+        int b1_4 = (avg[0][2] * 15 + 127) / 255;
+        int r2_4 = (avg[1][0] * 15 + 127) / 255;
+        int g2_4 = (avg[1][1] * 15 + 127) / 255;
+        int b2_4 = (avg[1][2] * 15 + 127) / 255;
+        br1 = (r1_4 << 4) | r1_4;
+        bg1 = (g1_4 << 4) | g1_4;
+        bb1 = (b1_4 << 4) | b1_4;
+        br2 = (r2_4 << 4) | r2_4;
+        bg2 = (g2_4 << 4) | g2_4;
+        bb2 = (b2_4 << 4) | b2_4;
+        header = ((uint64_t)r1_4 << 60) | ((uint64_t)r2_4 << 56) |
+                 ((uint64_t)g1_4 << 52) | ((uint64_t)g2_4 << 48) |
+                 ((uint64_t)b1_4 << 44) | ((uint64_t)b2_4 << 40) |
+                 ((uint64_t)flip << 32);
+    }
+
+    uint32_t msb = 0, lsb = 0;
+    uint32_t cw1 = encode_etc_subblock(rgb, subs[0], br1, bg1, bb1, &msb, &lsb);
+    uint32_t cw2 = encode_etc_subblock(rgb, subs[1], br2, bg2, bb2, &msb, &lsb);
+
+    uint64_t word = header | ((uint64_t)cw1 << 37) | ((uint64_t)cw2 << 34) |
+                    ((uint64_t)msb << 16) | (uint64_t)lsb;
+    sv_write_be64(out, word);
+}
+
+static void encode_eac_alpha_block(const uint8_t a[16], uint8_t out[8]) {
+    int amin = a[0], amax = a[0];
+    for (int i = 1; i < 16; i++) {
+        if (a[i] < amin) amin = a[i];
+        if (a[i] > amax) amax = a[i];
+    }
+    // Constant alpha (100% opaque or 100% transparent block): exact representation.
+    if (amin == amax) {
+        sv_write_be64(out, (uint64_t)amin << 56);
+        return;
+    }
+
+    // Selected EAC modifier tables from OpenGL ES 3.0 Spec Table C.12:
+    //   Table  0: full-range span=29 (hits exact 0 & 255 with mult=9)
+    //   Table 13: sharp cutout with zero step (span=19)
+    //   Table 15: uniform smooth gradient (span=17)
+    static const int kCandTblIdx[3] = { 0, 13, 15 };
+    static const int kCandMods[3][8] = {
+        { -3, -6, -9, -15, 2, 5, 8, 14 },
+        { -1, -2, -3, -10, 0, 1, 2,  9 },
+        { -3, -5, -7,  -9, 2, 4, 6,  8 },
+    };
+    static const int kCandMin[3] = { -15, -10, -9 };
+    static const int kCandMax[3] = {  14,   9,  8 };
+
+    int best_err = 0x7FFFFFFF;
+    uint64_t best_word = 0;
+
+    for (int c = 0; c < 3; c++) {
+        int span = kCandMax[c] - kCandMin[c];
+        int mult = ((amax - amin) + (span >> 1)) / span;
+        if (mult < 1) mult = 1;
+        if (mult > 15) mult = 15;
+        int base = (amin + amax - (kCandMin[c] + kCandMax[c]) * mult) / 2;
+        base = sv_clamp255(base);
+
+        int vals[8];
+        for (int j = 0; j < 8; j++)
+            vals[j] = sv_clamp255(base + kCandMods[c][j] * mult);
+
+        int err = 0;
+        uint64_t indices = 0;
+        for (int i = 0; i < 16; i++) {
+            int ai = (int)a[i];
+            int best_j = 0;
+            int best_d = abs(vals[0] - ai);
+            for (int j = 1; j < 8; j++) {
+                int d = abs(vals[j] - ai);
+                if (d < best_d) {
+                    best_d = d;
+                    best_j = j;
+                }
+            }
+            err += best_d * best_d;
+            indices |= ((uint64_t)best_j << (45 - 3 * i));
+            if (err >= best_err)
+                break;
+        }
+
+        if (err < best_err) {
+            best_err = err;
+            best_word = ((uint64_t)base << 56) | ((uint64_t)mult << 52) |
+                        ((uint64_t)kCandTblIdx[c] << 48) | indices;
+            if (err == 0)
+                break;
+        }
+    }
+
+    sv_write_be64(out, best_word);
+}
+
+size_t sv_rgba8_to_etc2(const uint8_t *src, int width, int height, int row_stride_px,
+                        int is_bgra, int with_alpha, uint8_t *dst) {
+    if (!src || !dst || width <= 0 || height <= 0)
+        return 0;
+    int stride = (row_stride_px > 0) ? row_stride_px : width;
+    int bw = (width + 3) / 4;
+    int bh = (height + 3) / 4;
+    uint8_t *out = dst;
+
+    for (int by = 0; by < bh; by++) {
+        for (int bx = 0; bx < bw; bx++) {
+            uint8_t rgb[16][3];
+            uint8_t alpha[16];
+            for (int px = 0; px < 4; px++) {
+                int sx = bx * 4 + px;
+                if (sx >= width) sx = width - 1;
+                for (int py = 0; py < 4; py++) {
+                    int sy = by * 4 + py;
+                    if (sy >= height) sy = height - 1;
+                    const uint8_t *p = src + ((size_t)sy * (size_t)stride + (size_t)sx) * 4;
+                    int idx = px * 4 + py; // Column-major order required by ETC2/EAC spec
+                    rgb[idx][0] = is_bgra ? p[2] : p[0];
+                    rgb[idx][1] = p[1];
+                    rgb[idx][2] = is_bgra ? p[0] : p[2];
+                    alpha[idx] = p[3];
+                }
+            }
+            if (with_alpha) {
+                encode_eac_alpha_block(alpha, out);
+                out += 8;
+            }
+            encode_etc2_rgb_block(rgb, out);
+            out += 8;
+        }
+    }
+
+    return (size_t)(out - dst);
+}
+
 // ---- Desktop GLSL -> OpenGL ES GLSL sanitizer -------------------------------
 
 char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
@@ -310,11 +652,28 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
 #define GL_DESKTOP_FRONT                  0x0404
 #define GL_DESKTOP_FRONT_AND_BACK         0x0408
 
+#ifndef GL_COMPRESSED_RGB8_ETC2
+#define GL_COMPRESSED_RGB8_ETC2           0x9274
+#endif
+#ifndef GL_COMPRESSED_RGBA8_ETC2_EAC
+#define GL_COMPRESSED_RGBA8_ETC2_EAC      0x9278
+#endif
+
+#define SV_TEX_MODE_RGBA8     0
+#define SV_TEX_MODE_RGBA4     1
+#define SV_TEX_MODE_ETC2_RGB  2
+#define SV_TEX_MODE_ETC2_RGBA 3
+
 static GLuint g_default_fbo = 0;
 static GLuint g_resolve_fbo = 0;
 static GLuint g_bound_draw_fbo = 0;
 static GLuint g_bound_read_fbo = 0;
 static GLuint g_readback_fbo = 0;
+static GLuint g_blit_prog = 0;
+static GLuint g_blit_vao = 0;
+static GLuint g_blit_sampler = 0;
+static GLint g_blit_loc_tex = -1;
+static GLint g_blit_loc_level = -1;
 static GLuint g_bound_tex_2d[32] = {0};
 static int g_active_tex_unit = 0;
 static int g_drawable_w = 1280;
@@ -333,7 +692,7 @@ typedef struct {
     int width;
     int height;
     GLenum format;
-    uint8_t is_rgba4;
+    uint8_t tex_mode;
 } SvTexInfo;
 
 #define SV_TEX_SLOTS 65536
@@ -342,7 +701,7 @@ static uint64_t g_vram_saved_bytes = 0;
 static uint64_t g_vram_last_logged_mb = 0;
 static uint32_t g_vram_compressed_count = 0;
 
-static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t is_rgba4) {
+static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t tex_mode) {
     if (!id) return;
     uint32_t slot = id % SV_TEX_SLOTS;
     uint32_t first_tombstone = SV_TEX_SLOTS;
@@ -353,7 +712,7 @@ static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t is_rgba4)
             g_tex_table[idx].width = w;
             g_tex_table[idx].height = h;
             g_tex_table[idx].format = fmt;
-            g_tex_table[idx].is_rgba4 = is_rgba4;
+            g_tex_table[idx].tex_mode = tex_mode;
             return;
         }
         if (cur == 0xFFFFFFFFu) {
@@ -367,7 +726,7 @@ static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t is_rgba4)
             g_tex_table[dst].width = w;
             g_tex_table[dst].height = h;
             g_tex_table[dst].format = fmt;
-            g_tex_table[dst].is_rgba4 = is_rgba4;
+            g_tex_table[dst].tex_mode = tex_mode;
             return;
         }
     }
@@ -376,11 +735,11 @@ static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t is_rgba4)
         g_tex_table[first_tombstone].width = w;
         g_tex_table[first_tombstone].height = h;
         g_tex_table[first_tombstone].format = fmt;
-        g_tex_table[first_tombstone].is_rgba4 = is_rgba4;
+        g_tex_table[first_tombstone].tex_mode = tex_mode;
     }
 }
 
-static int tex_table_get(GLuint id, int *w, int *h, GLenum *fmt, uint8_t *is_rgba4) {
+static int tex_table_get(GLuint id, int *w, int *h, GLenum *fmt, uint8_t *tex_mode) {
     if (!id) return 0;
     uint32_t slot = id % SV_TEX_SLOTS;
     for (uint32_t i = 0; i < SV_TEX_SLOTS; i++) {
@@ -392,7 +751,7 @@ static int tex_table_get(GLuint id, int *w, int *h, GLenum *fmt, uint8_t *is_rgb
             if (w) *w = g_tex_table[idx].width;
             if (h) *h = g_tex_table[idx].height;
             if (fmt) *fmt = g_tex_table[idx].format;
-            if (is_rgba4) *is_rgba4 = g_tex_table[idx].is_rgba4;
+            if (tex_mode) *tex_mode = g_tex_table[idx].tex_mode;
             return 1;
         }
     }
@@ -410,7 +769,7 @@ static void tex_table_remove(GLuint id) {
             g_tex_table[idx].id = 0xFFFFFFFFu; // tombstone (reused by tex_table_set)
             g_tex_table[idx].width = 0;
             g_tex_table[idx].height = 0;
-            g_tex_table[idx].is_rgba4 = 0;
+            g_tex_table[idx].tex_mode = SV_TEX_MODE_RGBA8;
             return;
         }
     }
@@ -558,6 +917,168 @@ static uint8_t *swizzle_bgra_to_rgba(const uint8_t *src, int width, int height) 
     return dst;
 }
 
+static int ensure_blit_pipeline(void) {
+    if (g_blit_prog)
+        return 1;
+    static const char *kBlitVS =
+        "#version 300 es\n"
+        "out vec2 v_uv;\n"
+        "void main() {\n"
+        "    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
+        "    v_uv = p * 0.5 + 0.5;\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    static const char *kBlitFS =
+        "#version 300 es\n"
+        "precision highp float;\n"
+        "uniform sampler2D u_tex;\n"
+        "uniform float u_level;\n"
+        "in vec2 v_uv;\n"
+        "out vec4 o_color;\n"
+        "void main() {\n"
+        "    o_color = textureLod(u_tex, v_uv, u_level);\n"
+        "}\n";
+
+    GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(vs, 1, &kBlitVS, NULL);
+    glCompileShader(vs);
+    GLint ok = 0;
+    glGetShaderiv(vs, GL_COMPILE_STATUS, &ok);
+    if (!ok) { glDeleteShader(vs); return 0; }
+
+    GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fs, 1, &kBlitFS, NULL);
+    glCompileShader(fs);
+    ok = 0;
+    glGetShaderiv(fs, GL_COMPILE_STATUS, &ok);
+    if (!ok) { glDeleteShader(vs); glDeleteShader(fs); return 0; }
+
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) { glDeleteProgram(prog); return 0; }
+
+    g_blit_prog = prog;
+    g_blit_loc_tex = glGetUniformLocation(prog, "u_tex");
+    g_blit_loc_level = glGetUniformLocation(prog, "u_level");
+    glGenVertexArrays(1, &g_blit_vao);
+    glGenSamplers(1, &g_blit_sampler);
+    glSamplerParameteri(g_blit_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glSamplerParameteri(g_blit_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glSamplerParameteri(g_blit_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(g_blit_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return 1;
+}
+
+// GPU-accelerated readback of ANY GL_TEXTURE_2D (including non-color-renderable ETC2 compressed textures)
+// into tightly-packed RGBA8 bytes, preserving all MonoGame OpenGL state.
+static int sv_readback_texture_rgba8(GLuint texId, GLint level, int lw, int lh, uint8_t *out_rgba) {
+    if (!texId || !out_rgba || lw <= 0 || lh <= 0)
+        return 0;
+    if (!ensure_blit_pipeline())
+        return 0;
+    if (!g_readback_fbo)
+        glGenFramebuffers(1, &g_readback_fbo);
+
+    GLint prev_prog = 0, prev_vao = 0, prev_active_tex = GL_TEXTURE0, prev_tex0 = 0;
+    GLint prev_sampler0 = 0, prev_rb = 0, prev_pack = 4;
+    GLint prev_vp[4] = {0};
+    GLboolean prev_colormask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+    GLuint prev_draw = g_bound_draw_fbo;
+    GLuint prev_read = g_bound_read_fbo;
+
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rb);
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &prev_pack);
+    glGetBooleanv(GL_COLOR_WRITEMASK, prev_colormask);
+    GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prev_blend = glIsEnabled(GL_BLEND);
+    GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean prev_stencil = glIsEnabled(GL_STENCIL_TEST);
+    GLboolean prev_cull = glIsEnabled(GL_CULL_FACE);
+
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex0);
+    glGetIntegerv(GL_SAMPLER_BINDING, &prev_sampler0);
+
+    GLuint rb = 0;
+    glGenRenderbuffers(1, &rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, lw, lh);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, g_readback_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+
+    int ok = 0;
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        if (prev_scissor) glDisable(GL_SCISSOR_TEST);
+        if (prev_blend) glDisable(GL_BLEND);
+        if (prev_depth) glDisable(GL_DEPTH_TEST);
+        if (prev_stencil) glDisable(GL_STENCIL_TEST);
+        if (prev_cull) glDisable(GL_CULL_FACE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glViewport(0, 0, lw, lh);
+
+        glUseProgram(g_blit_prog);
+        glBindVertexArray(g_blit_vao);
+        glBindTexture(GL_TEXTURE_2D, texId);
+        glBindSampler(0, g_blit_sampler);
+        glUniform1i(g_blit_loc_tex, 0);
+        glUniform1f(g_blit_loc_level, (GLfloat)level);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, lw, lh, GL_RGBA, GL_UNSIGNED_BYTE, out_rgba);
+        glPixelStorei(GL_PACK_ALIGNMENT, prev_pack);
+        ok = 1;
+    }
+
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, 0);
+    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prev_rb);
+    glDeleteRenderbuffers(1, &rb);
+
+    glBindSampler(0, (GLuint)prev_sampler0);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex0);
+    glActiveTexture((GLenum)prev_active_tex);
+    glBindVertexArray((GLuint)prev_vao);
+    glUseProgram((GLuint)prev_prog);
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glColorMask(prev_colormask[0], prev_colormask[1], prev_colormask[2], prev_colormask[3]);
+    if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+    if (prev_blend) glEnable(GL_BLEND);
+    if (prev_depth) glEnable(GL_DEPTH_TEST);
+    if (prev_stencil) glEnable(GL_STENCIL_TEST);
+    if (prev_cull) glEnable(GL_CULL_FACE);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read);
+    return ok;
+}
+
+static uint8_t should_compress_texture_etc2(GLsizei width, GLsizei height) {
+    size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
+    int avail_mb = sv_bridge_get_available_memory_mb();
+    // Always compress colossal textures (>= 16 MB); keep Title Screen UI (avail >= 4600 MB)
+    // in lossless 32-bit RGBA8, then ramp down to 256 KB as free iOS RAM tightens during 500-mod gameplay.
+    if (rgba8_bytes >= (16u * 1024u * 1024u) ||
+        (rgba8_bytes >= (4u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4600) ||
+        (rgba8_bytes >= (2u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4000) ||
+        (rgba8_bytes >= (1u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 3200) ||
+        (rgba8_bytes >= (512u * 1024u)       && avail_mb > 0 && avail_mb < 2400) ||
+        (rgba8_bytes >= (256u * 1024u)       && avail_mb > 0 && avail_mb < 1800)) {
+        return 1;
+    }
+    return 0;
+}
+
 static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                             GLsizei width, GLsizei height, GLint border,
                             GLenum format, GLenum type, const void *pixels) {
@@ -567,7 +1088,7 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
     uint8_t *swizzled = NULL;
     const void *upload_ptr = pixels;
     int orig_is_bgra = (format == GL_DESKTOP_BGRA);
-    uint8_t use_rgba4 = 0;
+    uint8_t target_mode = SV_TEX_MODE_RGBA8;
     GLuint bound_tex = (target == GL_TEXTURE_2D && g_active_tex_unit >= 0 && g_active_tex_unit < 32)
         ? g_bound_tex_2d[g_active_tex_unit] : 0;
     if (target == GL_TEXTURE_2D && !bound_tex) {
@@ -583,64 +1104,60 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
     else if (internalformat == GL_DESKTOP_DEPTH_STENCIL)
         internalformat = GL_DEPTH24_STENCIL8;
 
-    // Adaptive 16-bit GL_RGBA4 compression (50% GPU VRAM reduction) for giant/HD mod textures!
-    // Keeps Title Screen / vanilla UI textures (loaded while avail >= 4500 MB) in lossless RGBA8,
-    // preserves exact pixel (width, height), never touches RenderTarget2D (pixels == NULL) or
-    // small textures (< 1 MB), and scales threshold down smoothly as available iOS RAM tightens.
+    // Adaptive OpenGL ES 3.0 Hardware ETC2 Compression:
+    //   * Opaque textures  -> GL_COMPRESSED_RGB8_ETC2      (4 bpp = 87.5% VRAM reduction!)
+    //   * Alpha textures   -> GL_COMPRESSED_RGBA8_ETC2_EAC (8 bpp = 75.0% VRAM reduction!)
+    // Preserves exact (width, height), supports full GPU-accelerated glGetTexImage readback and
+    // sub-rect updates, and never touches RenderTarget2D (pixels == NULL) or tiny (< 256 KB) sprites.
     if (target == GL_TEXTURE_2D && pixels != NULL && width > 0 && height > 0 &&
         type == GL_UNSIGNED_BYTE && (format == GL_RGBA || orig_is_bgra) &&
         (internalformat == GL_RGBA || internalformat == GL_RGBA8 || internalformat == GL_DESKTOP_BGRA)) {
         GLint row_len = 0;
         glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_len);
-        if (row_len == 0) {
-            if (level == 0) {
-                size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
-                int avail_mb = sv_bridge_get_available_memory_mb();
-                if (rgba8_bytes >= (16u * 1024u * 1024u) ||
-                    (rgba8_bytes >= (4u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4500) ||
-                    (rgba8_bytes >= (2u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 3800) ||
-                    (rgba8_bytes >= (1u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 2800)) {
-                    use_rgba4 = 1;
-                }
-            } else if (bound_tex) {
-                uint8_t base_rgba4 = 0;
-                if (tex_table_get(bound_tex, NULL, NULL, NULL, &base_rgba4) && base_rgba4)
-                    use_rgba4 = 1;
+        if (level == 0) {
+            if (should_compress_texture_etc2(width, height)) {
+                int has_alpha = sv_rgba8_has_alpha((const uint8_t *)pixels, width, height, row_len);
+                target_mode = has_alpha ? SV_TEX_MODE_ETC2_RGBA : SV_TEX_MODE_ETC2_RGB;
             }
+        } else if (bound_tex) {
+            uint8_t base_mode = SV_TEX_MODE_RGBA8;
+            if (tex_table_get(bound_tex, NULL, NULL, NULL, &base_mode) && base_mode != SV_TEX_MODE_RGBA8)
+                target_mode = base_mode;
         }
-    }
 
-    if (use_rgba4) {
-        size_t px = (size_t)width * (size_t)height;
-        uint16_t *packed = (uint16_t *)malloc(px * sizeof(uint16_t));
-        if (packed) {
-            sv_rgba8_to_rgba4444_dither((const uint8_t *)pixels, width, height, 0, 0, orig_is_bgra, packed);
-            GLint prev_unpack = 4;
-            glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
-            if (prev_unpack != 1)
-                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(target, level, GL_RGBA4, width, height, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, packed);
-            if (prev_unpack != 1)
-                glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
-            free(packed);
-            if (level == 0) {
-                if (bound_tex)
-                    tex_table_set(bound_tex, width, height, GL_RGBA, 1);
-                g_vram_saved_bytes += px * 2;
-                g_vram_compressed_count++;
-                uint64_t saved_mb = g_vram_saved_bytes >> 20;
-                if (saved_mb >= g_vram_last_logged_mb + 64 || g_vram_compressed_count == 1) {
-                    g_vram_last_logged_mb = saved_mb;
-                    char msg[160];
-                    snprintf(msg, sizeof(msg),
-                             "gl_shim: RGBA4 auto-compressed %u giant textures (saved ~%llu MB VRAM, latest %dx%d)",
-                             g_vram_compressed_count, (unsigned long long)saved_mb, (int)width, (int)height);
-                    sv_bridge_log_line(msg);
+        if (target_mode == SV_TEX_MODE_ETC2_RGB || target_mode == SV_TEX_MODE_ETC2_RGBA) {
+            int with_alpha = (target_mode == SV_TEX_MODE_ETC2_RGBA);
+            size_t bw = (size_t)((width + 3) / 4);
+            size_t bh = (size_t)((height + 3) / 4);
+            size_t etc_size = bw * bh * (with_alpha ? 16u : 8u);
+            uint8_t *etc_buf = (uint8_t *)malloc(etc_size);
+            if (etc_buf) {
+                sv_rgba8_to_etc2((const uint8_t *)pixels, width, height, row_len, orig_is_bgra, with_alpha, etc_buf);
+                GLenum etc_fmt = with_alpha ? GL_COMPRESSED_RGBA8_ETC2_EAC : GL_COMPRESSED_RGB8_ETC2;
+                glCompressedTexImage2D(target, level, etc_fmt, width, height, 0, (GLsizei)etc_size, etc_buf);
+                free(etc_buf);
+                if (level == 0) {
+                    if (bound_tex)
+                        tex_table_set(bound_tex, width, height, GL_RGBA, target_mode);
+                    size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
+                    if (rgba8_bytes > etc_size)
+                        g_vram_saved_bytes += (rgba8_bytes - etc_size);
+                    g_vram_compressed_count++;
+                    uint64_t saved_mb = g_vram_saved_bytes >> 20;
+                    if (saved_mb >= g_vram_last_logged_mb + 64 || g_vram_compressed_count == 1) {
+                        g_vram_last_logged_mb = saved_mb;
+                        char msg[180];
+                        snprintf(msg, sizeof(msg),
+                                 "gl_shim: ETC2 auto-compressed %u textures (saved ~%llu MB VRAM, latest %dx%d %s)",
+                                 g_vram_compressed_count, (unsigned long long)saved_mb,
+                                 (int)width, (int)height, with_alpha ? "RGBA8bpp" : "RGB4bpp");
+                        sv_bridge_log_line(msg);
+                    }
                 }
+                return;
             }
-            return;
+            target_mode = SV_TEX_MODE_RGBA8;
         }
-        use_rgba4 = 0;
     }
 
     if (orig_is_bgra) {
@@ -659,7 +1176,7 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         free(swizzled);
 
     if (target == GL_TEXTURE_2D && level == 0 && bound_tex) {
-        tex_table_set(bound_tex, width, height, format, 0);
+        tex_table_set(bound_tex, width, height, format, SV_TEX_MODE_RGBA8);
     }
 }
 
@@ -681,36 +1198,121 @@ static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
             bound_tex = (GLuint)b;
         }
-        uint8_t is_rgba4 = 0;
-        if (bound_tex && tex_table_get(bound_tex, NULL, NULL, NULL, &is_rgba4) && is_rgba4) {
-            size_t px = (size_t)width * (size_t)height;
-            uint16_t *packed = (uint16_t *)malloc(px * sizeof(uint16_t));
-            if (packed) {
-                GLint prev_unpack = 4;
-                GLint prev_row_len = 0;
-                glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
-                glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_len);
-                if (prev_row_len > 0) {
+        int tex_w = 0, tex_h = 0;
+        uint8_t tex_mode = SV_TEX_MODE_RGBA8;
+        if (bound_tex && tex_table_get(bound_tex, &tex_w, &tex_h, NULL, &tex_mode)) {
+            GLint prev_row_len = 0;
+            glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_len);
+
+            // Full-texture SetData(rect) upload on an uncompressed Texture2D -> route to ETC2 compression!
+            if (tex_mode == SV_TEX_MODE_RGBA8 && level == 0 &&
+                xoffset == 0 && yoffset == 0 && width == tex_w && height == tex_h &&
+                should_compress_texture_etc2(width, height)) {
+                sv_glTexImage2D(target, 0, GL_RGBA, width, height, 0, format, type, pixels);
+                return;
+            }
+
+            if (tex_mode == SV_TEX_MODE_ETC2_RGB || tex_mode == SV_TEX_MODE_ETC2_RGBA) {
+                int lw = tex_w >> level; if (lw < 1) lw = 1;
+                int lh = tex_h >> level; if (lh < 1) lh = 1;
+
+                // Full-level overwrite: re-encode directly without needing GPU readback!
+                if (xoffset == 0 && yoffset == 0 && width == lw && height == lh) {
+                    sv_glTexImage2D(target, level, GL_RGBA, width, height, 0, format, type, pixels);
+                    return;
+                }
+
+                int sub_has_alpha = (tex_mode == SV_TEX_MODE_ETC2_RGB)
+                    ? sv_rgba8_has_alpha((const uint8_t *)pixels, width, height, prev_row_len)
+                    : 1;
+                int aligned = ((xoffset & 3) == 0) && ((yoffset & 3) == 0) &&
+                              (((width & 3) == 0) || (xoffset + width == lw)) &&
+                              (((height & 3) == 0) || (yoffset + height == lh));
+
+                // Fast path: 4x4 block-aligned sub-rect with matching alpha capability -> glCompressedTexSubImage2D!
+                if (aligned && (tex_mode == SV_TEX_MODE_ETC2_RGBA || !sub_has_alpha)) {
+                    int with_alpha = (tex_mode == SV_TEX_MODE_ETC2_RGBA);
+                    size_t bw = (size_t)((width + 3) / 4);
+                    size_t bh = (size_t)((height + 3) / 4);
+                    size_t etc_size = bw * bh * (with_alpha ? 16u : 8u);
+                    uint8_t *etc_buf = (uint8_t *)malloc(etc_size);
+                    if (etc_buf) {
+                        sv_rgba8_to_etc2((const uint8_t *)pixels, width, height, prev_row_len, orig_is_bgra, with_alpha, etc_buf);
+                        GLenum etc_fmt = with_alpha ? GL_COMPRESSED_RGBA8_ETC2_EAC : GL_COMPRESSED_RGB8_ETC2;
+                        glCompressedTexSubImage2D(target, level, xoffset, yoffset, width, height, etc_fmt, (GLsizei)etc_size, etc_buf);
+                        free(etc_buf);
+                        return;
+                    }
+                }
+
+                // Exact fallback for unaligned sub-rects or opaque->alpha patch:
+                // read back full level via GPU blit, patch CPU rect, and re-encode ETC2!
+                uint8_t *full_rgba = (uint8_t *)malloc((size_t)lw * (size_t)lh * 4);
+                if (full_rgba && sv_readback_texture_rgba8(bound_tex, level, lw, lh, full_rgba)) {
+                    int src_stride = (prev_row_len > 0) ? prev_row_len : width;
                     const uint8_t *src_bytes = (const uint8_t *)pixels;
                     for (int row = 0; row < height; row++) {
-                        sv_rgba8_to_rgba4444_dither(
-                            src_bytes + ((size_t)row * (size_t)prev_row_len) * 4,
-                            width, 1, xoffset, yoffset + row, orig_is_bgra,
-                            packed + (size_t)row * (size_t)width);
+                        int dy = yoffset + row;
+                        if (dy < 0 || dy >= lh) continue;
+                        uint8_t *dst_row = full_rgba + ((size_t)dy * (size_t)lw + (size_t)xoffset) * 4;
+                        const uint8_t *src_row = src_bytes + ((size_t)row * (size_t)src_stride) * 4;
+                        for (int col = 0; col < width; col++) {
+                            int dx = xoffset + col;
+                            if (dx < 0 || dx >= lw) continue;
+                            dst_row[col * 4 + 0] = orig_is_bgra ? src_row[col * 4 + 2] : src_row[col * 4 + 0];
+                            dst_row[col * 4 + 1] = src_row[col * 4 + 1];
+                            dst_row[col * 4 + 2] = orig_is_bgra ? src_row[col * 4 + 0] : src_row[col * 4 + 2];
+                            dst_row[col * 4 + 3] = src_row[col * 4 + 3];
+                        }
                     }
-                    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-                } else {
-                    sv_rgba8_to_rgba4444_dither((const uint8_t *)pixels, width, height, xoffset, yoffset, orig_is_bgra, packed);
+                    int with_alpha = (tex_mode == SV_TEX_MODE_ETC2_RGBA) || sub_has_alpha;
+                    size_t bw = (size_t)((lw + 3) / 4);
+                    size_t bh = (size_t)((lh + 3) / 4);
+                    size_t etc_size = bw * bh * (with_alpha ? 16u : 8u);
+                    uint8_t *etc_buf = (uint8_t *)malloc(etc_size);
+                    if (etc_buf) {
+                        sv_rgba8_to_etc2(full_rgba, lw, lh, lw, 0, with_alpha, etc_buf);
+                        GLenum etc_fmt = with_alpha ? GL_COMPRESSED_RGBA8_ETC2_EAC : GL_COMPRESSED_RGB8_ETC2;
+                        glCompressedTexImage2D(target, level, etc_fmt, lw, lh, 0, (GLsizei)etc_size, etc_buf);
+                        free(etc_buf);
+                        if (level == 0)
+                            tex_table_set(bound_tex, lw, lh, GL_RGBA, with_alpha ? SV_TEX_MODE_ETC2_RGBA : SV_TEX_MODE_ETC2_RGB);
+                    }
+                    free(full_rgba);
+                    return;
                 }
-                if (prev_unpack != 1)
-                    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                glTexSubImage2D(target, level, xoffset, yoffset, width, height, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, packed);
-                if (prev_unpack != 1)
-                    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
-                if (prev_row_len > 0)
-                    glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_len);
-                free(packed);
-                return;
+                if (full_rgba)
+                    free(full_rgba);
+            }
+
+            if (tex_mode == SV_TEX_MODE_RGBA4) {
+                size_t px = (size_t)width * (size_t)height;
+                uint16_t *packed = (uint16_t *)malloc(px * sizeof(uint16_t));
+                if (packed) {
+                    GLint prev_unpack = 4;
+                    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
+                    if (prev_row_len > 0) {
+                        const uint8_t *src_bytes = (const uint8_t *)pixels;
+                        for (int row = 0; row < height; row++) {
+                            sv_rgba8_to_rgba4444_dither(
+                                src_bytes + ((size_t)row * (size_t)prev_row_len) * 4,
+                                width, 1, xoffset, yoffset + row, orig_is_bgra,
+                                packed + (size_t)row * (size_t)width);
+                        }
+                        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+                    } else {
+                        sv_rgba8_to_rgba4444_dither((const uint8_t *)pixels, width, height, xoffset, yoffset, orig_is_bgra, packed);
+                    }
+                    if (prev_unpack != 1)
+                        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                    glTexSubImage2D(target, level, xoffset, yoffset, width, height, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, packed);
+                    if (prev_unpack != 1)
+                        glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
+                    if (prev_row_len > 0)
+                        glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_len);
+                    free(packed);
+                    return;
+                }
             }
         }
     }
@@ -788,7 +1390,7 @@ static void sv_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffs
     glCompressedTexSubImage2D(target, level, xoffset, yoffset, width, height, format, imageSize, data);
 }
 
-// Emulate desktop glGetTexImage via a temporary FBO + glReadPixels on OpenGL ES 3.0.
+// Emulate desktop glGetTexImage via FBO + glReadPixels (with automatic GPU blit decode for ETC2 textures).
 // Essential for Stardew Valley, SMAPI IRawTextureData, Content Patcher, and SpaceCore!
 static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void *pixels) {
     if (sv_sdl_is_resigning_active())
@@ -803,12 +1405,47 @@ static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum t
     }
     int w = 0, h = 0;
     GLenum fmt = GL_RGBA;
-    if (!tex_table_get(texId, &w, &h, &fmt, NULL) || w <= 0 || h <= 0)
+    uint8_t tex_mode = SV_TEX_MODE_RGBA8;
+    if (!tex_table_get(texId, &w, &h, &fmt, &tex_mode) || w <= 0 || h <= 0)
         return;
     int lw = w >> level;
     int lh = h >> level;
     if (lw < 1) lw = 1;
     if (lh < 1) lh = 1;
+
+    // Fast GPU-accelerated textured-quad blit readback for non-color-renderable ETC2 compressed textures!
+    if (tex_mode == SV_TEX_MODE_ETC2_RGB || tex_mode == SV_TEX_MODE_ETC2_RGBA) {
+        if (format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
+            sv_readback_texture_rgba8(texId, level, lw, lh, (uint8_t *)pixels);
+        } else {
+            size_t count = (size_t)lw * (size_t)lh;
+            uint8_t *tmp = (uint8_t *)malloc(count * 4);
+            if (tmp) {
+                if (sv_readback_texture_rgba8(texId, level, lw, lh, tmp)) {
+                    if (format == GL_DESKTOP_BGRA && type == GL_UNSIGNED_BYTE) {
+                        uint8_t *dst = (uint8_t *)pixels;
+                        for (size_t i = 0; i < count; i++) {
+                            dst[i * 4 + 0] = tmp[i * 4 + 2];
+                            dst[i * 4 + 1] = tmp[i * 4 + 1];
+                            dst[i * 4 + 2] = tmp[i * 4 + 0];
+                            dst[i * 4 + 3] = tmp[i * 4 + 3];
+                        }
+                    } else if (format == GL_RGB && type == GL_UNSIGNED_BYTE) {
+                        uint8_t *dst = (uint8_t *)pixels;
+                        for (size_t i = 0; i < count; i++) {
+                            dst[i * 3 + 0] = tmp[i * 4 + 0];
+                            dst[i * 3 + 1] = tmp[i * 4 + 1];
+                            dst[i * 3 + 2] = tmp[i * 4 + 2];
+                        }
+                    } else {
+                        memcpy(pixels, tmp, count * 4);
+                    }
+                }
+                free(tmp);
+            }
+        }
+        return;
+    }
 
     if (!g_readback_fbo)
         glGenFramebuffers(1, &g_readback_fbo);
@@ -820,7 +1457,8 @@ static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum t
 
     glBindFramebuffer(GL_FRAMEBUFFER, g_readback_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texId, level);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+    int direct_ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    if (direct_ok) {
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         if (format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
             glReadPixels(0, 0, lw, lh, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
@@ -855,6 +1493,9 @@ static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum t
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read);
+    if (!direct_ok && format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
+        sv_readback_texture_rgba8(texId, level, lw, lh, (uint8_t *)pixels);
+    }
 }
 
 static void sv_glGetCompressedTexImage(GLenum target, GLint level, void *img) {

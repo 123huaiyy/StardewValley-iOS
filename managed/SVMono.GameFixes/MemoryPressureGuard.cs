@@ -13,6 +13,9 @@ public static class MemoryPressureGuard
     [DllImport("__Internal", EntryPoint = "sv_bridge_get_memory_stats")]
     private static extern void NativeGetMemoryStats(out int footprintMb, out int availMb, out int warningAndClear);
 
+    [DllImport("__Internal", EntryPoint = "sv_bridge_trim_memory")]
+    private static extern void NativeTrimMemory();
+
     private static long largeTexBytesSinceGc;
     private static long lastGcTickMs;
     private static int tickCounter;
@@ -119,6 +122,8 @@ public static class MemoryPressureGuard
 
         try
         {
+            if (OperatingSystem.IsIOS())
+                NativeTrimMemory();
             NativeGetMemoryStats(out int fpAfterMb, out int availAfterMb, out _);
             int freed = fpBeforeMb - fpAfterMb;
             if (freed >= 32 || reason.StartsWith("post-", StringComparison.Ordinal) || reason.StartsWith("ios-", StringComparison.Ordinal))

@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <malloc/malloc.h>
 #include <os/proc.h>
 #include <pthread.h>
 #include <signal.h>
@@ -250,6 +251,11 @@ __attribute__((visibility("default")))
 void sv_bridge_log_line(const char *msg) {
     if (msg && msg[0])
         sv_blog("%s", msg);
+}
+
+__attribute__((visibility("default")))
+void sv_bridge_trim_memory(void) {
+    malloc_zone_pressure_relief(NULL, 0);
 }
 
 static void *memory_monitor_thread(void *arg) {
