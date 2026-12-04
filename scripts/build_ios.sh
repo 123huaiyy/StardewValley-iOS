@@ -125,7 +125,7 @@ CORE_AOT_ARGS="static,asmonly,direct-icalls,full,interp,mtriple=arm64-ios"
 CORE_AOT_ARGS+=",ntrampolines=16384,nrgctx-trampolines=16384,nimt-trampolines=2048"
 CORE_AOT_ARGS+=",ngsharedvt-trampolines=16384,nftnptr-arg-trampolines=8192,nunbox-arbitrary-trampolines=4096"
 CORE_AOT_ARGS+=",outfile=$WORK/aot-out/System.Private.CoreLib.dll.s"
-MONO_PATH="$NATIVE:$LIB" "$AOT" --aot="$CORE_AOT_ARGS" "$OUT/dotnet/System.Private.CoreLib.dll"
+MONO_PATH="$NATIVE:$LIB" "$AOT" --aot="$CORE_AOT_ARGS" "$NATIVE/System.Private.CoreLib.dll"
 "$CC" "${CFLAGS[@]}" -c "$WORK/aot-out/System.Private.CoreLib.dll.s" -o "$WORK/aot-out/System.Private.CoreLib.o"
 echo "::endgroup::"
 
