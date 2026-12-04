@@ -1153,6 +1153,8 @@ ${T}${T}${T}${T}               mach_task_self (), rx_a, FALSE, &cur_p, &max_p, V
 ${T}${T}${T}if (kr == KERN_SUCCESS)
 ${T}${T}${T}${T}kr = vm_protect (mach_task_self (), rw_a, (vm_size_t)arena_sz, FALSE, VM_PROT_READ | VM_PROT_WRITE);
 ${T}${T}${T}if (kr == KERN_SUCCESS)
+${T}${T}${T}${T}kr = vm_protect (mach_task_self (), rx_a, (vm_size_t)arena_sz, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+${T}${T}${T}if (kr == KERN_SUCCESS)
 ${T}${T}${T}${T}kr = vm_protect (mach_task_self (), rx_a, (vm_size_t)arena_sz, TRUE, VM_PROT_READ | VM_PROT_EXECUTE);
 ${T}${T}${T}if (kr == KERN_SUCCESS) {
 ${T}${T}${T}${T}mono_sv_set_jit_arena ((void *)rx_a, (void *)rw_a, arena_sz);

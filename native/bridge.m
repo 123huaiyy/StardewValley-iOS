@@ -481,7 +481,7 @@ static int sv_try_legacy_rwx(void) {
 
     vm_prot_t cur_p = 0, max_p = 0;
     int has_rwx = sv_query_vm_prot(mem, &cur_p, &max_p) &&
-                  ((cur_p & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC)) == (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC));
+                  ((cur_p & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) == (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE));
     int probe_sig = 0;
     int ok = has_rwx ? sv_safe_exec_probe(mem, mem, &probe_sig) : 0;
     munmap(mem, pg);
