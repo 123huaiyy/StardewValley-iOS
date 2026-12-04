@@ -18,6 +18,9 @@ public static class SmapiRuntimeHooks
     [DllImport("__Internal", EntryPoint = "sv_overlay_notify_game_loop_started")]
     private static extern void NativeNotifyGameLoopStarted();
 
+    [DllImport("__Internal", EntryPoint = "sv_gl_set_startup_complete")]
+    private static extern void NativeSetGlStartupComplete(int complete);
+
     public static string? ActiveModId { get; private set; }
     public static string? ActiveModName { get; private set; }
     public static string? ActiveModDir { get; private set; }
@@ -238,6 +241,10 @@ public static class SmapiRuntimeHooks
         if (StartupCompleted)
             return;
         StartupCompleted = true;
+        if (OperatingSystem.IsIOS())
+        {
+            try { NativeSetGlStartupComplete(1); } catch { }
+        }
         lock (ScannedModFolders)
             ScannedModFolders.Clear();
         if (StreamedOggCount > 0)

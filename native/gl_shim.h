@@ -12,6 +12,11 @@ extern "C" {
 void sv_gl_set_default_fbo(uint32_t fbo, uint32_t resolve_fbo);
 void sv_gl_set_drawable_size(int width, int height);
 
+// Signal when Title Screen startup is complete (switches ETC2 from UI-protective to full post-title mode)
+// and query live compressed vs uncompressed GPU texture residency in MB for bridge.log telemetry.
+void sv_gl_set_startup_complete(int complete);
+void sv_gl_get_vram_stats_mb(int *out_compressed_mb, int *out_uncompressed_mb);
+
 // Intercepted SDL_GL_GetProcAddress entry point for MonoGame DesktopGL -> iOS OpenGL ES 3.0.
 void *sv_gl_get_proc_address(const char *proc_name);
 
@@ -33,6 +38,11 @@ int sv_rgba8_has_alpha(const uint8_t *src, int width, int height, int row_stride
 // row_stride_px == 0 means tightly packed rows of `width` pixels. Returns compressed byte size.
 size_t sv_rgba8_to_etc2(const uint8_t *src, int width, int height, int row_stride_px,
                         int is_bgra, int with_alpha, uint8_t *dst);
+
+// 2x2 box-filter downsample (always outputs tightly-packed RGBA8 of size (width/2) x (height/2))
+// used before ETC2 encoding for colossal >= 24 MB HD portrait/animation sheets (16x total VRAM reduction).
+void sv_rgba8_downsample_2x(const uint8_t *src, int width, int height, int row_stride_px,
+                            int is_bgra, uint8_t *dst_rgba);
 
 // Returns a newly malloc'd sanitized GLSL ES shader string (caller frees).
 char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader);

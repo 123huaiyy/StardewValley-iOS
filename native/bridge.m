@@ -262,8 +262,10 @@ static void *memory_monitor_thread(void *arg) {
     (void)arg;
     pthread_setname_np("SVMono memory");
     for (;;) {
-        sv_blog("memory: footprint %llu MB, %zu MB left before iOS limit",
-                footprint_mb(), os_proc_available_memory() >> 20);
+        int vram_etc = 0, vram_raw = 0;
+        sv_gl_get_vram_stats_mb(&vram_etc, &vram_raw);
+        sv_blog("memory: footprint %llu MB, %zu MB left before iOS limit (vram: %d MB etc2 + %d MB raw)",
+                footprint_mb(), os_proc_available_memory() >> 20, vram_etc, vram_raw);
         sleep(15);
     }
     return NULL;

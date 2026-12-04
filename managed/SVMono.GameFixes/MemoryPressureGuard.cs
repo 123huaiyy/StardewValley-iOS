@@ -1,3 +1,4 @@
+using System.Runtime;
 using System.Runtime.InteropServices;
 
 namespace SVMono.GameFixes;
@@ -79,7 +80,7 @@ public static class MemoryPressureGuard
         try
         {
             NativeGetMemoryStats(out int fpBefore, out int availMb, out int warn);
-            if (warn != 0 || (availMb > 0 && availMb < 1100 && Environment.TickCount64 - lastGcTickMs >= 3000))
+            if (warn != 0 || (availMb > 0 && availMb < 750 && Environment.TickCount64 - lastGcTickMs >= 6000))
             {
                 RunReclaim(warn != 0 ? "ios-memory-warning" : "low-avail-tick", fpBefore);
             }
@@ -116,8 +117,10 @@ public static class MemoryPressureGuard
         largeTexBytesSinceGc = 0;
         lastGcTickMs = Environment.TickCount64;
 
+        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         GC.WaitForPendingFinalizers();
+        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
 
         try

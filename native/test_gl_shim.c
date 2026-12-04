@@ -237,6 +237,29 @@ int main(void) {
     uint8_t etc_odd[4 * 16];
     check(sv_rgba8_to_etc2(odd5x7, 5, 7, 0, 0, 1, etc_odd) == 64, "ETC2 handles odd 5x7 non-multiple-of-4 dimensions");
 
+    // 11. 2x2 box-filter downsample (used before ETC2 on colossal >= 24 MB HD portrait sheets)
+    uint8_t ds_src[4 * 2 * 4] = {
+        // Row 0: (255,0,0,255), (255,0,0,255), | (0,0,255,255), (0,0,0,0)
+        255, 0, 0, 255,  255, 0, 0, 255,    0, 0, 255, 255,  0, 0, 0, 0,
+        // Row 1: (255,0,0,255), (255,0,0,255), | (0,0,255,255), (0,0,0,0)
+        255, 0, 0, 255,  255, 0, 0, 255,    0, 0, 255, 255,  0, 0, 0, 0,
+    };
+    uint8_t ds_out[2 * 1 * 4] = {0};
+    sv_rgba8_downsample_2x(ds_src, 4, 2, 0, 0, ds_out);
+    check(ds_out[0] == 255 && ds_out[1] == 0 && ds_out[2] == 0 && ds_out[3] == 255 &&
+          ds_out[4] == 0 && ds_out[5] == 0 && ds_out[6] == 128 && ds_out[7] == 128,
+          "2x box-filter downsample preserves exact opaque color and premultiplied 50% alpha edge");
+
+    // BGRA input to 2x downsample swaps R/B cleanly into RGBA output
+    uint8_t ds_bgra[2 * 2 * 4] = {
+        200, 100, 40, 255,  200, 100, 40, 255,
+        200, 100, 40, 255,  200, 100, 40, 255,
+    };
+    uint8_t ds_bgra_out[4] = {0};
+    sv_rgba8_downsample_2x(ds_bgra, 2, 2, 0, 1, ds_bgra_out);
+    check(ds_bgra_out[0] == 40 && ds_bgra_out[1] == 100 && ds_bgra_out[2] == 200 && ds_bgra_out[3] == 255,
+          "2x box-filter downsample swizzles BGRA -> RGBA accurately");
+
     printf(failures == 0 ? "\nALL GL_SHIM TESTS PASSED!\n" : "\n%d GL_SHIM TEST(S) FAILED!\n", failures);
     return failures == 0 ? 0 : 1;
 }
