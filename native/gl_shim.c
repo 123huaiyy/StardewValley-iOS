@@ -573,10 +573,10 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
     else if (internalformat == GL_DESKTOP_DEPTH_STENCIL)
         internalformat = GL_DEPTH24_STENCIL8;
 
-    // Automatic 16-bit GL_RGBA4 compression (50% GPU VRAM reduction) for giant HD mod textures!
+    // Adaptive 16-bit GL_RGBA4 compression (50% GPU VRAM reduction) for giant/HD mod textures!
     // Preserves exact pixel (width, height), color-renderable for FBO glGetTexImage readback,
     // and sub-rect updatable via sv_glTexSubImage2D. Never touches RenderTarget2D (pixels == NULL)
-    // or normal vanilla Stardew textures (< 4 MB).
+    // or small textures (< 1 MB), and scales threshold down as available iOS RAM tightens.
     if (target == GL_TEXTURE_2D && pixels != NULL && width > 0 && height > 0 &&
         type == GL_UNSIGNED_BYTE && (format == GL_RGBA || orig_is_bgra) &&
         (internalformat == GL_RGBA || internalformat == GL_RGBA8 || internalformat == GL_DESKTOP_BGRA)) {
@@ -584,7 +584,9 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
             size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
             int avail_mb = sv_bridge_get_available_memory_mb();
             if (rgba8_bytes >= (16u * 1024u * 1024u) ||
-                (rgba8_bytes >= (4u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4500)) {
+                (rgba8_bytes >= (4u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 5400) ||
+                (rgba8_bytes >= (2u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4600) ||
+                (rgba8_bytes >= (1u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 3200)) {
                 use_rgba4 = 1;
             }
         } else if (bound_tex) {

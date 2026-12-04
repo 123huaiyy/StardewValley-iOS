@@ -19,7 +19,7 @@ public static class MemoryPressureGuard
 
     /// <summary>
     /// Invoked on the game thread at the top of MonoGame Texture2D.PlatformConstruct(width, height, ...).
-    /// Zero-allocation fast path for normal Stardew textures (&lt; 2 MB).
+    /// Zero-allocation fast path for small Stardew textures (&lt; 512 KB).
     /// </summary>
     public static void OnTextureAllocating(int width, int height)
     {
@@ -30,7 +30,7 @@ public static class MemoryPressureGuard
             return;
 
         long rgbaBytes = (long)width * (long)height * 4L;
-        if (rgbaBytes < 2L * 1024L * 1024L)
+        if (rgbaBytes < 512L * 1024L)
             return;
 
         try
@@ -40,16 +40,17 @@ public static class MemoryPressureGuard
 
             bool shouldCollect =
                 warn != 0
-                || (availMb > 0 && availMb < 1400)
-                || (availMb > 0 && availMb < 2200 && largeTexBytesSinceGc >= 32L * 1024L * 1024L)
-                || (availMb > 0 && availMb < 3600 && largeTexBytesSinceGc >= 96L * 1024L * 1024L)
-                || (largeTexBytesSinceGc >= 256L * 1024L * 1024L);
+                || (availMb > 0 && availMb < 1100)
+                || (availMb > 0 && availMb < 1800 && largeTexBytesSinceGc >= 4L * 1024L * 1024L)
+                || (availMb > 0 && availMb < 2800 && largeTexBytesSinceGc >= 24L * 1024L * 1024L)
+                || (availMb > 0 && availMb < 4200 && largeTexBytesSinceGc >= 64L * 1024L * 1024L)
+                || (largeTexBytesSinceGc >= 160L * 1024L * 1024L);
 
             if (!shouldCollect)
                 return;
 
             long now = Environment.TickCount64;
-            if (warn == 0 && largeTexBytesSinceGc < 64L * 1024L * 1024L && now - lastGcTickMs < 200)
+            if (warn == 0 && largeTexBytesSinceGc < 32L * 1024L * 1024L && now - lastGcTickMs < 150)
                 return;
 
             RunReclaim($"tex {width}x{height}", fpBefore);
