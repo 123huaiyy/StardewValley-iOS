@@ -10,6 +10,9 @@ extern "C" {
 // Attach native SwiftUI floating HUD + Mod Manager overlay to SDL's UIWindow.
 void sv_overlay_attach_to_window(void *ui_window_ptr);
 
+// Ensure the SwiftUI overlay stays above SDL_uikitopenglview after GL context creation or foregrounding.
+void sv_overlay_bring_to_front(void *ui_window_ptr);
+
 // Programmatically open the SwiftUI Mod Manager sheet.
 void sv_overlay_open_mod_manager(void);
 
@@ -33,6 +36,7 @@ const char *sv_bridge_get_documents_dir(void);
 const char *sv_bridge_get_mods_dir(void);
 const char *sv_bridge_get_dotnet_dir(void);
 void sv_bridge_get_memory_snapshot(int *out_footprint_mb, int *out_total_mb);
+void sv_bridge_log_line(const char *msg);
 
 #ifdef __cplusplus
 }

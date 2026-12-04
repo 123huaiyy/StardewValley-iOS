@@ -289,11 +289,25 @@ static void start_diagnostics(void) {
             unlink(sentinel);
         }
     }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [UIApplication sharedApplication].idleTimerDisabled = YES;
+    });
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillResignActiveNotification
                                                       object:nil
                                                        queue:nil
                                                   usingBlock:^(NSNotification *note) {
         (void)note;
+        sv_blog("app will resign active (footprint %llu MB, %zu MB left)",
+                footprint_mb(), os_proc_available_memory() >> 20);
+        sv_sdl_notify_app_resign_active(1);
+    }];
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidEnterBackgroundNotification
+                                                      object:nil
+                                                       queue:nil
+                                                  usingBlock:^(NSNotification *note) {
+        (void)note;
+        sv_blog("app did enter background (footprint %llu MB, %zu MB left)",
+                footprint_mb(), os_proc_available_memory() >> 20);
         sv_sdl_notify_app_resign_active(1);
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -301,6 +315,8 @@ static void start_diagnostics(void) {
                                                        queue:nil
                                                   usingBlock:^(NSNotification *note) {
         (void)note;
+        sv_blog("app did become active (footprint %llu MB, %zu MB left)",
+                footprint_mb(), os_proc_available_memory() >> 20);
         sv_sdl_notify_app_resign_active(0);
     }];
     pthread_t th;

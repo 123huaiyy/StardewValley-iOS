@@ -322,9 +322,11 @@ static int g_drawable_h = 720;
 static void *g_gles_handle = NULL;
 static char *g_cached_extensions = NULL;
 
-// External memory & logging hooks exported by native/bridge.m
+// External memory, lifecycle & logging hooks exported by native/bridge.m and native/sdl_shim.m
 extern int sv_bridge_get_available_memory_mb(void);
 extern void sv_bridge_log_line(const char *msg);
+extern int sv_sdl_is_resigning_active(void);
+extern void sv_sdl_wait_until_active(void);
 
 typedef struct {
     GLuint id;
@@ -559,12 +561,20 @@ static uint8_t *swizzle_bgra_to_rgba(const uint8_t *src, int width, int height) 
 static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                             GLsizei width, GLsizei height, GLint border,
                             GLenum format, GLenum type, const void *pixels) {
+    if (sv_sdl_is_resigning_active())
+        sv_sdl_wait_until_active();
+
     uint8_t *swizzled = NULL;
     const void *upload_ptr = pixels;
     int orig_is_bgra = (format == GL_DESKTOP_BGRA);
     uint8_t use_rgba4 = 0;
     GLuint bound_tex = (target == GL_TEXTURE_2D && g_active_tex_unit >= 0 && g_active_tex_unit < 32)
         ? g_bound_tex_2d[g_active_tex_unit] : 0;
+    if (target == GL_TEXTURE_2D && !bound_tex) {
+        GLint b = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
+        bound_tex = (GLuint)b;
+    }
 
     if (internalformat == GL_DESKTOP_ALPHA8)
         internalformat = GL_ALPHA;
@@ -574,25 +584,29 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         internalformat = GL_DEPTH24_STENCIL8;
 
     // Adaptive 16-bit GL_RGBA4 compression (50% GPU VRAM reduction) for giant/HD mod textures!
-    // Preserves exact pixel (width, height), color-renderable for FBO glGetTexImage readback,
-    // and sub-rect updatable via sv_glTexSubImage2D. Never touches RenderTarget2D (pixels == NULL)
-    // or small textures (< 1 MB), and scales threshold down as available iOS RAM tightens.
+    // Keeps Title Screen / vanilla UI textures (loaded while avail >= 4500 MB) in lossless RGBA8,
+    // preserves exact pixel (width, height), never touches RenderTarget2D (pixels == NULL) or
+    // small textures (< 1 MB), and scales threshold down smoothly as available iOS RAM tightens.
     if (target == GL_TEXTURE_2D && pixels != NULL && width > 0 && height > 0 &&
         type == GL_UNSIGNED_BYTE && (format == GL_RGBA || orig_is_bgra) &&
         (internalformat == GL_RGBA || internalformat == GL_RGBA8 || internalformat == GL_DESKTOP_BGRA)) {
-        if (level == 0) {
-            size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
-            int avail_mb = sv_bridge_get_available_memory_mb();
-            if (rgba8_bytes >= (16u * 1024u * 1024u) ||
-                (rgba8_bytes >= (4u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 5400) ||
-                (rgba8_bytes >= (2u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4600) ||
-                (rgba8_bytes >= (1u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 3200)) {
-                use_rgba4 = 1;
+        GLint row_len = 0;
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_len);
+        if (row_len == 0) {
+            if (level == 0) {
+                size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
+                int avail_mb = sv_bridge_get_available_memory_mb();
+                if (rgba8_bytes >= (16u * 1024u * 1024u) ||
+                    (rgba8_bytes >= (4u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 4500) ||
+                    (rgba8_bytes >= (2u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 3800) ||
+                    (rgba8_bytes >= (1u * 1024u * 1024u) && avail_mb > 0 && avail_mb < 2800)) {
+                    use_rgba4 = 1;
+                }
+            } else if (bound_tex) {
+                uint8_t base_rgba4 = 0;
+                if (tex_table_get(bound_tex, NULL, NULL, NULL, &base_rgba4) && base_rgba4)
+                    use_rgba4 = 1;
             }
-        } else if (bound_tex) {
-            uint8_t base_rgba4 = 0;
-            if (tex_table_get(bound_tex, NULL, NULL, NULL, &base_rgba4) && base_rgba4)
-                use_rgba4 = 1;
         }
     }
 
@@ -601,7 +615,13 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         uint16_t *packed = (uint16_t *)malloc(px * sizeof(uint16_t));
         if (packed) {
             sv_rgba8_to_rgba4444_dither((const uint8_t *)pixels, width, height, 0, 0, orig_is_bgra, packed);
+            GLint prev_unpack = 4;
+            glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
+            if (prev_unpack != 1)
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
             glTexImage2D(target, level, GL_RGBA4, width, height, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, packed);
+            if (prev_unpack != 1)
+                glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
             free(packed);
             if (level == 0) {
                 if (bound_tex)
@@ -645,6 +665,9 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
 
 static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                                GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels) {
+    if (sv_sdl_is_resigning_active())
+        sv_sdl_wait_until_active();
+
     uint8_t *swizzled = NULL;
     const void *upload_ptr = pixels;
     int orig_is_bgra = (format == GL_DESKTOP_BGRA);
@@ -653,13 +676,39 @@ static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
         type == GL_UNSIGNED_BYTE && (format == GL_RGBA || orig_is_bgra) &&
         g_active_tex_unit >= 0 && g_active_tex_unit < 32) {
         GLuint bound_tex = g_bound_tex_2d[g_active_tex_unit];
+        if (!bound_tex) {
+            GLint b = 0;
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
+            bound_tex = (GLuint)b;
+        }
         uint8_t is_rgba4 = 0;
         if (bound_tex && tex_table_get(bound_tex, NULL, NULL, NULL, &is_rgba4) && is_rgba4) {
             size_t px = (size_t)width * (size_t)height;
             uint16_t *packed = (uint16_t *)malloc(px * sizeof(uint16_t));
             if (packed) {
-                sv_rgba8_to_rgba4444_dither((const uint8_t *)pixels, width, height, xoffset, yoffset, orig_is_bgra, packed);
+                GLint prev_unpack = 4;
+                GLint prev_row_len = 0;
+                glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
+                glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_len);
+                if (prev_row_len > 0) {
+                    const uint8_t *src_bytes = (const uint8_t *)pixels;
+                    for (int row = 0; row < height; row++) {
+                        sv_rgba8_to_rgba4444_dither(
+                            src_bytes + ((size_t)row * (size_t)prev_row_len) * 4,
+                            width, 1, xoffset, yoffset + row, orig_is_bgra,
+                            packed + (size_t)row * (size_t)width);
+                    }
+                    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+                } else {
+                    sv_rgba8_to_rgba4444_dither((const uint8_t *)pixels, width, height, xoffset, yoffset, orig_is_bgra, packed);
+                }
+                if (prev_unpack != 1)
+                    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                 glTexSubImage2D(target, level, xoffset, yoffset, width, height, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, packed);
+                if (prev_unpack != 1)
+                    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
+                if (prev_row_len > 0)
+                    glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_len);
                 free(packed);
                 return;
             }
@@ -682,6 +731,8 @@ static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
 static void sv_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
                                       GLsizei width, GLsizei height, GLint border,
                                       GLsizei imageSize, const void *data) {
+    if (sv_sdl_is_resigning_active())
+        sv_sdl_wait_until_active();
     if (internalformat == GL_DESKTOP_COMPRESSED_RGB_S3TC_DXT1 ||
         internalformat == GL_DESKTOP_COMPRESSED_RGBA_S3TC_DXT1 ||
         internalformat == GL_DESKTOP_COMPRESSED_RGBA_S3TC_DXT3 ||
@@ -712,6 +763,8 @@ static void sv_glCompressedTexImage2D(GLenum target, GLint level, GLenum interna
 static void sv_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                                          GLsizei width, GLsizei height, GLenum format,
                                          GLsizei imageSize, const void *data) {
+    if (sv_sdl_is_resigning_active())
+        sv_sdl_wait_until_active();
     if (format == GL_DESKTOP_COMPRESSED_RGB_S3TC_DXT1 ||
         format == GL_DESKTOP_COMPRESSED_RGBA_S3TC_DXT1 ||
         format == GL_DESKTOP_COMPRESSED_RGBA_S3TC_DXT3 ||
@@ -738,6 +791,8 @@ static void sv_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffs
 // Emulate desktop glGetTexImage via a temporary FBO + glReadPixels on OpenGL ES 3.0.
 // Essential for Stardew Valley, SMAPI IRawTextureData, Content Patcher, and SpaceCore!
 static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void *pixels) {
+    if (sv_sdl_is_resigning_active())
+        sv_sdl_wait_until_active();
     if (!pixels || target != GL_TEXTURE_2D)
         return;
     GLuint texId = (g_active_tex_unit >= 0 && g_active_tex_unit < 32) ? g_bound_tex_2d[g_active_tex_unit] : 0;

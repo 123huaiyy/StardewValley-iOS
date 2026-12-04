@@ -12,6 +12,18 @@ private final class SVLandscapeHostingController<Content: View>: UIHostingContro
 /// Passthrough UIView that routes touches inside registered SwiftUI HUD hit-rects to SwiftUI
 /// and lets every other touch fall cleanly through to SDL2's EAGL view (reliable across all iOS versions).
 final class SVPassthroughView: UIView {
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        for sub in subviews {
+            if sub.frame != bounds {
+                sub.frame = bounds
+            }
+        }
+        if let win = superview as? UIWindow, win.subviews.last !== self {
+            win.bringSubviewToFront(self)
+        }
+    }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let winPt = convert(point, to: nil)
         guard SVOverlayHost.shared.isPointInHud(winPt) else {
@@ -205,11 +217,22 @@ final class SVOverlayHost {
 
     func notifyGameLoopStarted() {
         gameLoopStarted = true
+        if Thread.isMainThread {
+            ensureOverlayOnTop(in: nil)
+            DispatchQueue.main.async {
+                self.ensureOverlayOnTop(in: nil)
+            }
+        } else {
+            DispatchQueue.main.async {
+                self.ensureOverlayOnTop(in: nil)
+            }
+        }
     }
 
     func pumpRunLoopDuringLoading(force: Bool = false) {
         guard Thread.isMainThread, !gameLoopStarted, !isPumpingRunLoop else { return }
         guard overlayContainer != nil else { return }
+        ensureOverlayOnTop(in: nil)
         let now = CACurrentMediaTime()
         if !force && (now - lastPumpUptime) < 0.13 {
             return
@@ -233,8 +256,47 @@ final class SVOverlayHost {
         return false
     }
 
+    func ensureOverlayOnTop(in window: UIWindow?) {
+        let doRaise = {
+            let targetWin = window ?? self.hostWindow
+            guard let win = targetWin, let container = self.overlayContainer else { return }
+            self.hostWindow = win
+            if container.superview !== win {
+                container.removeFromSuperview()
+                win.addSubview(container)
+            }
+            if container.frame != win.bounds {
+                container.frame = win.bounds
+                self.hostingController?.view.frame = container.bounds
+            }
+            container.isHidden = false
+            container.alpha = 1.0
+            container.layer.zPosition = 10000
+            if win.subviews.last !== container {
+                win.bringSubviewToFront(container)
+            }
+        }
+        if Thread.isMainThread {
+            doRaise()
+        } else {
+            DispatchQueue.main.async(execute: doRaise)
+        }
+    }
+
     func attach(to window: UIWindow) {
         let doAttach = {
+            if let existing = self.overlayContainer, self.hostWindow === window {
+                if existing.superview !== window {
+                    window.addSubview(existing)
+                }
+                existing.frame = window.bounds
+                self.hostingController?.view.frame = existing.bounds
+                existing.isHidden = false
+                existing.layer.zPosition = 10000
+                window.bringSubviewToFront(existing)
+                return
+            }
+
             self.hostWindow = window
             self.overlayContainer?.removeFromSuperview()
             self.hudHitRects.removeAll()
@@ -243,6 +305,7 @@ final class SVOverlayHost {
             container.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             container.backgroundColor = .clear
             container.isMultipleTouchEnabled = true
+            container.layer.zPosition = 10000
 
             let rootView = SVRootOverlayView(state: SVOverlayState.shared)
             let hc = UIHostingController(rootView: rootView)
@@ -256,10 +319,17 @@ final class SVOverlayHost {
 
             self.overlayContainer = container
             self.hostingController = hc
+
+            let b = window.bounds
+            let msg = "SVOverlayHost: attached to window (\(Int(b.width))x\(Int(b.height)), subviews=\(window.subviews.count))"
+            msg.withCString { sv_bridge_log_line($0) }
         }
         if Thread.isMainThread {
             doAttach()
-            pumpRunLoopDuringLoading(force: true)
+            // Also re-raise asynchronously after SDL finishes attaching SDL_uikitopenglview to the UIWindow.
+            DispatchQueue.main.async {
+                self.ensureOverlayOnTop(in: window)
+            }
         } else {
             DispatchQueue.main.async(execute: doAttach)
         }
@@ -323,6 +393,12 @@ public func sv_overlay_attach_to_window(_ ptr: UnsafeMutableRawPointer?) {
     guard let ptr else { return }
     let window = Unmanaged<UIWindow>.fromOpaque(ptr).takeUnretainedValue()
     SVOverlayHost.shared.attach(to: window)
+}
+
+@_cdecl("sv_overlay_bring_to_front")
+public func sv_overlay_bring_to_front(_ ptr: UnsafeMutableRawPointer?) {
+    let window = ptr.map { Unmanaged<UIWindow>.fromOpaque($0).takeUnretainedValue() }
+    SVOverlayHost.shared.ensureOverlayOnTop(in: window)
 }
 
 @_cdecl("sv_overlay_open_mod_manager")

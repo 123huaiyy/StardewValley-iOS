@@ -32,6 +32,7 @@ void sv_touch_set_auto_attack(int enabled);
 // Screen / lifecycle state.
 void sv_sdl_notify_app_resign_active(int resigning);
 int sv_sdl_is_resigning_active(void);
+void sv_sdl_wait_until_active(void);
 
 #ifdef __cplusplus
 }

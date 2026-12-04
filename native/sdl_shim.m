@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <OpenGLES/ES3/gl.h>
 
 #include "sdl_shim.h"
 #include "gl_shim.h"
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 extern void sv_blog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -276,8 +278,75 @@ int sv_touch_get_control_mode(void) { return g_control_mode; }
 void sv_touch_set_control_mode(int mode) { g_control_mode = mode; }
 int sv_touch_get_auto_attack(void) { return g_auto_attack; }
 void sv_touch_set_auto_attack(int enabled) { g_auto_attack = enabled ? 1 : 0; }
-void sv_sdl_notify_app_resign_active(int resigning) { g_resigning_active = resigning ? 1 : 0; }
+static void bring_overlay_to_front_for_window(SDL_Window *window) {
+    SDL_Window *w = window ? window : g_main_window;
+    if (!w) {
+        sv_overlay_bring_to_front(NULL);
+        return;
+    }
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (SDL_GetWindowWMInfo(w, &wm) && wm.subsystem == SDL_SYSWM_UIKIT && wm.info.uikit.window) {
+        sv_overlay_bring_to_front((__bridge void *)wm.info.uikit.window);
+    } else {
+        sv_overlay_bring_to_front(NULL);
+    }
+}
+
+void sv_sdl_notify_app_resign_active(int resigning) {
+    if (resigning) {
+        g_resigning_active = 1;
+        // Drain any pending OpenGL ES work immediately on the main thread while GPU access is still allowed.
+        if (pthread_main_np() && SDL_GL_GetCurrentContext() != NULL) {
+            glFinish();
+        }
+    } else {
+        g_resigning_active = 0;
+        if (pthread_main_np()) {
+            [UIApplication sharedApplication].idleTimerDisabled = YES;
+            bring_overlay_to_front_for_window(g_main_window);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [UIApplication sharedApplication].idleTimerDisabled = YES;
+                bring_overlay_to_front_for_window(g_main_window);
+            });
+        }
+    }
+}
+
 int sv_sdl_is_resigning_active(void) { return g_resigning_active; }
+
+void sv_sdl_wait_until_active(void) {
+    if (!g_resigning_active)
+        return;
+    if (pthread_main_np()) {
+        if (SDL_GL_GetCurrentContext() != NULL) {
+            glFinish();
+        }
+        sv_blog("pausing GL/game loop while app is inactive or in background");
+        int steady_active_ticks = 0;
+        while (g_resigning_active) {
+            @autoreleasepool {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+                if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+                    if (++steady_active_ticks >= 8) {
+                        g_resigning_active = 0;
+                        break;
+                    }
+                } else {
+                    steady_active_ticks = 0;
+                }
+            }
+        }
+        sv_blog("resuming GL/game loop after returning to foreground");
+        [UIApplication sharedApplication].idleTimerDisabled = YES;
+        bring_overlay_to_front_for_window(g_main_window);
+    } else {
+        while (g_resigning_active) {
+            usleep(50000);
+        }
+    }
+}
 
 // ---- Finger Gesture -> Mouse / Pinch / Tap Translation ----------------------
 
@@ -408,6 +477,7 @@ static void handle_finger_event(const SDL_Event *ev) {
 static int sv_SDL_Init(Uint32 flags) {
     // Seed real iOS native screen pixel dimensions immediately so GraphicsAdapter sees true landscape size before CreateWindow.
     @autoreleasepool {
+        [UIApplication sharedApplication].idleTimerDisabled = YES;
         CGRect nb = [UIScreen mainScreen].nativeBounds;
         int sw = (int)llround(nb.size.width);
         int sh = (int)llround(nb.size.height);
@@ -527,6 +597,13 @@ static SDL_GLContext sv_SDL_GL_CreateContext(SDL_Window *window) {
         if (SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_UIKIT) {
             sv_gl_set_default_fbo(wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer);
             refresh_drawable_size(window);
+            // CRITICAL: SDL_GL_CreateContext attaches SDL_uikitopenglview as rootViewController.view
+            // on TOP of existing UIWindow subviews. Re-attach / raise the SwiftUI HUD overlay NOW
+            // so virtual controls & floating gear stay visually and interactively above the GL view!
+            if (wm.info.uikit.window) {
+                sv_overlay_attach_to_window((__bridge void *)wm.info.uikit.window);
+                sv_overlay_bring_to_front((__bridge void *)wm.info.uikit.window);
+            }
             sv_blog("sv_SDL_GL_CreateContext -> %p (default_fbo=%u, resolve_fbo=%u, drawable=%dx%d)",
                     (void *)ctx, wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer, g_drawable_w, g_drawable_h);
         } else {
@@ -535,6 +612,14 @@ static SDL_GLContext sv_SDL_GL_CreateContext(SDL_Window *window) {
         }
     }
     return ctx;
+}
+
+static void sv_SDL_GL_SwapWindow(SDL_Window *window) {
+    if (g_resigning_active) {
+        sv_sdl_wait_until_active();
+        return;
+    }
+    SDL_GL_SwapWindow(window);
 }
 
 static void *sv_SDL_GL_GetProcAddress(const char *proc) {
@@ -656,20 +741,26 @@ static int sv_SDL_PollEvent(SDL_Event *event) {
 
             case SDL_WINDOWEVENT:
                 if (event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
-                    event->window.event == SDL_WINDOWEVENT_RESIZED) {
+                    event->window.event == SDL_WINDOWEVENT_RESIZED ||
+                    event->window.event == SDL_WINDOWEVENT_SHOWN) {
                     refresh_drawable_size(g_main_window);
-                    event->window.data1 = g_drawable_w;
-                    event->window.data2 = g_drawable_h;
+                    bring_overlay_to_front_for_window(g_main_window);
+                    if (event->window.event != SDL_WINDOWEVENT_SHOWN) {
+                        event->window.data1 = g_drawable_w;
+                        event->window.data2 = g_drawable_h;
+                    }
                 }
                 return 1;
 
             case SDL_APP_WILLENTERBACKGROUND:
-                g_resigning_active = 1;
+                if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+                    sv_sdl_notify_app_resign_active(1);
+                }
                 sv_blog("SDL_APP_WILLENTERBACKGROUND");
                 return 1;
 
             case SDL_APP_DIDENTERFOREGROUND:
-                g_resigning_active = 0;
+                sv_sdl_notify_app_resign_active(0);
                 sv_blog("SDL_APP_DIDENTERFOREGROUND");
                 return 1;
 
@@ -688,7 +779,16 @@ static int sv_SDL_PollEvent(SDL_Event *event) {
         }
     }
 
-    return synth_pop(event);
+    if (synth_pop(event))
+        return 1;
+
+    // Never return into MonoGame's Game.Draw() while app is inactive/in background;
+    // executing OpenGL ES commands in background causes an immediate iOS SIGKILL.
+    if (g_resigning_active) {
+        sv_sdl_wait_until_active();
+    }
+
+    return 0;
 }
 
 typedef struct {
@@ -701,6 +801,7 @@ static const SdlShimEntry g_sdl_shims[] = {
     { "SDL_GL_CreateContext", (void *)sv_SDL_GL_CreateContext },
     { "SDL_GL_GetProcAddress", (void *)sv_SDL_GL_GetProcAddress },
     { "SDL_GL_SetAttribute", (void *)sv_SDL_GL_SetAttribute },
+    { "SDL_GL_SwapWindow", (void *)sv_SDL_GL_SwapWindow },
     { "SDL_GetCurrentDisplayMode", (void *)sv_SDL_GetCurrentDisplayMode },
     { "SDL_GetDisplayBounds", (void *)sv_SDL_GetDisplayBounds },
     { "SDL_GetDisplayMode", (void *)sv_SDL_GetDisplayMode },
