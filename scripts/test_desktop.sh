@@ -17,7 +17,7 @@ cc -O2 -Wall -DSVMONO_GL_SHIM_TEST -I"$ROOT/native" \
 /tmp/test_gl_shim
 echo "::endgroup::"
 
-echo "::group::2a. SVMono.Tests on patched desktop Mono 9.0.22 NATIVE ARM64 JIT"
+echo "::group::2a. SVMono.Tests on patched desktop Mono 9.0.22 STRICT DUAL-MAPPED RX/RW ARM64 JIT"
 APP="$ROOT/work/svmono-tests"
 rm -rf "$APP"
 dotnet publish "$ROOT/managed/SVMono.Tests/SVMono.Tests.csproj" -c Release -r osx-arm64 --self-contained \
@@ -26,9 +26,13 @@ cp -f "$MONO_OSX/libcoreclr.dylib" "$APP/libcoreclr.dylib"
 cp -f "$MONO_OSX/System.Private.CoreLib.dll" "$APP/System.Private.CoreLib.dll"
 cp -f "$HARMONY_OUT/0Harmony.dll" "$HARMONY_OUT/StS2Mono.Harmony.dll" "$APP/"
 
+SVMONO_TEST_DUALMAP_JIT=1 "$APP/SVMono.Tests"
+echo "::endgroup::"
+
+echo "::group::2b. SVMono.Tests on patched desktop Mono 9.0.22 STANDARD ARM64 JIT"
 "$APP/SVMono.Tests"
 echo "::endgroup::"
 
-echo "::group::2b. SVMono.Tests on patched desktop Mono 9.0.22 INTERPRETER fallback"
+echo "::group::2c. SVMono.Tests on patched desktop Mono 9.0.22 INTERPRETER fallback"
 MONO_ENV_OPTIONS="--interpreter" MONO_INTERPRETER_OPTIONS="-inline" "$APP/SVMono.Tests"
 echo "::endgroup::"

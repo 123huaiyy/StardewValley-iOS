@@ -157,8 +157,9 @@ ${T}}
 
 ${T}if (!to_addr) {
 ${T}${T}if (found >= 0) {
+${T}${T}${T}guint8 *from_rw = (guint8 *)mono_codeman_to_rw (from_addr);
 ${T}${T}${T}mono_codeman_enable_write ();
-${T}${T}${T}memcpy (from_addr, sv_jit_backups [found].orig, 16);
+${T}${T}${T}memcpy (from_rw, sv_jit_backups [found].orig, 16);
 ${T}${T}${T}mono_codeman_disable_write ();
 ${T}${T}${T}mono_arch_flush_icache (from_addr, 16);
 ${T}${T}}
@@ -183,7 +184,7 @@ ${T}${T}}
 ${T}}
 
 ${T}/* Emit 16-byte ARM64 absolute jump: ldr x16, #8; br x16; .quad to_addr */
-${T}guint32 *ins = (guint32 *)from_addr;
+${T}guint32 *ins = (guint32 *)mono_codeman_to_rw (from_addr);
 ${T}guint64 target64 = (guint64)(uintptr_t)to_addr;
 ${T}mono_codeman_enable_write ();
 ${T}memcpy (&ins [2], &target64, sizeof (target64));
@@ -951,5 +952,815 @@ ${T}if (cfg->inline_depth > 10)
     @(
         "${T}${T}${T}if (!dont_verify && !cfg->skip_visibility && !mono_method_can_access_method (method, cmethod))`n${T}${T}${T}${T}emit_method_access_failure (cfg, method, cil_method);",
         "${T}${T}${T}if (cfg->compile_aot && !dont_verify && !cfg->skip_visibility && !mono_method_can_access_method (method, cmethod))`n${T}${T}${T}${T}emit_method_access_failure (cfg, method, cil_method);"
+    )
+)
+
+# SVMono: Dual-Mapped W^X / iOS 26 TXM ARM64 JIT Arena support.
+# Keeps executable pages permanently RX and routes all JIT emission, patching,
+# jump-tables, thunks, and Harmony detours through a vm_remap RW alias.
+# Also supports SVMONO_TEST_DUALMAP_JIT=1 on Apple Silicon macOS for hardware-enforced CI testing.
+
+Edit-Source "src/mono/mono/utils/mono-codeman.h" @(
+    ,@(
+        "void mono_codeman_enable_write (void);`nvoid mono_codeman_disable_write (void);",
+        @"
+void mono_codeman_enable_write (void);
+void mono_codeman_disable_write (void);
+
+/* SVMono: Dual-mapped RX/RW JIT arena for iOS W^X & iOS 26 TXM. */
+MONO_API void mono_sv_set_jit_arena (void *rx_base, void *rw_base, gsize size);
+void *mono_codeman_to_rw (void *p);
+void *mono_codeman_to_rx (void *p);
+gboolean mono_codeman_is_dual_mapped (void);
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    )
+)
+
+Edit-Source "src/mono/mono/utils/mono-codeman.c" @(
+    @(
+        "#include <mono/utils/mono-os-mutex.h>`n#include <mono/utils/mono-tls.h>",
+        @"
+#include <mono/utils/mono-os-mutex.h>
+#include <mono/utils/mono-tls.h>
+#if defined(__APPLE__)
+#include <stdio.h>
+#include <mach/mach.h>
+#include <sys/mman.h>
+#endif
+
+typedef struct _SvArenaFreeBlock {
+${T}guint8 *rx_ptr;
+${T}guint32 size;
+${T}struct _SvArenaFreeBlock *next;
+} SvArenaFreeBlock;
+
+static guint8 *sv_jit_rx_base = NULL;
+static guint8 *sv_jit_rw_base = NULL;
+static gsize sv_jit_arena_size = 0;
+static gsize sv_jit_arena_pos = 0;
+static mono_mutex_t sv_arena_mutex;
+static gboolean sv_arena_mutex_inited = FALSE;
+static SvArenaFreeBlock *sv_arena_free_list = NULL;
+
+void
+mono_sv_set_jit_arena (void *rx_base, void *rw_base, gsize size)
+{
+${T}sv_jit_rx_base = (guint8 *)rx_base;
+${T}sv_jit_rw_base = (guint8 *)rw_base;
+${T}sv_jit_arena_size = size;
+${T}sv_jit_arena_pos = 0;
+}
+
+gboolean
+mono_codeman_is_dual_mapped (void)
+{
+${T}return sv_jit_rx_base != NULL && sv_jit_rw_base != NULL && sv_jit_rw_base != sv_jit_rx_base;
+}
+
+void *
+mono_codeman_to_rw (void *p)
+{
+${T}if (sv_jit_rx_base && sv_jit_rw_base && sv_jit_rw_base != sv_jit_rx_base && p) {
+${T}${T}uintptr_t addr = (uintptr_t)p;
+${T}${T}uintptr_t base = (uintptr_t)sv_jit_rx_base;
+${T}${T}if (addr >= base && addr < base + sv_jit_arena_size)
+${T}${T}${T}return (void *)((uintptr_t)sv_jit_rw_base + (addr - base));
+${T}}
+${T}return p;
+}
+
+void *
+mono_codeman_to_rx (void *p)
+{
+${T}if (sv_jit_rx_base && sv_jit_rw_base && sv_jit_rw_base != sv_jit_rx_base && p) {
+${T}${T}uintptr_t addr = (uintptr_t)p;
+${T}${T}uintptr_t base = (uintptr_t)sv_jit_rw_base;
+${T}${T}if (addr >= base && addr < base + sv_jit_arena_size)
+${T}${T}${T}return (void *)((uintptr_t)sv_jit_rx_base + (addr - base));
+${T}}
+${T}return p;
+}
+
+static void *
+sv_arena_alloc (guint32 size)
+{
+${T}if (!sv_arena_mutex_inited) {
+${T}${T}mono_os_mutex_init_recursive (&sv_arena_mutex);
+${T}${T}sv_arena_mutex_inited = TRUE;
+${T}}
+${T}guint32 alloc_sz = (size + 15u) & ~15u;
+${T}if (alloc_sz < 16u)
+${T}${T}alloc_sz = 16u;
+
+${T}mono_os_mutex_lock (&sv_arena_mutex);
+
+${T}/* Reuse exact or splittable free block (important for Harmony DynamicMethod churn). */
+${T}SvArenaFreeBlock **prev = &sv_arena_free_list;
+${T}for (SvArenaFreeBlock *blk = sv_arena_free_list; blk; prev = &blk->next, blk = blk->next) {
+${T}${T}if (blk->size == alloc_sz || (blk->size >= alloc_sz + 32u && blk->size <= alloc_sz + 4096u)) {
+${T}${T}${T}guint8 *rx = blk->rx_ptr;
+${T}${T}${T}if (blk->size > alloc_sz) {
+${T}${T}${T}${T}blk->rx_ptr += alloc_sz;
+${T}${T}${T}${T}blk->size -= alloc_sz;
+${T}${T}${T}} else {
+${T}${T}${T}${T}*prev = blk->next;
+${T}${T}${T}${T}g_free (blk);
+${T}${T}${T}}
+${T}${T}${T}mono_os_mutex_unlock (&sv_arena_mutex);
+${T}${T}${T}memset (mono_codeman_to_rw (rx), 0, alloc_sz);
+${T}${T}${T}return rx;
+${T}${T}}
+${T}}
+
+${T}gsize pos = (sv_jit_arena_pos + 15u) & ~(gsize)15u;
+${T}if (pos + alloc_sz > sv_jit_arena_size) {
+${T}${T}prev = &sv_arena_free_list;
+${T}${T}for (SvArenaFreeBlock *blk = sv_arena_free_list; blk; prev = &blk->next, blk = blk->next) {
+${T}${T}${T}if (blk->size >= alloc_sz) {
+${T}${T}${T}${T}guint8 *rx = blk->rx_ptr;
+${T}${T}${T}${T}if (blk->size - alloc_sz >= 32u) {
+${T}${T}${T}${T}${T}blk->rx_ptr += alloc_sz;
+${T}${T}${T}${T}${T}blk->size -= alloc_sz;
+${T}${T}${T}${T}} else {
+${T}${T}${T}${T}${T}*prev = blk->next;
+${T}${T}${T}${T}${T}g_free (blk);
+${T}${T}${T}${T}}
+${T}${T}${T}${T}mono_os_mutex_unlock (&sv_arena_mutex);
+${T}${T}${T}${T}memset (mono_codeman_to_rw (rx), 0, alloc_sz);
+${T}${T}${T}${T}return rx;
+${T}${T}${T}}
+${T}${T}}
+${T}${T}mono_os_mutex_unlock (&sv_arena_mutex);
+${T}${T}return NULL;
+${T}}
+${T}guint8 *rx = sv_jit_rx_base + pos;
+${T}sv_jit_arena_pos = pos + alloc_sz;
+${T}mono_os_mutex_unlock (&sv_arena_mutex);
+${T}return rx;
+}
+
+static void
+sv_arena_free (void *rx_ptr, guint32 size)
+{
+${T}if (!rx_ptr || !sv_jit_rx_base)
+${T}${T}return;
+${T}uintptr_t addr = (uintptr_t)rx_ptr;
+${T}uintptr_t base = (uintptr_t)sv_jit_rx_base;
+${T}if (addr < base || addr >= base + sv_jit_arena_size)
+${T}${T}return;
+${T}guint32 alloc_sz = (size + 15u) & ~15u;
+${T}if (alloc_sz < 16u)
+${T}${T}alloc_sz = 16u;
+${T}SvArenaFreeBlock *blk = (SvArenaFreeBlock *)g_malloc (sizeof (SvArenaFreeBlock));
+${T}if (!blk)
+${T}${T}return;
+${T}blk->rx_ptr = (guint8 *)rx_ptr;
+${T}blk->size = alloc_sz;
+${T}if (!sv_arena_mutex_inited) {
+${T}${T}mono_os_mutex_init_recursive (&sv_arena_mutex);
+${T}${T}sv_arena_mutex_inited = TRUE;
+${T}}
+${T}mono_os_mutex_lock (&sv_arena_mutex);
+${T}blk->next = sv_arena_free_list;
+${T}sv_arena_free_list = blk;
+${T}mono_os_mutex_unlock (&sv_arena_mutex);
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "${T}${T}mono_codeman_enable_write ();`n${T}${T}memset (ptr, 0, size);`n${T}${T}mono_codeman_disable_write ();",
+        "${T}${T}mono_codeman_enable_write ();`n${T}${T}memset (mono_codeman_to_rw (ptr), 0, size);`n${T}${T}mono_codeman_disable_write ();"
+    ),
+    @(
+        "${T}mono_codeman_set_code_no_exec (no_exec);`n}",
+        @"
+${T}mono_codeman_set_code_no_exec (no_exec);
+${T}if (!sv_arena_mutex_inited) {
+${T}${T}mono_os_mutex_init_recursive (&sv_arena_mutex);
+${T}${T}sv_arena_mutex_inited = TRUE;
+${T}}
+#if defined(__APPLE__) && defined(__aarch64__)
+${T}if (!no_exec && !sv_jit_rx_base) {
+${T}${T}const char *dm_env = getenv ("SVMONO_TEST_DUALMAP_JIT");
+${T}${T}if (dm_env && dm_env [0] == '1') {
+${T}${T}${T}gsize arena_sz = 64u * 1024u * 1024u;
+${T}${T}${T}vm_address_t rx_a = 0, rw_a = 0;
+${T}${T}${T}vm_prot_t cur_p = 0, max_p = 0;
+${T}${T}${T}kern_return_t kr = vm_allocate (mach_task_self (), &rx_a, (vm_size_t)arena_sz, VM_FLAGS_ANYWHERE);
+${T}${T}${T}if (kr == KERN_SUCCESS)
+${T}${T}${T}${T}kr = vm_remap (mach_task_self (), &rw_a, (vm_size_t)arena_sz, 0, VM_FLAGS_ANYWHERE,
+${T}${T}${T}${T}               mach_task_self (), rx_a, FALSE, &cur_p, &max_p, VM_INHERIT_NONE);
+${T}${T}${T}if (kr == KERN_SUCCESS)
+${T}${T}${T}${T}kr = vm_protect (mach_task_self (), rw_a, (vm_size_t)arena_sz, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+${T}${T}${T}if (kr == KERN_SUCCESS)
+${T}${T}${T}${T}kr = vm_protect (mach_task_self (), rx_a, (vm_size_t)arena_sz, TRUE, VM_PROT_READ | VM_PROT_EXECUTE);
+${T}${T}${T}if (kr == KERN_SUCCESS) {
+${T}${T}${T}${T}mono_sv_set_jit_arena ((void *)rx_a, (void *)rw_a, arena_sz);
+${T}${T}${T}${T}fprintf (stderr, "[SVMono] Strict Dual-Mapped RX/RW JIT arena active (rx=%p rw=%p size=%llu MB)\n",
+${T}${T}${T}${T}         (void *)rx_a, (void *)rw_a, (unsigned long long)(arena_sz >> 20));
+${T}${T}${T}} else {
+${T}${T}${T}${T}fprintf (stderr, "[SVMono] FATAL: SVMONO_TEST_DUALMAP_JIT setup failed (kr=%d)\n", (int)kr);
+${T}${T}${T}${T}abort ();
+${T}${T}${T}}
+${T}${T}}
+${T}}
+#endif
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "#ifdef FORCE_MALLOC`n${T}return CODE_FLAG_MALLOC;`n#else`n${T}return cman->dynamic ? CODE_FLAG_MALLOC : CODE_FLAG_MMAP;`n#endif",
+        @"
+${T}if (sv_jit_rx_base && !cman->no_exec)
+${T}${T}return CODE_FLAG_MMAP;
+#ifdef FORCE_MALLOC
+${T}return CODE_FLAG_MALLOC;
+#else
+${T}return cman->dynamic ? CODE_FLAG_MALLOC : CODE_FLAG_MMAP;
+#endif
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "${T}${T}if (flags == CODE_FLAG_MMAP) {`n${T}${T}${T}codechunk_vfree (dead->data, dead->size);`n${T}${T}${T}/* valgrind_unregister(dead->data); */`n${T}${T}} else if (flags == CODE_FLAG_MALLOC) {`n${T}${T}${T}mono_codeman_free (dead->data);`n${T}${T}}",
+        @"
+${T}${T}if (sv_jit_rx_base && !cman->no_exec) {
+${T}${T}${T}sv_arena_free (dead->data, dead->size);
+${T}${T}} else if (flags == CODE_FLAG_MMAP) {
+${T}${T}${T}codechunk_vfree (dead->data, dead->size);
+${T}${T}${T}/* valgrind_unregister(dead->data); */
+${T}${T}} else if (flags == CODE_FLAG_MALLOC) {
+${T}${T}${T}mono_codeman_free (dead->data);
+${T}${T}}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "${T}for (chunk = cman->current; chunk; chunk = chunk->next)`n${T}${T}memset (chunk->data, fill_value, chunk->size);`n${T}for (chunk = cman->full; chunk; chunk = chunk->next)`n${T}${T}memset (chunk->data, fill_value, chunk->size);",
+        "${T}for (chunk = cman->current; chunk; chunk = chunk->next)`n${T}${T}memset (mono_codeman_to_rw (chunk->data), fill_value, chunk->size);`n${T}for (chunk = cman->full; chunk; chunk = chunk->next)`n${T}${T}memset (mono_codeman_to_rw (chunk->data), fill_value, chunk->size);"
+    ),
+    @(
+        "${T}if (flags == CODE_FLAG_MALLOC) {`n${T}${T}ptr = mono_codeman_malloc (chunk_size + MIN_ALIGN - 1);`n${T}${T}if (!ptr)`n${T}${T}${T}return NULL;`n${T}} else {`n${T}${T}/* Try to allocate code chunks next to each other to help the VM */`n${T}${T}ptr = NULL;`n${T}${T}if (last)`n${T}${T}${T}ptr = codechunk_valloc ((guint8*)last->data + last->size, chunk_size, no_exec);`n${T}${T}if (!ptr)`n${T}${T}${T}ptr = codechunk_valloc (NULL, chunk_size, no_exec);`n${T}${T}if (!ptr)`n${T}${T}${T}return NULL;`n${T}}",
+        @"
+${T}if (sv_jit_rx_base && !no_exec) {
+${T}${T}ptr = sv_arena_alloc ((guint32)chunk_size);
+${T}${T}if (!ptr)
+${T}${T}${T}return NULL;
+${T}} else if (flags == CODE_FLAG_MALLOC) {
+${T}${T}ptr = mono_codeman_malloc (chunk_size + MIN_ALIGN - 1);
+${T}${T}if (!ptr)
+${T}${T}${T}return NULL;
+${T}} else {
+${T}${T}/* Try to allocate code chunks next to each other to help the VM */
+${T}${T}ptr = NULL;
+${T}${T}if (last)
+${T}${T}${T}ptr = codechunk_valloc ((guint8*)last->data + last->size, chunk_size, no_exec);
+${T}${T}if (!ptr)
+${T}${T}${T}ptr = codechunk_valloc (NULL, chunk_size, no_exec);
+${T}${T}if (!ptr)
+${T}${T}${T}return NULL;
+${T}}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "${T}if (!chunk) {`n${T}${T}if (flags == CODE_FLAG_MALLOC)`n${T}${T}${T}mono_codeman_free (ptr);`n${T}${T}else`n${T}${T}${T}mono_vfree (ptr, chunk_size, MONO_MEM_ACCOUNT_CODE);`n${T}${T}return NULL;`n${T}}",
+        @"
+${T}if (!chunk) {
+${T}${T}if (sv_jit_rx_base && !no_exec)
+${T}${T}${T}sv_arena_free (ptr, (guint32)chunk_size);
+${T}${T}else if (flags == CODE_FLAG_MALLOC)
+${T}${T}${T}mono_codeman_free (ptr);
+${T}${T}else
+${T}${T}${T}mono_vfree (ptr, chunk_size, MONO_MEM_ACCOUNT_CODE);
+${T}${T}return NULL;
+${T}}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "void`nmono_codeman_enable_write (void)`n{`n${T}if (codeman_no_exec)`n${T}${T}return;",
+        "void`nmono_codeman_enable_write (void)`n{`n${T}if (codeman_no_exec || mono_codeman_is_dual_mapped ())`n${T}${T}return;"
+    ),
+    @(
+        "void`nmono_codeman_disable_write (void)`n{`n${T}if (codeman_no_exec)`n${T}${T}return;",
+        "void`nmono_codeman_disable_write (void)`n{`n${T}if (codeman_no_exec || mono_codeman_is_dual_mapped ())`n${T}${T}return;"
+    )
+)
+
+Edit-Source "src/mono/mono/mini/mini.c" @(
+    @(
+        "${T}${T}${T}for (i = 0; i < patch_info->data.table->table_size; i++) {`n${T}${T}${T}${T}/* Might be NULL if the switch is eliminated */`n${T}${T}${T}${T}if (patch_info->data.table->table [i]) {`n${T}${T}${T}${T}${T}g_assert (patch_info->data.table->table [i]->native_offset);`n${T}${T}${T}${T}${T}table [i] = GINT_TO_POINTER (patch_info->data.table->table [i]->native_offset);`n${T}${T}${T}${T}} else {`n${T}${T}${T}${T}${T}table [i] = NULL;`n${T}${T}${T}${T}}`n${T}${T}${T}}",
+        @"
+${T}${T}${T}gpointer *table_rw = (gpointer *)mono_codeman_to_rw (table);
+${T}${T}${T}for (i = 0; i < patch_info->data.table->table_size; i++) {
+${T}${T}${T}${T}/* Might be NULL if the switch is eliminated */
+${T}${T}${T}${T}if (patch_info->data.table->table [i]) {
+${T}${T}${T}${T}${T}g_assert (patch_info->data.table->table [i]->native_offset);
+${T}${T}${T}${T}${T}table_rw [i] = GINT_TO_POINTER (patch_info->data.table->table [i]->native_offset);
+${T}${T}${T}${T}} else {
+${T}${T}${T}${T}${T}table_rw [i] = NULL;
+${T}${T}${T}${T}}
+${T}${T}${T}}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "${T}if (cfg->thunk_area) {`n${T}${T}cfg->thunks_offset = cfg->code_size + unwindlen;`n${T}${T}cfg->thunks = code + cfg->thunks_offset;`n${T}${T}memset (cfg->thunks, 0, cfg->thunk_area);`n${T}}`n`n${T}g_assert (code);`n${T}memcpy (code, cfg->native_code, cfg->code_len);",
+        @"
+${T}if (cfg->thunk_area) {
+${T}${T}cfg->thunks_offset = cfg->code_size + unwindlen;
+${T}${T}cfg->thunks = code + cfg->thunks_offset;
+${T}${T}memset (mono_codeman_to_rw (cfg->thunks), 0, cfg->thunk_area);
+${T}}
+
+${T}g_assert (code);
+${T}memcpy (mono_codeman_to_rw (code), cfg->native_code, cfg->code_len);
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    )
+)
+
+Edit-Source "src/mono/mono/mini/mini-runtime.c" @(
+    ,@(
+        "${T}${T}mono_codeman_enable_write ();`n${T}${T}for (i = 0; i < patch_info->data.table->table_size; i++) {`n${T}${T}${T}jump_table [i] = code + GPOINTER_TO_INT (patch_info->data.table->table [i]);`n${T}${T}}`n${T}${T}mono_codeman_disable_write ();",
+        @"
+${T}${T}gpointer *jump_table_rw = (gpointer *)mono_codeman_to_rw (jump_table);
+${T}${T}mono_codeman_enable_write ();
+${T}${T}for (i = 0; i < patch_info->data.table->table_size; i++) {
+${T}${T}${T}jump_table_rw [i] = code + GPOINTER_TO_INT (patch_info->data.table->table [i]);
+${T}${T}}
+${T}${T}mono_codeman_disable_write ();
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    )
+)
+
+Edit-Source "src/mono/mono/mini/mini-arm64.c" @(
+    @(
+        @"
+static gpointer
+get_delegate_invoke_impl (gboolean has_target, gboolean param_count, guint32 *code_size)
+{
+${T}guint8 *code, *start;
+
+${T}MINI_BEGIN_CODEGEN ();
+
+${T}if (has_target) {
+${T}${T}int size = 16;
+${T}${T}start = code = mono_global_codeman_reserve (size);
+
+${T}${T}/* Replace the this argument with the target */
+${T}${T}arm_dmb (code, ARM_DMB_ISHLD);
+${T}${T}arm_ldrx (code, ARMREG_IP0, ARMREG_R0, MONO_STRUCT_OFFSET (MonoDelegate, method_ptr));
+${T}${T}arm_ldrx (code, ARMREG_R0, ARMREG_R0, MONO_STRUCT_OFFSET (MonoDelegate, target));
+${T}${T}code = mono_arm_emit_brx (code, ARMREG_IP0);
+
+${T}${T}g_assert ((code - start) <= size);
+${T}} else {
+${T}${T}int size, i;
+
+${T}${T}size = 8 + param_count * 4;
+${T}${T}start = code = mono_global_codeman_reserve (size);
+
+${T}${T}arm_ldrx (code, ARMREG_IP0, ARMREG_R0, MONO_STRUCT_OFFSET (MonoDelegate, method_ptr));
+${T}${T}/* slide down the arguments */
+${T}${T}for (i = 0; i < param_count; ++i)
+${T}${T}${T}arm_movx (code, i, i + 1);
+${T}${T}code = mono_arm_emit_brx (code, ARMREG_IP0);
+
+${T}${T}g_assert ((code - start) <= size);
+${T}}
+${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start), MONO_PROFILER_CODE_BUFFER_DELEGATE_INVOKE, NULL);
+
+${T}if (code_size)
+${T}${T}*code_size = GPTRDIFF_TO_UINT32 (code - start);
+
+${T}return MINI_ADDR_TO_FTNPTR (start);
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n"),
+        @"
+static gpointer
+get_delegate_invoke_impl (gboolean has_target, gboolean param_count, guint32 *code_size)
+{
+${T}guint8 *code, *start, *start_rw;
+
+${T}MINI_BEGIN_CODEGEN ();
+
+${T}if (has_target) {
+${T}${T}int size = 16;
+${T}${T}start = mono_global_codeman_reserve (size);
+${T}${T}start_rw = code = (guint8 *)mono_codeman_to_rw (start);
+
+${T}${T}/* Replace the this argument with the target */
+${T}${T}arm_dmb (code, ARM_DMB_ISHLD);
+${T}${T}arm_ldrx (code, ARMREG_IP0, ARMREG_R0, MONO_STRUCT_OFFSET (MonoDelegate, method_ptr));
+${T}${T}arm_ldrx (code, ARMREG_R0, ARMREG_R0, MONO_STRUCT_OFFSET (MonoDelegate, target));
+${T}${T}code = mono_arm_emit_brx (code, ARMREG_IP0);
+
+${T}${T}g_assert ((code - start_rw) <= size);
+${T}} else {
+${T}${T}int size, i;
+
+${T}${T}size = 8 + param_count * 4;
+${T}${T}start = mono_global_codeman_reserve (size);
+${T}${T}start_rw = code = (guint8 *)mono_codeman_to_rw (start);
+
+${T}${T}arm_ldrx (code, ARMREG_IP0, ARMREG_R0, MONO_STRUCT_OFFSET (MonoDelegate, method_ptr));
+${T}${T}/* slide down the arguments */
+${T}${T}for (i = 0; i < param_count; ++i)
+${T}${T}${T}arm_movx (code, i, i + 1);
+${T}${T}code = mono_arm_emit_brx (code, ARMREG_IP0);
+
+${T}${T}g_assert ((code - start_rw) <= size);
+${T}}
+${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start_rw), MONO_PROFILER_CODE_BUFFER_DELEGATE_INVOKE, NULL);
+
+${T}if (code_size)
+${T}${T}*code_size = GPTRDIFF_TO_UINT32 (code - start_rw);
+
+${T}return MINI_ADDR_TO_FTNPTR (start);
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        @"
+${T}MINI_BEGIN_CODEGEN ();
+
+${T}start = code = mono_global_codeman_reserve (size);
+
+${T}unwind_ops = mono_arch_get_cie_program ();
+
+${T}/* Replace the this argument with the target */
+${T}arm_ldrx (code, ARMREG_R0, ARMREG_R0, MONO_STRUCT_OFFSET (MonoDelegate, target));
+
+${T}if (load_imt_reg)
+${T}${T}// FIXME:
+${T}${T}g_assert_not_reached ();
+
+${T}/* Load this->vtable [offset] */
+${T}arm_ldrx (code, ARMREG_IP0, ARMREG_R0, MONO_STRUCT_OFFSET (MonoObject, vtable));
+${T}arm_ldrx (code, ARMREG_IP0, ARMREG_IP0, offset);
+
+${T}code = mono_arm_emit_brx (code, ARMREG_IP0);
+
+${T}g_assert ((code - start) <= size);
+
+${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start), MONO_PROFILER_CODE_BUFFER_DELEGATE_INVOKE, NULL);
+
+${T}tramp_name = mono_get_delegate_virtual_invoke_impl_name (load_imt_reg, offset);
+${T}*info = mono_tramp_info_create (tramp_name, start, GPTRDIFF_TO_UINT32 (code - start), NULL, unwind_ops);
+"@.Replace("`r`n", "`n").TrimEnd("`n"),
+        @"
+${T}MINI_BEGIN_CODEGEN ();
+
+${T}start = mono_global_codeman_reserve (size);
+${T}guint8 *start_rw = code = (guint8 *)mono_codeman_to_rw (start);
+
+${T}unwind_ops = mono_arch_get_cie_program ();
+
+${T}/* Replace the this argument with the target */
+${T}arm_ldrx (code, ARMREG_R0, ARMREG_R0, MONO_STRUCT_OFFSET (MonoDelegate, target));
+
+${T}if (load_imt_reg)
+${T}${T}// FIXME:
+${T}${T}g_assert_not_reached ();
+
+${T}/* Load this->vtable [offset] */
+${T}arm_ldrx (code, ARMREG_IP0, ARMREG_R0, MONO_STRUCT_OFFSET (MonoObject, vtable));
+${T}arm_ldrx (code, ARMREG_IP0, ARMREG_IP0, offset);
+
+${T}code = mono_arm_emit_brx (code, ARMREG_IP0);
+
+${T}g_assert ((code - start_rw) <= size);
+
+${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start_rw), MONO_PROFILER_CODE_BUFFER_DELEGATE_INVOKE, NULL);
+
+${T}tramp_name = mono_get_delegate_virtual_invoke_impl_name (load_imt_reg, offset);
+${T}*info = mono_tramp_info_create (tramp_name, start, GPTRDIFF_TO_UINT32 (code - start_rw), NULL, unwind_ops);
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        @"
+static guint8*
+emit_thunk (guint8 *code, gconstpointer target)
+{
+${T}guint8 *p = code;
+
+${T}arm_ldrx_lit (code, ARMREG_IP0, code + 8);
+${T}arm_brx (code, ARMREG_IP0);
+${T}*(guint64*)code = (guint64)target;
+${T}code += sizeof (guint64);
+
+${T}mono_arch_flush_icache (p, GPTRDIFF_TO_INT (code - p));
+${T}return code;
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n"),
+        @"
+static guint8*
+emit_thunk (guint8 *code, gconstpointer target)
+{
+${T}guint8 *p = code;
+${T}guint8 *w = (guint8 *)mono_codeman_to_rw (code);
+${T}guint8 *w_start = w;
+
+${T}arm_ldrx_lit (w, ARMREG_IP0, w + 8);
+${T}arm_brx (w, ARMREG_IP0);
+${T}*(guint64*)w = (guint64)target;
+${T}w += sizeof (guint64);
+
+${T}mono_arch_flush_icache (p, GPTRDIFF_TO_INT (w - w_start));
+${T}return p + (w - w_start);
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        @"
+static void
+arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
+{
+${T}switch (relocation) {
+${T}case MONO_R_ARM64_B:
+${T}${T}target = MINI_FTNPTR_TO_ADDR (target);
+${T}${T}if (arm_is_bl_disp (code, target)) {
+${T}${T}${T}arm_b (code, target);
+${T}${T}} else {
+${T}${T}${T}gpointer thunk;
+
+${T}${T}${T}thunk = create_thunk (cfg, code, target, relocation);
+${T}${T}${T}g_assert (arm_is_bl_disp (code, thunk));
+${T}${T}${T}arm_b (code, thunk);
+${T}${T}}
+${T}${T}break;
+${T}case MONO_R_ARM64_BCC: {
+${T}${T}int cond;
+
+${T}${T}cond = arm_get_bcc_cond (code);
+${T}${T}arm_bcc (code, cond, target);
+${T}${T}break;
+${T}}
+${T}case MONO_R_ARM64_CBZ:
+${T}${T}arm_set_cbz_target (code, target);
+${T}${T}break;
+${T}case MONO_R_ARM64_IMM: {
+${T}${T}guint64 imm = (guint64)target;
+${T}${T}int dreg;
+
+${T}${T}/* emit_imm64_template () */
+${T}${T}dreg = arm_get_movzx_rd (code);
+${T}${T}arm_movzx (code, dreg, imm & 0xffff, 0);
+${T}${T}arm_movkx (code, dreg, (imm >> 16) & 0xffff, 16);
+${T}${T}arm_movkx (code, dreg, (imm >> 32) & 0xffff, 32);
+${T}${T}arm_movkx (code, dreg, (imm >> 48) & 0xffff, 48);
+${T}${T}break;
+${T}}
+${T}case MONO_R_ARM64_BL:
+${T}${T}target = MINI_FTNPTR_TO_ADDR (target);
+${T}${T}if (arm_is_bl_disp (code, target)) {
+${T}${T}${T}arm_bl (code, target);
+${T}${T}} else {
+${T}${T}${T}gpointer thunk;
+
+${T}${T}${T}thunk = create_thunk (cfg, code, target, relocation);
+${T}${T}${T}g_assert (arm_is_bl_disp (code, thunk));
+${T}${T}${T}arm_bl (code, thunk);
+${T}${T}}
+${T}${T}break;
+${T}default:
+${T}${T}g_assert_not_reached ();
+${T}}
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n"),
+        @"
+static void
+arm_patch_full (MonoCompile *cfg, guint8 *code, guint8 *target, int relocation)
+{
+${T}guint8 *rx_code = (guint8 *)mono_codeman_to_rx (code);
+${T}guint8 *rw_code = (guint8 *)mono_codeman_to_rw (code);
+${T}guint8 *w = rw_code;
+
+${T}switch (relocation) {
+${T}case MONO_R_ARM64_B: {
+${T}${T}guint8 *rx_target = MINI_FTNPTR_TO_ADDR ((guint8 *)mono_codeman_to_rx (target));
+${T}${T}if (arm_is_bl_disp (rx_code, rx_target)) {
+${T}${T}${T}arm_b (w, rw_code + (rx_target - rx_code));
+${T}${T}} else {
+${T}${T}${T}guint8 *thunk;
+
+${T}${T}${T}thunk = (guint8 *)create_thunk (cfg, rx_code, rx_target, relocation);
+${T}${T}${T}g_assert (arm_is_bl_disp (rx_code, thunk));
+${T}${T}${T}arm_b (w, rw_code + (thunk - rx_code));
+${T}${T}}
+${T}${T}break;
+${T}}
+${T}case MONO_R_ARM64_BCC: {
+${T}${T}guint8 *rx_target = (guint8 *)mono_codeman_to_rx (target);
+${T}${T}int cond;
+
+${T}${T}cond = arm_get_bcc_cond (rw_code);
+${T}${T}arm_bcc (w, cond, rw_code + (rx_target - rx_code));
+${T}${T}break;
+${T}}
+${T}case MONO_R_ARM64_CBZ: {
+${T}${T}guint8 *rx_target = (guint8 *)mono_codeman_to_rx (target);
+${T}${T}arm_set_cbz_target (rw_code, rw_code + (rx_target - rx_code));
+${T}${T}break;
+${T}}
+${T}case MONO_R_ARM64_IMM: {
+${T}${T}guint64 imm = (guint64)target;
+${T}${T}int dreg;
+
+${T}${T}/* emit_imm64_template () */
+${T}${T}dreg = arm_get_movzx_rd (w);
+${T}${T}arm_movzx (w, dreg, imm & 0xffff, 0);
+${T}${T}arm_movkx (w, dreg, (imm >> 16) & 0xffff, 16);
+${T}${T}arm_movkx (w, dreg, (imm >> 32) & 0xffff, 32);
+${T}${T}arm_movkx (w, dreg, (imm >> 48) & 0xffff, 48);
+${T}${T}break;
+${T}}
+${T}case MONO_R_ARM64_BL: {
+${T}${T}guint8 *rx_target = MINI_FTNPTR_TO_ADDR ((guint8 *)mono_codeman_to_rx (target));
+${T}${T}if (arm_is_bl_disp (rx_code, rx_target)) {
+${T}${T}${T}arm_bl (w, rw_code + (rx_target - rx_code));
+${T}${T}} else {
+${T}${T}${T}guint8 *thunk;
+
+${T}${T}${T}thunk = (guint8 *)create_thunk (cfg, rx_code, rx_target, relocation);
+${T}${T}${T}g_assert (arm_is_bl_disp (rx_code, thunk));
+${T}${T}${T}arm_bl (w, rw_code + (thunk - rx_code));
+${T}${T}}
+${T}${T}break;
+${T}}
+${T}default:
+${T}${T}g_assert_not_reached ();
+${T}}
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "#if __APPLE__`n${T}sys_icache_invalidate (code, size);`n#else",
+        @"
+#if __APPLE__
+${T}guint8 *rx = (guint8 *)mono_codeman_to_rx (code);
+${T}guint8 *rw = (guint8 *)mono_codeman_to_rw (rx);
+${T}if (rw != rx)
+${T}${T}sys_icache_invalidate (rw, size);
+${T}sys_icache_invalidate (rx, size);
+#else
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "${T}if (fail_tramp) {`n${T}${T}buf = (guint8 *)mini_alloc_generic_virtual_trampoline (vtable, buf_len);`n${T}} else {`n${T}${T}MonoMemoryManager *mem_manager = m_class_get_mem_manager (vtable->klass);`n${T}${T}buf = mono_mem_manager_code_reserve (mem_manager, buf_len);`n${T}}`n${T}code = buf;",
+        "${T}if (fail_tramp) {`n${T}${T}buf = (guint8 *)mini_alloc_generic_virtual_trampoline (vtable, buf_len);`n${T}} else {`n${T}${T}MonoMemoryManager *mem_manager = m_class_get_mem_manager (vtable->klass);`n${T}${T}buf = mono_mem_manager_code_reserve (mem_manager, buf_len);`n${T}}`n${T}guint8 *buf_rw = (guint8 *)mono_codeman_to_rw (buf);`n${T}code = buf_rw;"
+    ),
+    @(
+        "${T}g_assert ((code - buf) <= buf_len);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf), MONO_PROFILER_CODE_BUFFER_IMT_TRAMPOLINE, NULL);",
+        "${T}g_assert ((code - buf_rw) <= buf_len);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf_rw), MONO_PROFILER_CODE_BUFFER_IMT_TRAMPOLINE, NULL);"
+    ),
+    @(
+        "${T}${T}/* ip points to an ldrx */`n${T}${T}code += 4;`n${T}${T}mono_codeman_enable_write ();`n${T}${T}code = mono_arm_emit_blrx (code, ARMREG_IP0);`n${T}${T}mono_codeman_disable_write ();`n${T}${T}mono_arch_flush_icache (ip, GPTRDIFF_TO_INT (code - ip));",
+        "${T}${T}/* ip points to an ldrx */`n${T}${T}guint8 *code_rw = (guint8 *)mono_codeman_to_rw (code) + 4;`n${T}${T}mono_codeman_enable_write ();`n${T}${T}code_rw = mono_arm_emit_blrx (code_rw, ARMREG_IP0);`n${T}${T}mono_codeman_disable_write ();`n${T}${T}mono_arch_flush_icache (ip, 8);"
+    ),
+    @(
+        "${T}${T}/* ip points to an ldrx */`n${T}${T}code += 4;`n${T}${T}mono_codeman_enable_write ();`n${T}${T}arm_nop (code);`n${T}${T}mono_codeman_disable_write ();`n${T}${T}mono_arch_flush_icache (ip,GPTRDIFF_TO_INT ( code - ip));",
+        "${T}${T}/* ip points to an ldrx */`n${T}${T}guint8 *code_rw = (guint8 *)mono_codeman_to_rw (code) + 4;`n${T}${T}mono_codeman_enable_write ();`n${T}${T}arm_nop (code_rw);`n${T}${T}mono_codeman_disable_write ();`n${T}${T}mono_arch_flush_icache (ip, 8);"
+    )
+)
+
+Edit-Source "src/mono/mono/mini/tramp-arm64.c" @(
+    @(
+        "${T}MINI_BEGIN_CODEGEN ();`n${T}guint8 *patch_addr = jump_tramp + JUMP_TRAMP_PATCH_OFFSET;`n${T}*(gpointer*)patch_addr = addr;`n${T}MINI_END_CODEGEN (patch_addr, 8, -1, NULL);",
+        "${T}MINI_BEGIN_CODEGEN ();`n${T}guint8 *patch_addr = jump_tramp + JUMP_TRAMP_PATCH_OFFSET;`n${T}*(gpointer*)mono_codeman_to_rw (patch_addr) = addr;`n${T}MINI_END_CODEGEN (patch_addr, 8, -1, NULL);"
+    ),
+    @(
+        "${T}buf_len = 768;`n${T}buf = code = mono_global_codeman_reserve (buf_len);",
+        "${T}buf_len = 768;`n${T}buf = mono_global_codeman_reserve (buf_len);`n${T}guint8 *buf_rw = code = (guint8 *)mono_codeman_to_rw (buf);"
+    ),
+    @(
+        "${T}/* Setup stack frame */`n${T}imm = frame_size;`n${T}mono_add_unwind_op_def_cfa (unwind_ops, code, buf, ARMREG_SP, 0);`n${T}while (imm > 256) { // TODO: can this be changed to ARM_MAX_ARITH_IMM?`n${T}${T}arm_subx_imm (code, ARMREG_SP, ARMREG_SP, 256);`n${T}${T}imm -= 256;`n${T}${T}mono_add_unwind_op_def_cfa_offset (unwind_ops, code, buf, frame_size - imm);`n${T}}`n${T}arm_subx_imm (code, ARMREG_SP, ARMREG_SP, imm);`n${T}mono_add_unwind_op_def_cfa_offset (unwind_ops, code, buf, frame_size);`n`n${T}arm_stpx (code, ARMREG_FP, ARMREG_LR, ARMREG_SP, 0);`n${T}mono_add_unwind_op_offset (unwind_ops, code, buf, ARMREG_LR, -frame_size + 8);`n${T}mono_add_unwind_op_offset (unwind_ops, code, buf, ARMREG_FP, -frame_size);`n`n${T}arm_movspx (code, ARMREG_FP, ARMREG_SP);`n${T}mono_add_unwind_op_def_cfa_reg (unwind_ops, code, buf, ARMREG_FP);",
+        "${T}/* Setup stack frame */`n${T}imm = frame_size;`n${T}mono_add_unwind_op_def_cfa (unwind_ops, code, buf_rw, ARMREG_SP, 0);`n${T}while (imm > 256) { // TODO: can this be changed to ARM_MAX_ARITH_IMM?`n${T}${T}arm_subx_imm (code, ARMREG_SP, ARMREG_SP, 256);`n${T}${T}imm -= 256;`n${T}${T}mono_add_unwind_op_def_cfa_offset (unwind_ops, code, buf_rw, frame_size - imm);`n${T}}`n${T}arm_subx_imm (code, ARMREG_SP, ARMREG_SP, imm);`n${T}mono_add_unwind_op_def_cfa_offset (unwind_ops, code, buf_rw, frame_size);`n`n${T}arm_stpx (code, ARMREG_FP, ARMREG_LR, ARMREG_SP, 0);`n${T}mono_add_unwind_op_offset (unwind_ops, code, buf_rw, ARMREG_LR, -frame_size + 8);`n${T}mono_add_unwind_op_offset (unwind_ops, code, buf_rw, ARMREG_FP, -frame_size);`n`n${T}arm_movspx (code, ARMREG_FP, ARMREG_SP);`n${T}mono_add_unwind_op_def_cfa_reg (unwind_ops, code, buf_rw, ARMREG_FP);"
+    ),
+    @(
+        "${T}if (aot) {`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_get_lmf_addr));",
+        "${T}if (aot) {`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf_rw, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_get_lmf_addr));"
+    ),
+    @(
+        "${T}if (aot) {`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GINT_TO_POINTER (mono_trampoline_type_to_jit_icall_id (tramp_type)));",
+        "${T}if (aot) {`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf_rw, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GINT_TO_POINTER (mono_trampoline_type_to_jit_icall_id (tramp_type)));"
+    ),
+    @(
+        "${T}if (aot) {`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_thread_force_interruption_checkpoint_noraise));",
+        "${T}if (aot) {`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf_rw, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_thread_force_interruption_checkpoint_noraise));"
+    ),
+    @(
+        "${T}if (aot) {`n${T}${T}/* Not really a jit icall */`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_rethrow_preserve_exception));",
+        "${T}if (aot) {`n${T}${T}/* Not really a jit icall */`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf_rw, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_rethrow_preserve_exception));"
+    ),
+    @(
+        "${T}g_assert ((code - buf) < buf_len);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf), MONO_PROFILER_CODE_BUFFER_HELPER, NULL);`n`n${T}if (info) {`n${T}${T}tramp_name = mono_get_generic_trampoline_name (tramp_type);`n${T}${T}*info = mono_tramp_info_create (tramp_name, buf, GPTRDIFF_TO_UINT32 (code - buf), ji, unwind_ops);`n${T}}",
+        "${T}g_assert ((code - buf_rw) < buf_len);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf_rw), MONO_PROFILER_CODE_BUFFER_HELPER, NULL);`n`n${T}if (info) {`n${T}${T}tramp_name = mono_get_generic_trampoline_name (tramp_type);`n${T}${T}*info = mono_tramp_info_create (tramp_name, buf, GPTRDIFF_TO_UINT32 (code - buf_rw), ji, unwind_ops);`n${T}}"
+    ),
+    @(
+        "${T}buf = code = mono_mem_manager_code_reserve (mem_manager, buf_len);`n`n${T}MINI_BEGIN_CODEGEN ();`n`n${T}if (tramp_type == MONO_TRAMPOLINE_JUMP) {`n${T}${T}/* Create a patchable trampoline by emitting the address at the end */`n`n${T}${T}guint64 imm = (guint64)arg1;`n${T}${T}arm_movzx (code, ARMREG_IP1, imm & 0xffff, 0);`n${T}${T}arm_movkx (code, ARMREG_IP1, (imm >> 16) & 0xffff, 16);`n${T}${T}arm_movkx (code, ARMREG_IP1, (imm >> 32) & 0xffff, 32);`n${T}${T}arm_movkx (code, ARMREG_IP1, (imm >> 48) & 0xffff, 48);`n`n${T}${T}arm_adrx (code, ARMREG_IP0, code + (3 * 4));`n${T}${T}arm_ldrx (code, ARMREG_IP0, ARMREG_IP0, 0);`n${T}${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n${T}${T}g_assert (code - buf == JUMP_TRAMP_PATCH_OFFSET);`n${T}${T}*(guint64*)code = (guint64)(gsize)tramp;`n${T}} else {`n${T}${T}code = mono_arm_emit_imm64 (code, ARMREG_IP1, (guint64)arg1);`n${T}${T}code = mono_arm_emit_imm64 (code, ARMREG_IP0, (guint64)tramp);`n${T}${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n${T}}`n`n${T}g_assert ((code - buf) < buf_len);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf), MONO_PROFILER_CODE_BUFFER_SPECIFIC_TRAMPOLINE, mono_get_generic_trampoline_simple_name (tramp_type));`n`n${T}if (code_len)`n${T}${T}*code_len = GPTRDIFF_TO_UINT32 (code - buf);",
+        "${T}buf = mono_mem_manager_code_reserve (mem_manager, buf_len);`n${T}guint8 *buf_rw = code = (guint8 *)mono_codeman_to_rw (buf);`n`n${T}MINI_BEGIN_CODEGEN ();`n`n${T}if (tramp_type == MONO_TRAMPOLINE_JUMP) {`n${T}${T}/* Create a patchable trampoline by emitting the address at the end */`n`n${T}${T}guint64 imm = (guint64)arg1;`n${T}${T}arm_movzx (code, ARMREG_IP1, imm & 0xffff, 0);`n${T}${T}arm_movkx (code, ARMREG_IP1, (imm >> 16) & 0xffff, 16);`n${T}${T}arm_movkx (code, ARMREG_IP1, (imm >> 32) & 0xffff, 32);`n${T}${T}arm_movkx (code, ARMREG_IP1, (imm >> 48) & 0xffff, 48);`n`n${T}${T}arm_adrx (code, ARMREG_IP0, code + (3 * 4));`n${T}${T}arm_ldrx (code, ARMREG_IP0, ARMREG_IP0, 0);`n${T}${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n${T}${T}g_assert (code - buf_rw == JUMP_TRAMP_PATCH_OFFSET);`n${T}${T}*(guint64*)code = (guint64)(gsize)tramp;`n${T}} else {`n${T}${T}code = mono_arm_emit_imm64 (code, ARMREG_IP1, (guint64)arg1);`n${T}${T}code = mono_arm_emit_imm64 (code, ARMREG_IP0, (guint64)tramp);`n${T}${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n${T}}`n`n${T}g_assert ((code - buf_rw) < buf_len);`n`n${T}MINI_END_CODEGEN (buf, (tramp_type == MONO_TRAMPOLINE_JUMP ? JUMP_TRAMP_PATCH_OFFSET + 8 : GPTRDIFF_TO_INT (code - buf_rw)), MONO_PROFILER_CODE_BUFFER_SPECIFIC_TRAMPOLINE, mono_get_generic_trampoline_simple_name (tramp_type));`n`n${T}if (code_len)`n${T}${T}*code_len = GPTRDIFF_TO_UINT32 (code - buf_rw);"
+    ),
+    @(
+        "${T}start = code = mono_mem_manager_code_reserve (mem_manager, size);`n`n${T}MINI_BEGIN_CODEGEN ();`n`n${T}// FIXME: Maybe make a normal non-ptrauth call ?`n`n${T}code = mono_arm_emit_imm64 (code, ARMREG_IP0, (guint64)addr);`n${T}arm_addx_imm (code, ARMREG_R0, ARMREG_R0, MONO_ABI_SIZEOF (MonoObject));`n${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n`n${T}g_assert ((code - start) <= size);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start), MONO_PROFILER_CODE_BUFFER_UNBOX_TRAMPOLINE, m);",
+        "${T}start = mono_mem_manager_code_reserve (mem_manager, size);`n${T}guint8 *start_rw = code = (guint8 *)mono_codeman_to_rw (start);`n`n${T}MINI_BEGIN_CODEGEN ();`n`n${T}// FIXME: Maybe make a normal non-ptrauth call ?`n`n${T}code = mono_arm_emit_imm64 (code, ARMREG_IP0, (guint64)addr);`n${T}arm_addx_imm (code, ARMREG_R0, ARMREG_R0, MONO_ABI_SIZEOF (MonoObject));`n${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n`n${T}g_assert ((code - start_rw) <= size);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start_rw), MONO_PROFILER_CODE_BUFFER_UNBOX_TRAMPOLINE, m);"
+    ),
+    @(
+        "${T}start = code = mono_mem_manager_code_reserve (mem_manager, buf_len);`n`n${T}MINI_BEGIN_CODEGEN ();`n`n${T}code = mono_arm_emit_imm64 (code, MONO_ARCH_RGCTX_REG, (guint64)arg);`n${T}code = mono_arm_emit_imm64 (code, ARMREG_IP0, (guint64)addr);`n${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start), MONO_PROFILER_CODE_BUFFER_GENERICS_TRAMPOLINE, NULL);`n`n${T}g_assert ((code - start) <= buf_len);",
+        "${T}start = mono_mem_manager_code_reserve (mem_manager, buf_len);`n${T}guint8 *start_rw = code = (guint8 *)mono_codeman_to_rw (start);`n`n${T}MINI_BEGIN_CODEGEN ();`n`n${T}code = mono_arm_emit_imm64 (code, MONO_ARCH_RGCTX_REG, (guint64)arg);`n${T}code = mono_arm_emit_imm64 (code, ARMREG_IP0, (guint64)addr);`n${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start_rw), MONO_PROFILER_CODE_BUFFER_GENERICS_TRAMPOLINE, NULL);`n`n${T}g_assert ((code - start_rw) <= buf_len);"
+    ),
+    @(
+        "${T}buf_size = 64 + 16 * depth;`n${T}code = buf = mono_global_codeman_reserve (buf_size);",
+        "${T}buf_size = 64 + 16 * depth;`n${T}buf = mono_global_codeman_reserve (buf_size);`n${T}guint8 *buf_rw = code = (guint8 *)mono_codeman_to_rw (buf);"
+    ),
+    @(
+        "${T}if (aot) {`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf, ARMREG_IP0, MONO_PATCH_INFO_SPECIFIC_TRAMPOLINE_LAZY_FETCH_ADDR, GUINT_TO_POINTER (slot));`n${T}} else {`n${T}${T}MonoMemoryManager *mem_manager = mini_get_default_mem_manager ();`n${T}${T}tramp = (guint8*)mono_arch_create_specific_trampoline (GUINT_TO_POINTER (slot), MONO_TRAMPOLINE_RGCTX_LAZY_FETCH, mem_manager, &code_len);`n${T}${T}code = mono_arm_emit_imm64 (code, ARMREG_IP0, (guint64)tramp);`n${T}}`n${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n`n${T}g_assert (code - buf <= buf_size);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf), MONO_PROFILER_CODE_BUFFER_GENERICS_TRAMPOLINE, NULL);`n`n${T}if (info) {`n${T}${T}char *name = mono_get_rgctx_fetch_trampoline_name (slot);`n${T}${T}*info = mono_tramp_info_create (name, buf, GPTRDIFF_TO_UINT32 (code - buf), ji, unwind_ops);`n${T}${T}g_free (name);`n${T}}",
+        "${T}if (aot) {`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf_rw, ARMREG_IP0, MONO_PATCH_INFO_SPECIFIC_TRAMPOLINE_LAZY_FETCH_ADDR, GUINT_TO_POINTER (slot));`n${T}} else {`n${T}${T}MonoMemoryManager *mem_manager = mini_get_default_mem_manager ();`n${T}${T}tramp = (guint8*)mono_arch_create_specific_trampoline (GUINT_TO_POINTER (slot), MONO_TRAMPOLINE_RGCTX_LAZY_FETCH, mem_manager, &code_len);`n${T}${T}code = mono_arm_emit_imm64 (code, ARMREG_IP0, (guint64)tramp);`n${T}}`n${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n`n${T}g_assert (code - buf_rw <= buf_size);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf_rw), MONO_PROFILER_CODE_BUFFER_GENERICS_TRAMPOLINE, NULL);`n`n${T}if (info) {`n${T}${T}char *name = mono_get_rgctx_fetch_trampoline_name (slot);`n${T}${T}*info = mono_tramp_info_create (name, buf, GPTRDIFF_TO_UINT32 (code - buf_rw), ji, unwind_ops);`n${T}${T}g_free (name);`n${T}}"
+    ),
+    @(
+        "${T}tramp_size = 32;`n`n${T}code = buf = mono_global_codeman_reserve (tramp_size);`n`n${T}mono_add_unwind_op_def_cfa (unwind_ops, code, buf, ARMREG_SP, 0);`n`n${T}MINI_BEGIN_CODEGEN ();`n`n${T}// FIXME: Currently, we always go to the slow path.`n${T}/* Load trampoline addr */`n${T}arm_ldrx (code, ARMREG_IP0, MONO_ARCH_RGCTX_REG, 8);`n${T}/* The vtable/mrgctx is in R0 */`n${T}g_assert (MONO_ARCH_VTABLE_REG == ARMREG_R0);`n${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n`n${T}g_assert (code - buf <= tramp_size);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf), MONO_PROFILER_CODE_BUFFER_GENERICS_TRAMPOLINE, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"rgctx_fetch_trampoline_general`", buf, GPTRDIFF_TO_UINT32 (code - buf), ji, unwind_ops);",
+        "${T}tramp_size = 32;`n`n${T}buf = mono_global_codeman_reserve (tramp_size);`n${T}guint8 *buf_rw = code = (guint8 *)mono_codeman_to_rw (buf);`n`n${T}mono_add_unwind_op_def_cfa (unwind_ops, code, buf_rw, ARMREG_SP, 0);`n`n${T}MINI_BEGIN_CODEGEN ();`n`n${T}// FIXME: Currently, we always go to the slow path.`n${T}/* Load trampoline addr */`n${T}arm_ldrx (code, ARMREG_IP0, MONO_ARCH_RGCTX_REG, 8);`n${T}/* The vtable/mrgctx is in R0 */`n${T}g_assert (MONO_ARCH_VTABLE_REG == ARMREG_R0);`n${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n`n${T}g_assert (code - buf_rw <= tramp_size);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf_rw), MONO_PROFILER_CODE_BUFFER_GENERICS_TRAMPOLINE, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"rgctx_fetch_trampoline_general`", buf, GPTRDIFF_TO_UINT32 (code - buf_rw), ji, unwind_ops);"
+    ),
+    @(
+        "${T}code = buf = mono_global_codeman_reserve (tramp_size);`n`n${T}/* Compute stack frame size and offsets */",
+        "${T}buf = mono_global_codeman_reserve (tramp_size);`n${T}guint8 *buf_rw = code = (guint8 *)mono_codeman_to_rw (buf);`n`n${T}/* Compute stack frame size and offsets */"
+    ),
+    @(
+        "${T}if (aot) {`n${T}${T}if (single_step)`n${T}${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_debugger_agent_single_step_from_context));`n${T}${T}else`n${T}${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_debugger_agent_breakpoint_from_context));",
+        "${T}if (aot) {`n${T}${T}if (single_step)`n${T}${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf_rw, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_debugger_agent_single_step_from_context));`n${T}${T}else`n${T}${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf_rw, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_debugger_agent_breakpoint_from_context));"
+    ),
+    @(
+        "${T}g_assert (code - buf <= tramp_size);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf), MONO_PROFILER_CODE_BUFFER_HELPER, NULL);`n`n${T}const char *tramp_name = single_step ? `"sdb_single_step_trampoline`" : `"sdb_breakpoint_trampoline`";`n${T}*info = mono_tramp_info_create (tramp_name, buf, GPTRDIFF_TO_UINT32 (code - buf), ji, unwind_ops);",
+        "${T}g_assert (code - buf_rw <= tramp_size);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf_rw), MONO_PROFILER_CODE_BUFFER_HELPER, NULL);`n`n${T}const char *tramp_name = single_step ? `"sdb_single_step_trampoline`" : `"sdb_breakpoint_trampoline`";`n${T}*info = mono_tramp_info_create (tramp_name, buf, GPTRDIFF_TO_UINT32 (code - buf_rw), ji, unwind_ops);"
+    ),
+    @(
+        "${T}buf_len = 512 + 1024;`n${T}start = code = (guint8 *) mono_global_codeman_reserve (buf_len);",
+        "${T}buf_len = 512 + 1024;`n${T}start = (guint8 *) mono_global_codeman_reserve (buf_len);`n${T}guint8 *start_rw = code = (guint8 *)mono_codeman_to_rw (start);"
+    ),
+    @(
+        "${T}g_assert (code - start < buf_len);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start), MONO_PROFILER_CODE_BUFFER_HELPER, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"interp_to_native_trampoline`", start, GPTRDIFF_TO_UINT32 (code - start), ji, unwind_ops);",
+        "${T}g_assert (code - start_rw < buf_len);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start_rw), MONO_PROFILER_CODE_BUFFER_HELPER, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"interp_to_native_trampoline`", start, GPTRDIFF_TO_UINT32 (code - start_rw), ji, unwind_ops);"
+    ),
+    @(
+        "${T}buf_len = 512;`n${T}start = code = (guint8 *) mono_global_codeman_reserve (buf_len);",
+        "${T}buf_len = 512;`n${T}start = (guint8 *) mono_global_codeman_reserve (buf_len);`n${T}guint8 *start_rw = code = (guint8 *)mono_codeman_to_rw (start);"
+    ),
+    @(
+        "${T}mono_add_unwind_op_def_cfa (unwind_ops, code, start, ARMREG_SP, 0);`n`n${T}arm_subx_imm (code, ARMREG_SP, ARMREG_SP, framesize);`n${T}mono_add_unwind_op_def_cfa_offset (unwind_ops, code, start, framesize);`n`n${T}arm_stpx (code, ARMREG_FP, ARMREG_LR, ARMREG_SP, 0);`n${T}mono_add_unwind_op_offset (unwind_ops, code, start, ARMREG_LR, -framesize + 8);`n${T}mono_add_unwind_op_offset (unwind_ops, code, start, ARMREG_FP, -framesize);`n`n${T}arm_movspx (code, ARMREG_FP, ARMREG_SP);`n${T}mono_add_unwind_op_def_cfa_reg (unwind_ops, code, start, ARMREG_FP);",
+        "${T}mono_add_unwind_op_def_cfa (unwind_ops, code, start_rw, ARMREG_SP, 0);`n`n${T}arm_subx_imm (code, ARMREG_SP, ARMREG_SP, framesize);`n${T}mono_add_unwind_op_def_cfa_offset (unwind_ops, code, start_rw, framesize);`n`n${T}arm_stpx (code, ARMREG_FP, ARMREG_LR, ARMREG_SP, 0);`n${T}mono_add_unwind_op_offset (unwind_ops, code, start_rw, ARMREG_LR, -framesize + 8);`n${T}mono_add_unwind_op_offset (unwind_ops, code, start_rw, ARMREG_FP, -framesize);`n`n${T}arm_movspx (code, ARMREG_FP, ARMREG_SP);`n${T}mono_add_unwind_op_def_cfa_reg (unwind_ops, code, start_rw, ARMREG_FP);"
+    ),
+    @(
+        "${T}g_assert (code - start < buf_len);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start), MONO_PROFILER_CODE_BUFFER_EXCEPTION_HANDLING, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"native_to_interp_trampoline`", start, GPTRDIFF_TO_UINT32 (code - start), ji, unwind_ops);",
+        "${T}g_assert (code - start_rw < buf_len);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start_rw), MONO_PROFILER_CODE_BUFFER_EXCEPTION_HANDLING, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"native_to_interp_trampoline`", start, GPTRDIFF_TO_UINT32 (code - start_rw), ji, unwind_ops);"
+    )
+)
+
+Edit-Source "src/mono/mono/mini/exceptions-arm64.c" @(
+    @(
+        "${T}size = 256;`n${T}code = start = mono_global_codeman_reserve (size);",
+        "${T}size = 256;`n${T}start = mono_global_codeman_reserve (size);`n${T}guint8 *start_rw = code = (guint8 *)mono_codeman_to_rw (start);"
+    ),
+    @(
+        "${T}g_assert ((code - start) < size);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start), MONO_PROFILER_CODE_BUFFER_EXCEPTION_HANDLING, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"restore_context`", start, GPTRDIFF_TO_UINT32 (code - start), ji, unwind_ops);",
+        "${T}g_assert ((code - start_rw) < size);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start_rw), MONO_PROFILER_CODE_BUFFER_EXCEPTION_HANDLING, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"restore_context`", start, GPTRDIFF_TO_UINT32 (code - start_rw), ji, unwind_ops);"
+    ),
+    @(
+        "${T}size = 512;`n${T}start = code = mono_global_codeman_reserve (size);",
+        "${T}size = 512;`n${T}start = mono_global_codeman_reserve (size);`n${T}guint8 *start_rw = code = (guint8 *)mono_codeman_to_rw (start);"
+    ),
+    @(
+        "${T}g_assert ((code - start) < size);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start), MONO_PROFILER_CODE_BUFFER_EXCEPTION_HANDLING, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"call_filter`", start, GPTRDIFF_TO_UINT32 (code - start), ji, unwind_ops);",
+        "${T}g_assert ((code - start_rw) < size);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start_rw), MONO_PROFILER_CODE_BUFFER_EXCEPTION_HANDLING, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"call_filter`", start, GPTRDIFF_TO_UINT32 (code - start_rw), ji, unwind_ops);"
+    ),
+    @(
+        "${T}code = start = mono_global_codeman_reserve (size);`n`n${T}/* We are being called by JITted code",
+        "${T}start = mono_global_codeman_reserve (size);`n${T}guint8 *start_rw = code = (guint8 *)mono_codeman_to_rw (start);`n`n${T}/* We are being called by JITted code"
+    ),
+    @(
+        "${T}${T}code = mono_arm_emit_aotconst (&ji, code, start, ARMREG_LR, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (icall_id));",
+        "${T}${T}code = mono_arm_emit_aotconst (&ji, code, start_rw, ARMREG_LR, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (icall_id));"
+    ),
+    @(
+        "${T}g_assert ((code - start) < size);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start), MONO_PROFILER_CODE_BUFFER_EXCEPTION_HANDLING, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (tramp_name, start, GPTRDIFF_TO_UINT32 (code - start), ji, unwind_ops);",
+        "${T}g_assert ((code - start_rw) < size);`n`n${T}MINI_END_CODEGEN (start, GPTRDIFF_TO_INT (code - start_rw), MONO_PROFILER_CODE_BUFFER_EXCEPTION_HANDLING, NULL);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (tramp_name, start, GPTRDIFF_TO_UINT32 (code - start_rw), ji, unwind_ops);"
+    )
+)
+
+Edit-Source "src/mono/mono/mini/tramp-arm64-gsharedvt.c" @(
+    @(
+        "${T}buf = code = mono_global_codeman_reserve (buf_len);`n`n${T}MINI_BEGIN_CODEGEN ();`n`n${T}code = mono_arm_emit_imm64 (code, ARMREG_IP1, (guint64)arg);`n${T}code = mono_arm_emit_imm64 (code, ARMREG_IP0, (guint64)addr);`n`n${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n`n${T}g_assert ((code - buf) < buf_len);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf), -1, NULL);",
+        "${T}buf = mono_global_codeman_reserve (buf_len);`n${T}guint8 *buf_rw = code = (guint8 *)mono_codeman_to_rw (buf);`n`n${T}MINI_BEGIN_CODEGEN ();`n`n${T}code = mono_arm_emit_imm64 (code, ARMREG_IP1, (guint64)arg);`n${T}code = mono_arm_emit_imm64 (code, ARMREG_IP0, (guint64)addr);`n`n${T}code = mono_arm_emit_brx (code, ARMREG_IP0);`n`n${T}g_assert ((code - buf_rw) < buf_len);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf_rw), -1, NULL);"
+    ),
+    @(
+        "${T}buf_len = 2048;`n${T}buf = code = mono_global_codeman_reserve (buf_len);",
+        "${T}buf_len = 2048;`n${T}buf = mono_global_codeman_reserve (buf_len);`n${T}guint8 *buf_rw = code = (guint8 *)mono_codeman_to_rw (buf);"
+    ),
+    @(
+        "${T}/* Setup frame */`n${T}arm_stpx_pre (code, ARMREG_FP, ARMREG_LR, ARMREG_SP, -cfa_offset);`n${T}mono_add_unwind_op_def_cfa (unwind_ops, code, buf, ARMREG_SP, cfa_offset);`n${T}mono_add_unwind_op_offset (unwind_ops, code, buf, ARMREG_FP, -cfa_offset + 0);`n${T}mono_add_unwind_op_offset (unwind_ops, code, buf, ARMREG_LR, -cfa_offset + 8);`n${T}arm_movspx (code, ARMREG_FP, ARMREG_SP);`n${T}mono_add_unwind_op_def_cfa_reg (unwind_ops, code, buf, ARMREG_FP);",
+        "${T}/* Setup frame */`n${T}arm_stpx_pre (code, ARMREG_FP, ARMREG_LR, ARMREG_SP, -cfa_offset);`n${T}mono_add_unwind_op_def_cfa (unwind_ops, code, buf_rw, ARMREG_SP, cfa_offset);`n${T}mono_add_unwind_op_offset (unwind_ops, code, buf_rw, ARMREG_FP, -cfa_offset + 0);`n${T}mono_add_unwind_op_offset (unwind_ops, code, buf_rw, ARMREG_LR, -cfa_offset + 8);`n${T}arm_movspx (code, ARMREG_FP, ARMREG_SP);`n${T}mono_add_unwind_op_def_cfa_reg (unwind_ops, code, buf_rw, ARMREG_FP);"
+    ),
+    @(
+        "${T}if (aot)`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_arm_start_gsharedvt_call));",
+        "${T}if (aot)`n${T}${T}code = mono_arm_emit_aotconst (&ji, code, buf_rw, ARMREG_IP0, MONO_PATCH_INFO_JIT_ICALL_ADDR, GUINT_TO_POINTER (MONO_JIT_ICALL_mono_arm_start_gsharedvt_call));"
+    ),
+    @(
+        "${T}g_assert ((code - buf) < buf_len);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"gsharedvt_trampoline`", buf, GPTRDIFF_TO_UINT32 (code - buf), ji, unwind_ops);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf), -1, NULL);",
+        "${T}g_assert ((code - buf_rw) < buf_len);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"gsharedvt_trampoline`", buf, GPTRDIFF_TO_UINT32 (code - buf_rw), ji, unwind_ops);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf_rw), -1, NULL);"
     )
 )

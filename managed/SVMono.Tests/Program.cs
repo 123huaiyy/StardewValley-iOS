@@ -182,6 +182,10 @@ try
     Assert(traceAllowed == 10, $"Gameplay TRACE rate cap bounded 50 unique trace lines/sec to 10 (got {traceAllowed})");
     Assert(SmapiRuntimeHooks.ShouldAllowSmapiLog("SMAPI", "Important warning during gameplay", 3),
         "Gameplay TRACE rate cap never drops WARN/ERROR logs");
+
+    // 12. Exercise all ARM64 JIT codegen & trampoline paths (vital for strict dual-mapped RX/RW verification):
+    //     switch jump-table, exception filter/catch/rethrow, IMT dispatch, delegates, and GSharedVT structs.
+    TestDualMapJitCoverage(Assert);
 }
 finally
 {
@@ -459,6 +463,31 @@ static void TestBaseOfBaseGenericCall(string tempRoot, Action<bool, string> asse
         $"Non-virtual base-of-base generic CIL call returned '{res}' on Mono 9 Interpreter");
 }
 
+static void TestDualMapJitCoverage(Action<bool, string> assert)
+{
+    int swSum = 0;
+    for (int i = 0; i < 20; i++) swSum += DualMapJitExerciser.DenseSwitch(i);
+    assert(swSum == 2190, $"JIT dense switch jump-table returned {swSum} (expected 2190)");
+
+    int ehRes = DualMapJitExerciser.ExceptionFilterAndRethrow(42);
+    assert(ehRes == 42, $"JIT exception filter/catch/rethrow returned {ehRes} (expected 42)");
+
+    var impl = new MultiInterfaceImpl();
+    int imtSum = ((IImtA)impl).Compute(10) + ((IImtB)impl).Compute(10) + ((IImtC)impl).Compute(10)
+               + ((IImtD)impl).Compute(10) + ((IImtE)impl).Compute(10);
+    assert(imtSum == 65, $"JIT multi-interface IMT trampoline returned {imtSum} (expected 65)");
+
+    Func<int, int, int> instDel = impl.VirtualTarget;
+    Func<MultiInterfaceImpl, int, int, int> openVirtDel = (Func<MultiInterfaceImpl, int, int, int>)Delegate.CreateDelegate(
+        typeof(Func<MultiInterfaceImpl, int, int, int>), typeof(MultiInterfaceImpl).GetMethod(nameof(MultiInterfaceImpl.VirtualTarget))!);
+    Func<int, int> staticDel = DualMapJitExerciser.DenseSwitch;
+    assert(instDel(3, 7) == 37 && openVirtDel(impl, 4, 2) == 42 && staticDel(5) == 105,
+        "JIT instance, open-virtual, and static delegate trampolines executed cleanly");
+
+    var p = DualMapJitExerciser.GenericEcho(new PairVal { A = 7, B = 3.5 });
+    assert(p.A == 7 && Math.Abs(p.B - 3.5) < 1e-9, "JIT GSharedVT value-type generic trampoline executed cleanly");
+}
+
 public class FakeContentManagerBase
 {
     public virtual T Load<T>(string assetName) => (T)(object)("GrandBase:" + assetName);
@@ -474,4 +503,66 @@ public static class HarmonyTargetSample
     public static int Add(int a, int b) => a + b;
     public static void AddPostfix(ref int __result) => __result += 100;
     public static void AddPostfixMultiply(ref int __result) => __result *= 2;
+}
+
+public interface IImtA { int Compute(int x); }
+public interface IImtB { int Compute(int x); }
+public interface IImtC { int Compute(int x); }
+public interface IImtD { int Compute(int x); }
+public interface IImtE { int Compute(int x); }
+
+public class MultiInterfaceImpl : IImtA, IImtB, IImtC, IImtD, IImtE
+{
+    int IImtA.Compute(int x) => x + 1;
+    int IImtB.Compute(int x) => x + 2;
+    int IImtC.Compute(int x) => x + 3;
+    int IImtD.Compute(int x) => x + 4;
+    int IImtE.Compute(int x) => x + 5;
+    public virtual int VirtualTarget(int a, int b) => a * 10 + b;
+}
+
+public struct PairVal
+{
+    public int A;
+    public double B;
+}
+
+public static class DualMapJitExerciser
+{
+    public static int DenseSwitch(int v) => v switch
+    {
+        0 => 100, 1 => 101, 2 => 102, 3 => 103, 4 => 104,
+        5 => 105, 6 => 106, 7 => 107, 8 => 108, 9 => 109,
+        10 => 110, 11 => 111, 12 => 112, 13 => 113, 14 => 114,
+        15 => 115, 16 => 116, 17 => 117, 18 => 118, 19 => 119,
+        _ => -1
+    };
+
+    public static T GenericEcho<T>(T val)
+    {
+        var list = new List<T>(2) { val };
+        return list[0];
+    }
+
+    public static int ExceptionFilterAndRethrow(int code)
+    {
+        int caught = 0;
+        try
+        {
+            try
+            {
+                throw new InvalidOperationException("boom-" + code);
+            }
+            catch (InvalidOperationException ex) when (ex.Message.EndsWith("42"))
+            {
+                caught = 10;
+                throw;
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            caught += 32;
+        }
+        return caught;
+    }
 }
