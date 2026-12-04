@@ -12,10 +12,16 @@
 #include <string.h>
 
 #ifndef SVMONO_GL_SHIM_TEST
+#include <dirent.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <OpenGLES/ES3/gl.h>
 #include <OpenGLES/ES3/glext.h>
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
 #endif
 
 // ---- S3TC / DXT1 / DXT3 / DXT5 software decoders ----------------------------
@@ -509,16 +515,12 @@ static void encode_eac_alpha_block(const uint8_t a[16], uint8_t out[8]) {
     sv_write_be64(out, best_word);
 }
 
-size_t sv_rgba8_to_etc2(const uint8_t *src, int width, int height, int row_stride_px,
-                        int is_bgra, int with_alpha, uint8_t *dst) {
-    if (!src || !dst || width <= 0 || height <= 0)
-        return 0;
-    int stride = (row_stride_px > 0) ? row_stride_px : width;
-    int bw = (width + 3) / 4;
-    int bh = (height + 3) / 4;
-    uint8_t *out = dst;
-
-    for (int by = 0; by < bh; by++) {
+static void encode_etc2_row_slice(const uint8_t *src, int width, int height, int stride,
+                                  int is_bgra, int with_alpha, int bw, int by_start, int by_end,
+                                  uint8_t *dst) {
+    size_t blk_bytes = with_alpha ? 16u : 8u;
+    for (int by = by_start; by < by_end; by++) {
+        uint8_t *out = dst + ((size_t)by * (size_t)bw) * blk_bytes;
         for (int bx = 0; bx < bw; bx++) {
             uint8_t rgb[16][3];
             uint8_t alpha[16];
@@ -544,21 +546,73 @@ size_t sv_rgba8_to_etc2(const uint8_t *src, int width, int height, int row_strid
             out += 8;
         }
     }
-
-    return (size_t)(out - dst);
 }
 
-void sv_rgba8_downsample_2x(const uint8_t *src, int width, int height, int row_stride_px,
-                            int is_bgra, uint8_t *dst_rgba) {
-    if (!src || !dst_rgba || width < 2 || height < 2)
-        return;
-    int stride = (row_stride_px > 0) ? row_stride_px : width;
-    int out_w = width / 2;
-    int out_h = height / 2;
-    int r_off = is_bgra ? 2 : 0;
-    int b_off = is_bgra ? 0 : 2;
+#if defined(__APPLE__) && !defined(SVMONO_GL_SHIM_TEST)
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst;
+    int width;
+    int height;
+    int stride;
+    int is_bgra;
+    int with_alpha;
+    int bw;
+    int bh;
+    int rows_per_slice;
+} SvEtc2ParallelCtx;
 
-    for (int oy = 0; oy < out_h; oy++) {
+static void sv_etc2_parallel_worker(void *raw_ctx, size_t slice_idx) {
+    const SvEtc2ParallelCtx *c = (const SvEtc2ParallelCtx *)raw_ctx;
+    int by_start = (int)slice_idx * c->rows_per_slice;
+    int by_end = by_start + c->rows_per_slice;
+    if (by_end > c->bh) by_end = c->bh;
+    if (by_start < by_end) {
+        encode_etc2_row_slice(c->src, c->width, c->height, c->stride,
+                              c->is_bgra, c->with_alpha, c->bw, by_start, by_end, c->dst);
+    }
+}
+#endif
+
+size_t sv_rgba8_to_etc2(const uint8_t *src, int width, int height, int row_stride_px,
+                        int is_bgra, int with_alpha, uint8_t *dst) {
+    if (!src || !dst || width <= 0 || height <= 0)
+        return 0;
+    int stride = (row_stride_px > 0) ? row_stride_px : width;
+    int bw = (width + 3) / 4;
+    int bh = (height + 3) / 4;
+    size_t total_bytes = (size_t)bw * (size_t)bh * (with_alpha ? 16u : 8u);
+
+#if defined(__APPLE__) && !defined(SVMONO_GL_SHIM_TEST)
+    if ((size_t)bw * (size_t)bh >= 256u && bh >= 16) {
+        int rows_per_slice = (bh >= 128) ? 8 : 4;
+        size_t slices = (size_t)((bh + rows_per_slice - 1) / rows_per_slice);
+        SvEtc2ParallelCtx ctx = {
+            .src = src,
+            .dst = dst,
+            .width = width,
+            .height = height,
+            .stride = stride,
+            .is_bgra = is_bgra,
+            .with_alpha = with_alpha,
+            .bw = bw,
+            .bh = bh,
+            .rows_per_slice = rows_per_slice,
+        };
+        dispatch_apply_f(slices, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                         &ctx, sv_etc2_parallel_worker);
+        return total_bytes;
+    }
+#endif
+
+    encode_etc2_row_slice(src, width, height, stride, is_bgra, with_alpha, bw, 0, bh, dst);
+    return total_bytes;
+}
+
+static void downsample_2x_row_slice(const uint8_t *src, int stride, int out_w,
+                                    int r_off, int b_off, int oy_start, int oy_end,
+                                    uint8_t *dst_rgba) {
+    for (int oy = oy_start; oy < oy_end; oy++) {
         const uint8_t *row0 = src + ((size_t)(oy * 2)     * (size_t)stride) * 4;
         const uint8_t *row1 = src + ((size_t)(oy * 2 + 1) * (size_t)stride) * 4;
         uint8_t *dst = dst_rgba + ((size_t)oy * (size_t)out_w) * 4;
@@ -574,6 +628,198 @@ void sv_rgba8_downsample_2x(const uint8_t *src, int width, int height, int row_s
             dst += 4;
         }
     }
+}
+
+#if defined(__APPLE__) && !defined(SVMONO_GL_SHIM_TEST)
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst_rgba;
+    int stride;
+    int out_w;
+    int out_h;
+    int r_off;
+    int b_off;
+    int rows_per_slice;
+} SvDownsampleParallelCtx;
+
+static void sv_downsample_parallel_worker(void *raw_ctx, size_t slice_idx) {
+    const SvDownsampleParallelCtx *c = (const SvDownsampleParallelCtx *)raw_ctx;
+    int y0 = (int)slice_idx * c->rows_per_slice;
+    int y1 = y0 + c->rows_per_slice;
+    if (y1 > c->out_h) y1 = c->out_h;
+    if (y0 < y1) {
+        downsample_2x_row_slice(c->src, c->stride, c->out_w, c->r_off, c->b_off, y0, y1, c->dst_rgba);
+    }
+}
+#endif
+
+void sv_rgba8_downsample_2x(const uint8_t *src, int width, int height, int row_stride_px,
+                            int is_bgra, uint8_t *dst_rgba) {
+    if (!src || !dst_rgba || width < 2 || height < 2)
+        return;
+    int stride = (row_stride_px > 0) ? row_stride_px : width;
+    int out_w = width / 2;
+    int out_h = height / 2;
+    int r_off = is_bgra ? 2 : 0;
+    int b_off = is_bgra ? 0 : 2;
+
+#if defined(__APPLE__) && !defined(SVMONO_GL_SHIM_TEST)
+    if ((size_t)out_w * (size_t)out_h >= 65536u && out_h >= 128) {
+        int rows_per_slice = 64;
+        size_t slices = (size_t)((out_h + rows_per_slice - 1) / rows_per_slice);
+        SvDownsampleParallelCtx ctx = {
+            .src = src,
+            .dst_rgba = dst_rgba,
+            .stride = stride,
+            .out_w = out_w,
+            .out_h = out_h,
+            .r_off = r_off,
+            .b_off = b_off,
+            .rows_per_slice = rows_per_slice,
+        };
+        dispatch_apply_f(slices, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                         &ctx, sv_downsample_parallel_worker);
+        return;
+    }
+#endif
+
+    downsample_2x_row_slice(src, stride, out_w, r_off, b_off, 0, out_h, dst_rgba);
+}
+
+// ---- Fast 128-bit Pixel Hash & On-Disk ETC2 Pre-Cache Codec -----------------
+
+static inline uint64_t sv_rotl64(uint64_t x, int k) {
+    return (x << k) | (x >> (64 - k));
+}
+
+static inline uint64_t sv_fmix64(uint64_t k) {
+    k ^= k >> 33;
+    k *= 0xFF51AFD7ED558CCDULL;
+    k ^= k >> 33;
+    k *= 0xC4CEB9FE1A85EC53ULL;
+    k ^= k >> 33;
+    return k;
+}
+
+static void hash_bytes_chunk(const uint8_t *p, size_t len, uint64_t *h1, uint64_t *h2) {
+    uint64_t a = *h1;
+    uint64_t b = *h2;
+    const uint64_t c1 = 0x87C37B91114253D5ULL;
+    const uint64_t c2 = 0x4CF5AD432745937FULL;
+
+    while (len >= 16) {
+        uint64_t k1, k2;
+        memcpy(&k1, p, 8);
+        memcpy(&k2, p + 8, 8);
+        k1 *= c1; k1 = sv_rotl64(k1, 31); k1 *= c2;
+        a ^= k1; a = sv_rotl64(a, 27); a += b; a = a * 5 + 0x52DCE729ULL;
+        k2 *= c2; k2 = sv_rotl64(k2, 33); k2 *= c1;
+        b ^= k2; b = sv_rotl64(b, 31); b += a; b = b * 5 + 0x38495AB5ULL;
+        p += 16;
+        len -= 16;
+    }
+    if (len > 0) {
+        uint64_t tail[2] = { 0, 0 };
+        memcpy(tail, p, len);
+        uint64_t k1 = tail[0] * c1; k1 = sv_rotl64(k1, 31); k1 *= c2; a ^= k1;
+        uint64_t k2 = tail[1] * c2; k2 = sv_rotl64(k2, 33); k2 *= c1; b ^= k2;
+    }
+    *h1 = a;
+    *h2 = b;
+}
+
+void sv_rgba8_hash128(const uint8_t *src, int width, int height, int row_stride_px,
+                      int is_bgra, uint8_t scale, uint64_t out_hash[2]) {
+    if (!out_hash) return;
+    out_hash[0] = 0;
+    out_hash[1] = 0;
+    if (!src || width <= 0 || height <= 0) return;
+
+    int stride = (row_stride_px > 0) ? row_stride_px : width;
+    uint64_t meta = ((uint64_t)(uint32_t)width << 32) | (uint64_t)(uint32_t)height;
+    uint64_t flags = ((uint64_t)(is_bgra ? 1u : 0u) << 8) | (uint64_t)scale;
+    uint64_t h1 = sv_fmix64(meta ^ 0x5356455443325631ULL);
+    uint64_t h2 = sv_fmix64(flags ^ (meta * 0x9E3779B97F4A7C15ULL));
+
+    size_t row_bytes = (size_t)width * 4u;
+    if (stride == width) {
+        hash_bytes_chunk(src, row_bytes * (size_t)height, &h1, &h2);
+    } else {
+        for (int y = 0; y < height; y++) {
+            const uint8_t *row = src + ((size_t)y * (size_t)stride) * 4u;
+            hash_bytes_chunk(row, row_bytes, &h1, &h2);
+        }
+    }
+
+    size_t total_len = row_bytes * (size_t)height;
+    h1 ^= (uint64_t)total_len;
+    h2 ^= (uint64_t)total_len;
+    h1 += h2;
+    h2 += h1;
+    h1 = sv_fmix64(h1);
+    h2 = sv_fmix64(h2);
+    h1 += h2;
+    h2 += h1;
+    out_hash[0] = h1;
+    out_hash[1] = h2;
+}
+
+static inline void sv_write_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static inline uint32_t sv_read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+#define SV_ETC2_CACHE_MAGIC   0x32455653u /* "SVE2" */
+#define SV_ETC2_CACHE_VERSION 1u
+
+int sv_etc2_cache_encode_header(uint8_t out_hdr[32], int orig_w, int orig_h,
+                                int enc_w, int enc_h, int with_alpha, uint8_t scale, uint32_t data_size) {
+    if (!out_hdr || orig_w <= 0 || orig_h <= 0 || enc_w <= 0 || enc_h <= 0 || data_size == 0)
+        return 0;
+    memset(out_hdr, 0, 32);
+    sv_write_le32(out_hdr + 0, SV_ETC2_CACHE_MAGIC);
+    sv_write_le32(out_hdr + 4, SV_ETC2_CACHE_VERSION);
+    sv_write_le32(out_hdr + 8, (uint32_t)orig_w);
+    sv_write_le32(out_hdr + 12, (uint32_t)orig_h);
+    sv_write_le32(out_hdr + 16, (uint32_t)enc_w);
+    sv_write_le32(out_hdr + 20, (uint32_t)enc_h);
+    out_hdr[24] = with_alpha ? 1u : 0u;
+    out_hdr[25] = scale ? scale : 1u;
+    out_hdr[26] = 0;
+    out_hdr[27] = 0;
+    sv_write_le32(out_hdr + 28, data_size);
+    return 1;
+}
+
+int sv_etc2_cache_decode_header(const uint8_t hdr[32], int expected_orig_w, int expected_orig_h,
+                                uint8_t expected_scale, int *out_enc_w, int *out_enc_h,
+                                int *out_with_alpha, uint32_t *out_data_size) {
+    if (!hdr) return 0;
+    if (sv_read_le32(hdr + 0) != SV_ETC2_CACHE_MAGIC) return 0;
+    if (sv_read_le32(hdr + 4) != SV_ETC2_CACHE_VERSION) return 0;
+    int ow = (int)sv_read_le32(hdr + 8);
+    int oh = (int)sv_read_le32(hdr + 12);
+    int ew = (int)sv_read_le32(hdr + 16);
+    int eh = (int)sv_read_le32(hdr + 20);
+    uint8_t wa = hdr[24];
+    uint8_t sc = hdr[25];
+    uint32_t sz = sv_read_le32(hdr + 28);
+    if (ow != expected_orig_w || oh != expected_orig_h) return 0;
+    if (sc != expected_scale || (wa != 0 && wa != 1)) return 0;
+    if (ew <= 0 || eh <= 0) return 0;
+    uint64_t expected_sz = (uint64_t)((ew + 3) / 4) * (uint64_t)((eh + 3) / 4) * (wa ? 16ULL : 8ULL);
+    if (expected_sz == 0 || expected_sz != (uint64_t)sz) return 0;
+    if (out_enc_w) *out_enc_w = ew;
+    if (out_enc_h) *out_enc_h = eh;
+    if (out_with_alpha) *out_with_alpha = (int)wa;
+    if (out_data_size) *out_data_size = sz;
+    return 1;
 }
 
 // ---- Desktop GLSL -> OpenGL ES GLSL sanitizer -------------------------------
@@ -735,13 +981,148 @@ static SvTexInfo g_tex_table[SV_TEX_SLOTS];
 static uint64_t g_vram_saved_bytes = 0;
 static uint64_t g_vram_last_logged_mb = 0;
 static uint32_t g_vram_compressed_count = 0;
+static uint32_t g_vram_cache_hits = 0;
 static _Atomic int g_startup_complete = 0;
 static _Atomic uint64_t g_live_compressed_bytes = 0;
 static _Atomic uint64_t g_live_uncompressed_bytes = 0;
 
+// Persistent on-disk ETC2 texture pre-cache (Documents/svetc2_cache, bounded at 512 MB).
+#define SV_ETC2_CACHE_MAX_BYTES (512ULL * 1024ULL * 1024ULL)
+#define SV_ETC2_CACHE_MIN_RGBA_BYTES (1024u * 1024u)
+static char g_etc2_cache_dir[1024] = {0};
+static _Atomic uint64_t g_etc2_cache_bytes = 0;
+
 __attribute__((visibility("default")))
 void sv_gl_set_startup_complete(int complete) {
     atomic_store(&g_startup_complete, complete ? 1 : 0);
+}
+
+__attribute__((visibility("default")))
+void sv_gl_set_etc2_cache_dir(const char *dir_path) {
+    if (!dir_path || !dir_path[0]) {
+        g_etc2_cache_dir[0] = '\0';
+        atomic_store(&g_etc2_cache_bytes, 0);
+        return;
+    }
+    snprintf(g_etc2_cache_dir, sizeof(g_etc2_cache_dir), "%s", dir_path);
+    mkdir(g_etc2_cache_dir, 0755);
+
+    uint64_t total = 0;
+    uint32_t count = 0;
+    DIR *d = opendir(g_etc2_cache_dir);
+    if (d) {
+        struct dirent *ent;
+        char full[1400];
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            size_t nlen = strlen(ent->d_name);
+            snprintf(full, sizeof(full), "%s/%s", g_etc2_cache_dir, ent->d_name);
+            if (nlen > 4 && strcmp(ent->d_name + nlen - 4, ".tmp") == 0) {
+                unlink(full);
+                continue;
+            }
+            struct stat st;
+            if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
+                total += (uint64_t)st.st_size;
+                count++;
+            }
+        }
+        closedir(d);
+    }
+    atomic_store(&g_etc2_cache_bytes, total);
+    char msg[220];
+    snprintf(msg, sizeof(msg), "gl_shim: ETC2 disk cache ready (%u files, %llu MB / %llu MB max)",
+             count, (unsigned long long)(total >> 20), (unsigned long long)(SV_ETC2_CACHE_MAX_BYTES >> 20));
+    sv_bridge_log_line(msg);
+}
+
+__attribute__((visibility("default")))
+void sv_gl_clear_etc2_cache(void) {
+    if (!g_etc2_cache_dir[0]) return;
+    DIR *d = opendir(g_etc2_cache_dir);
+    if (d) {
+        struct dirent *ent;
+        char full[1400];
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            snprintf(full, sizeof(full), "%s/%s", g_etc2_cache_dir, ent->d_name);
+            unlink(full);
+        }
+        closedir(d);
+    }
+    atomic_store(&g_etc2_cache_bytes, 0);
+}
+
+static void etc2_cache_build_path(const uint64_t hash[2], char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s/%016llx_%016llx.etc2",
+             g_etc2_cache_dir,
+             (unsigned long long)hash[0],
+             (unsigned long long)hash[1]);
+}
+
+static uint8_t *etc2_cache_try_load(const uint64_t hash[2], int orig_w, int orig_h, uint8_t scale,
+                                    int *out_enc_w, int *out_enc_h, int *out_with_alpha, size_t *out_size) {
+    char path[1200];
+    etc2_cache_build_path(hash, path, sizeof(path));
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+
+    uint8_t hdr[32];
+    if (fread(hdr, 1, 32, f) != 32) {
+        fclose(f);
+        return NULL;
+    }
+    int ew = 0, eh = 0, wa = 0;
+    uint32_t data_sz = 0;
+    if (!sv_etc2_cache_decode_header(hdr, orig_w, orig_h, scale, &ew, &eh, &wa, &data_sz)) {
+        fclose(f);
+        unlink(path);
+        return NULL;
+    }
+    uint8_t *buf = (uint8_t *)malloc(data_sz);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    if (fread(buf, 1, data_sz, f) != data_sz) {
+        free(buf);
+        fclose(f);
+        unlink(path);
+        return NULL;
+    }
+    fclose(f);
+    *out_enc_w = ew;
+    *out_enc_h = eh;
+    *out_with_alpha = wa;
+    *out_size = (size_t)data_sz;
+    return buf;
+}
+
+static void etc2_cache_store(const uint64_t hash[2], int orig_w, int orig_h, int enc_w, int enc_h,
+                             int with_alpha, uint8_t scale, const uint8_t *etc_buf, size_t etc_size) {
+    if (!g_etc2_cache_dir[0] || !etc_buf || etc_size == 0 || etc_size > 0x7FFFFFFFu)
+        return;
+    uint64_t cur = atomic_load(&g_etc2_cache_bytes);
+    if (cur + 32u + etc_size > SV_ETC2_CACHE_MAX_BYTES)
+        return;
+
+    uint8_t hdr[32];
+    if (!sv_etc2_cache_encode_header(hdr, orig_w, orig_h, enc_w, enc_h, with_alpha, scale, (uint32_t)etc_size))
+        return;
+
+    char path[1200], tmp_path[1220];
+    etc2_cache_build_path(hash, path, sizeof(path));
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) return;
+    int ok = (fwrite(hdr, 1, 32, f) == 32 && fwrite(etc_buf, 1, etc_size, f) == etc_size);
+    if (fclose(f) != 0) ok = 0;
+    if (ok && rename(tmp_path, path) == 0) {
+        atomic_fetch_add(&g_etc2_cache_bytes, 32u + (uint64_t)etc_size);
+    } else {
+        unlink(tmp_path);
+    }
 }
 
 __attribute__((visibility("default")))
@@ -1214,10 +1595,10 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         (internalformat == GL_RGBA || internalformat == GL_RGBA8 || internalformat == GL_DESKTOP_BGRA)) {
         GLint row_len = 0;
         glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_len);
+        int want_etc2 = 0;
         if (level == 0) {
             if (should_compress_texture_etc2(width, height)) {
-                int has_alpha = sv_rgba8_has_alpha((const uint8_t *)pixels, width, height, row_len);
-                target_mode = has_alpha ? SV_TEX_MODE_ETC2_RGBA : SV_TEX_MODE_ETC2_RGB;
+                want_etc2 = 1;
                 if (should_downsample_2x_before_etc2(width, height))
                     target_scale = 2;
             }
@@ -1225,50 +1606,83 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
             uint8_t base_mode = SV_TEX_MODE_RGBA8;
             uint8_t base_scale = 1;
             if (tex_table_get(bound_tex, NULL, NULL, NULL, &base_mode, &base_scale) && base_mode != SV_TEX_MODE_RGBA8) {
+                want_etc2 = 1;
                 target_mode = base_mode;
                 target_scale = (base_scale == 2 && width >= 2 && height >= 2) ? 2 : 1;
             }
         }
 
-        if (target_mode == SV_TEX_MODE_ETC2_RGB || target_mode == SV_TEX_MODE_ETC2_RGBA) {
-            int with_alpha = (target_mode == SV_TEX_MODE_ETC2_RGBA);
+        if (want_etc2) {
+            size_t rgba8_bytes = (size_t)width * (size_t)height * 4u;
+            int use_disk_cache = (level == 0 && g_etc2_cache_dir[0] != '\0' && rgba8_bytes >= SV_ETC2_CACHE_MIN_RGBA_BYTES);
+            uint64_t cache_hash[2] = { 0, 0 };
             int enc_w = width;
             int enc_h = height;
-            int enc_stride = row_len;
-            int enc_bgra = orig_is_bgra;
-            const uint8_t *enc_src = (const uint8_t *)pixels;
-            uint8_t *half_buf = NULL;
+            int with_alpha = 1;
+            uint8_t *etc_buf = NULL;
+            size_t etc_size = 0;
+            int cache_hit = 0;
 
-            if (target_scale == 2 && width >= 2 && height >= 2) {
-                enc_w = width / 2;
-                enc_h = height / 2;
-                half_buf = (uint8_t *)malloc((size_t)enc_w * (size_t)enc_h * 4);
-                if (half_buf) {
-                    sv_rgba8_downsample_2x((const uint8_t *)pixels, width, height, row_len, orig_is_bgra, half_buf);
-                    enc_src = half_buf;
-                    enc_stride = enc_w;
-                    enc_bgra = 0;
-                } else {
-                    target_scale = 1;
-                    enc_w = width;
-                    enc_h = height;
+            if (use_disk_cache) {
+                sv_rgba8_hash128((const uint8_t *)pixels, width, height, row_len, orig_is_bgra, target_scale, cache_hash);
+                etc_buf = etc2_cache_try_load(cache_hash, width, height, target_scale,
+                                              &enc_w, &enc_h, &with_alpha, &etc_size);
+                if (etc_buf) {
+                    cache_hit = 1;
+                    target_mode = with_alpha ? SV_TEX_MODE_ETC2_RGBA : SV_TEX_MODE_ETC2_RGB;
+                    g_vram_cache_hits++;
                 }
             }
 
-            size_t bw = (size_t)((enc_w + 3) / 4);
-            size_t bh = (size_t)((enc_h + 3) / 4);
-            size_t etc_size = bw * bh * (with_alpha ? 16u : 8u);
-            uint8_t *etc_buf = (uint8_t *)malloc(etc_size);
-            if (etc_buf) {
-                sv_rgba8_to_etc2(enc_src, enc_w, enc_h, enc_stride, enc_bgra, with_alpha, etc_buf);
+            if (!etc_buf) {
+                if (level == 0) {
+                    with_alpha = sv_rgba8_has_alpha((const uint8_t *)pixels, width, height, row_len);
+                    target_mode = with_alpha ? SV_TEX_MODE_ETC2_RGBA : SV_TEX_MODE_ETC2_RGB;
+                } else {
+                    with_alpha = (target_mode == SV_TEX_MODE_ETC2_RGBA);
+                }
+
+                int enc_stride = row_len;
+                int enc_bgra = orig_is_bgra;
+                const uint8_t *enc_src = (const uint8_t *)pixels;
+                uint8_t *half_buf = NULL;
+
+                if (target_scale == 2 && width >= 2 && height >= 2) {
+                    enc_w = width / 2;
+                    enc_h = height / 2;
+                    half_buf = (uint8_t *)malloc((size_t)enc_w * (size_t)enc_h * 4u);
+                    if (half_buf) {
+                        sv_rgba8_downsample_2x((const uint8_t *)pixels, width, height, row_len, orig_is_bgra, half_buf);
+                        enc_src = half_buf;
+                        enc_stride = enc_w;
+                        enc_bgra = 0;
+                    } else {
+                        target_scale = 1;
+                        enc_w = width;
+                        enc_h = height;
+                    }
+                }
+
+                size_t bw = (size_t)((enc_w + 3) / 4);
+                size_t bh = (size_t)((enc_h + 3) / 4);
+                etc_size = bw * bh * (with_alpha ? 16u : 8u);
+                etc_buf = (uint8_t *)malloc(etc_size);
+                if (etc_buf) {
+                    sv_rgba8_to_etc2(enc_src, enc_w, enc_h, enc_stride, enc_bgra, with_alpha, etc_buf);
+                    if (use_disk_cache) {
+                        etc2_cache_store(cache_hash, width, height, enc_w, enc_h, with_alpha, target_scale, etc_buf, etc_size);
+                    }
+                }
                 if (half_buf) free(half_buf);
+            }
+
+            if (etc_buf) {
                 GLenum etc_fmt = with_alpha ? GL_COMPRESSED_RGBA8_ETC2_EAC : GL_COMPRESSED_RGB8_ETC2;
                 glCompressedTexImage2D(target, level, etc_fmt, enc_w, enc_h, 0, (GLsizei)etc_size, etc_buf);
                 free(etc_buf);
                 if (level == 0) {
                     if (bound_tex)
                         tex_table_set(bound_tex, width, height, GL_RGBA, target_mode, target_scale, (uint32_t)etc_size);
-                    size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
                     if (rgba8_bytes > etc_size)
                         g_vram_saved_bytes += (rgba8_bytes - etc_size);
                     g_vram_compressed_count++;
@@ -1277,18 +1691,19 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                         g_vram_last_logged_mb = saved_mb;
                         int live_etc = 0, live_raw = 0;
                         sv_gl_get_vram_stats_mb(&live_etc, &live_raw);
-                        char msg[220];
+                        char msg[240];
                         snprintf(msg, sizeof(msg),
-                                 "gl_shim: ETC2 auto-compressed %u textures (saved ~%llu MB, live %d MB etc2 + %d MB raw, latest %dx%d %s%s)",
-                                 g_vram_compressed_count, (unsigned long long)saved_mb, live_etc, live_raw,
-                                 (int)width, (int)height, with_alpha ? "RGBA8bpp" : "RGB4bpp",
-                                 target_scale == 2 ? " 2x-down" : "");
+                                 "gl_shim: ETC2 %u tex (hits=%u, saved ~%llu MB, live %d MB etc2 + %d MB raw, latest %dx%d %s%s%s)",
+                                 g_vram_compressed_count, g_vram_cache_hits, (unsigned long long)saved_mb,
+                                 live_etc, live_raw, (int)width, (int)height,
+                                 with_alpha ? "RGBA8bpp" : "RGB4bpp",
+                                 target_scale == 2 ? " 2x-down" : "",
+                                 cache_hit ? " [cache]" : "");
                         sv_bridge_log_line(msg);
                     }
                 }
                 return;
             }
-            if (half_buf) free(half_buf);
             target_mode = SV_TEX_MODE_RGBA8;
             target_scale = 1;
         }

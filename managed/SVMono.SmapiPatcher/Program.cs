@@ -232,6 +232,52 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
         Console.WriteLine("  Hooked SCore.LoadMods (live mod/Entry/ready progress bar)");
     }
 
+    // 6c. Hook SCore.OnLoadStageChanged & SCore.OnNewDayAfterFade so New Game, Save Load, and Overnight transitions
+    //     display a live progress HUD instead of a silent multi-minute black screen.
+    MethodDefinition? onLoadStage = scoreType.Methods.FirstOrDefault(m => m.Name == "OnLoadStageChanged" && m.Parameters.Count == 1 && m.HasBody);
+    if (onLoadStage != null)
+    {
+        MethodReference hookStage = mod.ImportReference(RequireMethod(hooksType, "OnLoadStageChanged", 1));
+        onLoadStage.Body.SimplifyMacros();
+        ILProcessor il = onLoadStage.Body.GetILProcessor();
+        Instruction first = onLoadStage.Body.Instructions[0];
+        il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
+        il.InsertBefore(first, il.Create(OpCodes.Call, hookStage));
+        onLoadStage.Body.OptimizeMacros();
+        Console.WriteLine("  Hooked SCore.OnLoadStageChanged (in-game load/save transition banner)");
+    }
+
+    MethodDefinition? onNewDay = scoreType.Methods.FirstOrDefault(m => m.Name == "OnNewDayAfterFade" && m.Parameters.Count == 0 && m.HasBody);
+    if (onNewDay != null)
+    {
+        MethodReference hookDay = mod.ImportReference(RequireMethod(hooksType, "OnNewDayTransition", 0));
+        onNewDay.Body.SimplifyMacros();
+        ILProcessor il = onNewDay.Body.GetILProcessor();
+        il.InsertBefore(onNewDay.Body.Instructions[0], il.Create(OpCodes.Call, hookDay));
+        onNewDay.Body.OptimizeMacros();
+        Console.WriteLine("  Hooked SCore.OnNewDayAfterFade (overnight transition banner)");
+    }
+
+    // 6d. Hook Monitor.LogImpl to rate-limit per-frame identical mod error storms (e.g. 15 NRE/sec during cutscenes)
+    //     without losing unique errors or stack traces.
+    TypeDefinition? monitorType = mod.GetType("StardewModdingAPI.Framework.Monitor");
+    MethodDefinition? logImpl = monitorType?.Methods.FirstOrDefault(m => m.Name == "LogImpl" && m.Parameters.Count == 3 && m.HasBody);
+    if (logImpl != null)
+    {
+        MethodReference allowLog = mod.ImportReference(RequireMethod(hooksType, "ShouldAllowSmapiLog", 3));
+        logImpl.Body.SimplifyMacros();
+        ILProcessor il = logImpl.Body.GetILProcessor();
+        Instruction first = logImpl.Body.Instructions[0];
+        il.InsertBefore(first, il.Create(OpCodes.Ldarg_1));
+        il.InsertBefore(first, il.Create(OpCodes.Ldarg_2));
+        il.InsertBefore(first, il.Create(OpCodes.Ldarg_3));
+        il.InsertBefore(first, il.Create(OpCodes.Call, allowLog));
+        il.InsertBefore(first, il.Create(OpCodes.Brtrue, first));
+        il.InsertBefore(first, il.Create(OpCodes.Ret));
+        logImpl.Body.OptimizeMacros();
+        Console.WriteLine("  Hooked Monitor.LogImpl (duplicate-log storm throttle)");
+    }
+
     // 7. Replace BaseContentManager.RawLoad<T>'s GetFunctionPointer + Activator.CreateInstance(Func<string,T>)
     //    hack with a direct non-virtual CIL `call ContentManager::Load<T>(string)`.
     //    On Mono 9 Interpreter (MONO_AOT_MODE_INTERP), MethodHandle.GetFunctionPointer() returns a native AOT
@@ -458,7 +504,7 @@ static void PatchBaseContentManagerRawLoad(ModuleDefinition mod, MethodDefinitio
     var loadGim = new GenericInstanceMethod(loadDef);
     loadGim.GenericArguments.Add(rawLoad.GenericParameters[0]);
 
-    FieldReference startupDoneField = mod.ImportReference(hooksType.Fields.First(f => f.Name == "StartupCompleted"));
+    FieldReference trackLoadsField = mod.ImportReference(hooksType.Fields.First(f => f.Name == "TrackAssetLoads"));
     MethodReference onAssetLoaded = mod.ImportReference(RequireMethod(hooksType, "OnStartupAssetLoaded", 1));
 
     body.Instructions.Clear();
@@ -468,8 +514,8 @@ static void PatchBaseContentManagerRawLoad(ModuleDefinition mod, MethodDefinitio
 
     ILProcessor il = body.GetILProcessor();
     Instruction afterProgress = il.Create(OpCodes.Ldarg_2);
-    il.Append(il.Create(OpCodes.Ldsfld, startupDoneField));
-    il.Append(il.Create(OpCodes.Brtrue, afterProgress));
+    il.Append(il.Create(OpCodes.Ldsfld, trackLoadsField));
+    il.Append(il.Create(OpCodes.Brfalse, afterProgress));
     il.Append(il.Create(OpCodes.Ldarg_1));
     il.Append(il.Create(OpCodes.Callvirt, getNameRef));
     il.Append(il.Create(OpCodes.Call, onAssetLoaded));
@@ -780,6 +826,19 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             il.Emit(OpCodes.Call, getIosLang);
             il.Emit(OpCodes.Ret);
             Console.WriteLine("  Stardew Valley.dll: LocalizedContentManager.GetDefaultLanguageCode -> iOS system locale");
+        }
+
+        // Hook SaveGame.Save() entry so saving immediately displays the live progress HUD (prevents silent black screen confusion).
+        TypeDefinition? saveGameType = mod.GetType("StardewValley.SaveGame");
+        MethodDefinition? saveGameSave = saveGameType?.Methods.FirstOrDefault(m => m.Name == "Save" && m.Parameters.Count == 0 && m.HasBody);
+        if (saveGameSave != null && hooksForGame != null)
+        {
+            MethodReference onSaveStarted = mod.ImportReference(RequireMethod(hooksForGame, "OnSaveGameStarted", 0));
+            saveGameSave.Body.SimplifyMacros();
+            ILProcessor il = saveGameSave.Body.GetILProcessor();
+            il.InsertBefore(saveGameSave.Body.Instructions[0], il.Create(OpCodes.Call, onSaveStarted));
+            saveGameSave.Body.OptimizeMacros();
+            Console.WriteLine("  Stardew Valley.dll: SaveGame.Save -> SmapiRuntimeHooks.OnSaveGameStarted()");
         }
 
         resolver.SynthesizeMissing(mod);

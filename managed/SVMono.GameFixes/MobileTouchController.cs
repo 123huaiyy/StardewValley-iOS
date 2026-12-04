@@ -38,11 +38,18 @@ public static class MobileTouchController
     private static FieldInfo? viewportField;
     private static FieldInfo? keyboardDispatcherField;
     private static PropertyInfo? kbSubscriberProp;
+    private static PropertyInfo? isSavingProp;
+    private static PropertyInfo? gameModeProp;
+    private static PropertyInfo? fadeAlphaProp;
     private static PropertyInfo? zoomLevelProp;
     private static FieldInfo? zoomLevelField;
     private static FieldInfo? uiScaleField;
+    private static object? cachedOptions;
     private static object? lastTextSubscriber;
     private static int autoAttackCooldown;
+    private static int frameTickCounter;
+    private static int visibleFramesDuringTransition;
+    private static int prolongedBlackFrames;
     private static bool wasResigning;
     private static int startupTickCount;
     private static bool startupHudDismissed;
@@ -84,7 +91,11 @@ public static class MobileTouchController
             else
             {
                 MemoryPressureGuard.CheckOnTick();
+                if ((frameTickCounter & 7) == 0)
+                    UpdateTransitionBanner();
             }
+
+            frameTickCounter++;
 
             // 1. Background resign safety: flush reports cleanly when going background.
             bool resigning = NativeIsResigningActive() != 0;
@@ -96,7 +107,7 @@ public static class MobileTouchController
             if (resigning)
                 return;
 
-            object? options = optionsField?.GetValue(null);
+            object? options = cachedOptions ?? (cachedOptions = optionsField?.GetValue(null));
             if (options != null && !defaultsApplied)
             {
                 defaultsApplied = true;
@@ -110,8 +121,9 @@ public static class MobileTouchController
                 AdjustZoom(options, zoomDelta);
             }
 
-            // 3. Auto-open iOS keyboard prompt when a Stardew TextBox gains focus
-            CheckTextInputSubscriber();
+            // 3. Auto-open iOS keyboard prompt when a Stardew TextBox gains focus (10 Hz check avoids per-frame reflection)
+            if ((frameTickCounter % 6) == 0)
+                CheckTextInputSubscriber();
 
             // 4. Optional Tap-to-Move / Auto-Attack when in active gameplay (no menu open)
             object? activeMenu = activeMenuProp?.GetValue(null);
@@ -164,6 +176,9 @@ public static class MobileTouchController
         currentLocationProp = game1Type.GetProperty("currentLocation", BindingFlags.Public | BindingFlags.Static);
         viewportField = game1Type.GetField("viewport", BindingFlags.Public | BindingFlags.Static);
         keyboardDispatcherField = game1Type.GetField("keyboardDispatcher", BindingFlags.Public | BindingFlags.Static);
+        isSavingProp = game1Type.GetProperty("IsSaving", BindingFlags.Public | BindingFlags.Static);
+        gameModeProp = game1Type.GetProperty("gameMode", BindingFlags.Public | BindingFlags.Static);
+        fadeAlphaProp = game1Type.GetProperty("fadeToBlackAlpha", BindingFlags.Public | BindingFlags.Static);
 
         Type? optsType = svAsm.GetType("StardewValley.Options");
         if (optsType != null)
@@ -179,6 +194,65 @@ public static class MobileTouchController
         Type? kbType = svAsm.GetType("StardewValley.KeyboardDispatcher");
         if (kbType != null)
             kbSubscriberProp = kbType.GetProperty("Subscriber", BindingFlags.Public | BindingFlags.Instance);
+    }
+
+    private static void UpdateTransitionBanner()
+    {
+        try
+        {
+            bool isSaving = isSavingProp?.GetValue(null) is bool s && s;
+            int mode = gameModeProp?.GetValue(null) is byte m ? m : 3;
+            float fadeAlpha = fadeAlphaProp?.GetValue(null) is float fa ? fa : 0f;
+
+            if (isSaving)
+            {
+                visibleFramesDuringTransition = 0;
+                prolongedBlackFrames = 0;
+                if (!SmapiRuntimeHooks.InGameTransitionActive)
+                    SmapiRuntimeHooks.OnSaveGameStarted();
+                return;
+            }
+
+            // Loading gameMode (6 = loadingMode, 2 = newGameMode, 1 = loadScreenGameMode) keeps transition HUD visible.
+            bool inLoadingMode = (mode == 1 || mode == 2 || mode == 6);
+            bool screenIsBlack = fadeAlpha >= 0.96f;
+
+            if (SmapiRuntimeHooks.InGameTransitionActive)
+            {
+                if (!inLoadingMode && (mode == 0 || fadeAlpha < 0.85f))
+                {
+                    visibleFramesDuringTransition++;
+                    if (visibleFramesDuringTransition >= 3)
+                    {
+                        visibleFramesDuringTransition = 0;
+                        prolongedBlackFrames = 0;
+                        SmapiRuntimeHooks.EndInGameTransition();
+                    }
+                }
+                else
+                {
+                    visibleFramesDuringTransition = 0;
+                }
+                return;
+            }
+
+            // Fallback safety net: if the game sits on a solid black fade for > ~2.5s during overnight/warp/init,
+            // surface a live progress banner so it never looks frozen/black-screened.
+            if (inLoadingMode || (mode == 3 && screenIsBlack))
+            {
+                prolongedBlackFrames++;
+                if (prolongedBlackFrames >= 18)
+                {
+                    prolongedBlackFrames = 0;
+                    SmapiRuntimeHooks.BeginInGameTransition(0.50f, "正在切换场景与加载模组...");
+                }
+            }
+            else
+            {
+                prolongedBlackFrames = 0;
+            }
+        }
+        catch { }
     }
 
     private static void ApplyMobileDefaults(object options)

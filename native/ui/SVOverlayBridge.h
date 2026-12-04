@@ -37,6 +37,7 @@ const char *sv_bridge_get_mods_dir(void);
 const char *sv_bridge_get_dotnet_dir(void);
 void sv_bridge_get_memory_snapshot(int *out_footprint_mb, int *out_total_mb);
 void sv_bridge_log_line(const char *msg);
+void sv_gl_clear_etc2_cache(void);
 
 #ifdef __cplusplus
 }

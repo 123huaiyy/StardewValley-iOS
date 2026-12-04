@@ -147,6 +147,27 @@ try
     MemoryPressureGuard.OnTextureAllocating(4096, 4096);
     MemoryPressureGuard.ForceReclaim("unit-test");
     Assert(true, "MemoryPressureGuard & ModCompatRewriter.ReleaseCachedGameModule executed cleanly");
+
+    // 10. Verify SMAPI duplicate-log storm throttle & in-game transition banner lifecycle
+    SmapiRuntimeHooks.ResetLogThrottleForTesting();
+    int allowedStorm = 0;
+    for (int k = 0; k < 250; k++)
+    {
+        if (SmapiRuntimeHooks.ShouldAllowSmapiLog("MagicStardew", "Object reference not set to an instance of an object.", 4))
+            allowedStorm++;
+    }
+    Assert(allowedStorm == 7, $"Log storm throttle capped 250 identical errors to 7 (5 burst + #100 + #200, got {allowedStorm})");
+    Assert(SmapiRuntimeHooks.ShouldAllowSmapiLog("MagicStardew", "Different unique message", 4),
+        "Log storm throttle preserves unique messages from same mod");
+    SmapiRuntimeHooks.MarkStartupComplete();
+    SmapiRuntimeHooks.OnLoadStageChanged(1);
+    Assert(SmapiRuntimeHooks.InGameTransitionActive && SmapiRuntimeHooks.TrackAssetLoads,
+        "OnLoadStageChanged(CreatedBasicInfo) activates in-game transition HUD and asset tracking");
+    SmapiRuntimeHooks.OnSaveGameStarted();
+    Assert(SmapiRuntimeHooks.InGameTransitionActive, "OnSaveGameStarted keeps transition HUD active");
+    SmapiRuntimeHooks.EndInGameTransition();
+    Assert(!SmapiRuntimeHooks.InGameTransitionActive && !SmapiRuntimeHooks.TrackAssetLoads,
+        "EndInGameTransition cleanly clears transition HUD and disables gameplay asset tracking overhead");
 }
 finally
 {

@@ -12,9 +12,11 @@ extern "C" {
 void sv_gl_set_default_fbo(uint32_t fbo, uint32_t resolve_fbo);
 void sv_gl_set_drawable_size(int width, int height);
 
-// Signal when Title Screen startup is complete (switches ETC2 from UI-protective to full post-title mode)
-// and query live compressed vs uncompressed GPU texture residency in MB for bridge.log telemetry.
+// Signal when Title Screen startup is complete (switches ETC2 from UI-protective to full post-title mode),
+// configure persistent on-disk ETC2 pre-cache directory, and query live VRAM telemetry.
 void sv_gl_set_startup_complete(int complete);
+void sv_gl_set_etc2_cache_dir(const char *dir_path);
+void sv_gl_clear_etc2_cache(void);
 void sv_gl_get_vram_stats_mb(int *out_compressed_mb, int *out_uncompressed_mb);
 
 // Intercepted SDL_GL_GetProcAddress entry point for MonoGame DesktopGL -> iOS OpenGL ES 3.0.
@@ -43,6 +45,15 @@ size_t sv_rgba8_to_etc2(const uint8_t *src, int width, int height, int row_strid
 // used before ETC2 encoding for colossal >= 24 MB HD portrait/animation sheets (16x total VRAM reduction).
 void sv_rgba8_downsample_2x(const uint8_t *src, int width, int height, int row_stride_px,
                             int is_bgra, uint8_t *dst_rgba);
+
+// Fast 128-bit content hash & 32-byte header codec for persistent on-disk ETC2 texture pre-cache.
+void sv_rgba8_hash128(const uint8_t *src, int width, int height, int row_stride_px,
+                      int is_bgra, uint8_t scale, uint64_t out_hash[2]);
+int sv_etc2_cache_encode_header(uint8_t out_hdr[32], int orig_w, int orig_h,
+                                int enc_w, int enc_h, int with_alpha, uint8_t scale, uint32_t data_size);
+int sv_etc2_cache_decode_header(const uint8_t hdr[32], int expected_orig_w, int expected_orig_h,
+                                uint8_t expected_scale, int *out_enc_w, int *out_enc_h,
+                                int *out_with_alpha, uint32_t *out_data_size);
 
 // Returns a newly malloc'd sanitized GLSL ES shader string (caller frees).
 char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader);

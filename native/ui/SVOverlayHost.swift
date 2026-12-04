@@ -230,11 +230,14 @@ final class SVOverlayHost {
     }
 
     func pumpRunLoopDuringLoading(force: Bool = false) {
-        guard Thread.isMainThread, !gameLoopStarted, !isPumpingRunLoop else { return }
+        guard Thread.isMainThread, !isPumpingRunLoop else { return }
         guard overlayContainer != nil else { return }
-        ensureOverlayOnTop(in: nil)
+        if !gameLoopStarted {
+            ensureOverlayOnTop(in: nil)
+        }
         let now = CACurrentMediaTime()
-        if !force && (now - lastPumpUptime) < 0.13 {
+        let minInterval: CFTimeInterval = gameLoopStarted ? 0.22 : 0.13
+        if !force && (now - lastPumpUptime) < minInterval {
             return
         }
         lastPumpUptime = now

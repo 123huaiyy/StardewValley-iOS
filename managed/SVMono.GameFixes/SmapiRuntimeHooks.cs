@@ -34,13 +34,34 @@ public static class SmapiRuntimeHooks
     public static int LaunchedCodeModCount { get; private set; }
     public static int StreamedOggCount { get; private set; }
     public static bool StartupCompleted;
+    public static bool TrackAssetLoads = true;
+    public static bool InGameTransitionActive { get; private set; }
     public static bool IsPostLoadMods { get; private set; }
 
     private static long lastStatusTickMs;
     private static int pendingReportWrites;
     private static int loadedStartupAssetCount;
+    private static int transitionAssetCount;
     private static float currentProgress;
+    private static string transitionBaseLabel = "";
     private static readonly HashSet<string> ScannedModFolders = new(StringComparer.OrdinalIgnoreCase);
+
+    // Fixed-size ring cache for SMAPI duplicate-log storm throttling (eliminates per-frame mod error spam stutter).
+    private struct LogThrottleSlot
+    {
+        public string? Source;
+        public string? Message;
+        public long WindowStartMs;
+        public int Count;
+    }
+
+    private const int LogThrottleSlots = 32;
+    private const long LogThrottleWindowMs = 10_000;
+    private const int LogThrottleBurstLimit = 5;
+    private const int LogThrottleSampleEvery = 100;
+    private static readonly object LogThrottleLock = new();
+    private static readonly LogThrottleSlot[] LogSlots = new LogThrottleSlot[LogThrottleSlots];
+    private static int logSlotCursor;
 
     public static void ReportLoadingStatus(string status)
     {
@@ -226,17 +247,37 @@ public static class SmapiRuntimeHooks
 
     public static void OnStartupAssetLoaded(string? assetName)
     {
-        if (StartupCompleted || !IsPostLoadMods || string.IsNullOrEmpty(assetName))
+        if (string.IsNullOrEmpty(assetName))
             return;
 
-        loadedStartupAssetCount++;
-        long now = Environment.TickCount64;
-        if (loadedStartupAssetCount > 3 && now - lastStatusTickMs < 150)
+        if (!StartupCompleted)
+        {
+            if (!IsPostLoadMods)
+                return;
+
+            loadedStartupAssetCount++;
+            long now = Environment.TickCount64;
+            if (loadedStartupAssetCount > 3 && now - lastStatusTickMs < 150)
+                return;
+
+            lastStatusTickMs = now;
+            float progress = 0.85f + 0.13f * Math.Min(1f, loadedStartupAssetCount / 400f);
+            ReportLoadingProgress(progress, $"⑤ 加载贴图与立绘 ({loadedStartupAssetCount} 项) · {Shorten(assetName, 24)}");
+            return;
+        }
+
+        if (!InGameTransitionActive)
             return;
 
-        lastStatusTickMs = now;
-        float progress = 0.85f + 0.13f * Math.Min(1f, loadedStartupAssetCount / 400f);
-        ReportLoadingProgress(progress, $"⑤ 加载贴图与立绘 ({loadedStartupAssetCount} 项) · {Shorten(assetName, 24)}");
+        transitionAssetCount++;
+        long tickNow = Environment.TickCount64;
+        if (tickNow - lastStatusTickMs < 240)
+            return;
+
+        lastStatusTickMs = tickNow;
+        float bump = Math.Min(0.96f, Math.Max(currentProgress, 0.25f) + 0.004f);
+        string prefix = string.IsNullOrEmpty(transitionBaseLabel) ? "正在加载世界与模组" : transitionBaseLabel;
+        ReportLoadingProgress(bump, $"{prefix} · {Shorten(assetName, 22)}");
     }
 
     public static void MarkStartupComplete()
@@ -244,6 +285,8 @@ public static class SmapiRuntimeHooks
         if (StartupCompleted)
             return;
         StartupCompleted = true;
+        TrackAssetLoads = false;
+        InGameTransitionActive = false;
         if (OperatingSystem.IsIOS())
         {
             try { NativeSetGlStartupComplete(1); } catch { }
@@ -253,6 +296,169 @@ public static class SmapiRuntimeHooks
         if (StreamedOggCount > 0)
             Console.WriteLine($"[SVMono] OGG streaming boost accelerated {StreamedOggCount} mod audio cues at startup");
         ReportLoadingProgress(1.0f, "");
+    }
+
+    public static void BeginInGameTransition(float initialProgress, string label)
+    {
+        if (!StartupCompleted)
+            return;
+        if (!InGameTransitionActive)
+        {
+            currentProgress = Math.Clamp(initialProgress, 0.05f, 0.95f);
+            transitionAssetCount = 0;
+        }
+        InGameTransitionActive = true;
+        TrackAssetLoads = true;
+        transitionBaseLabel = label;
+        lastStatusTickMs = Environment.TickCount64;
+        ReportLoadingProgress(initialProgress, label);
+    }
+
+    public static void UpdateInGameTransition(float progress, string label)
+    {
+        if (!StartupCompleted)
+            return;
+        if (!InGameTransitionActive)
+        {
+            BeginInGameTransition(progress, label);
+            return;
+        }
+        transitionBaseLabel = label;
+        lastStatusTickMs = Environment.TickCount64;
+        ReportLoadingProgress(progress, label);
+    }
+
+    public static void EndInGameTransition()
+    {
+        if (!InGameTransitionActive)
+            return;
+        InGameTransitionActive = false;
+        TrackAssetLoads = false;
+        transitionBaseLabel = "";
+        transitionAssetCount = 0;
+        ReportLoadingProgress(1.0f, "");
+    }
+
+    /// <summary>
+    /// Hooked into SMAPI SCore.OnLoadStageChanged(LoadStage) so new-game creation, save loading,
+    /// and post-intro Day 1 initialization show a live non-blocking progress banner instead of a silent black screen.
+    /// </summary>
+    public static void OnLoadStageChanged(int stage)
+    {
+        if (!StartupCompleted)
+            return;
+
+        switch (stage)
+        {
+            case 1: // CreatedBasicInfo
+                BeginInGameTransition(0.15f, "正在创建新农场与世界...");
+                break;
+            case 10: // CreatedInitialLocations
+                UpdateInGameTransition(0.35f, "正在生成初始地图与建筑...");
+                break;
+            case 2: // CreatedLocations
+                UpdateInGameTransition(0.55f, "正在加载模组地图与角色立绘...");
+                break;
+            case 3: // CreatedSaveFile
+                UpdateInGameTransition(0.76f, "存档已建立 · 正在初始化第一天...");
+                break;
+            case 4: // SaveParsed
+                BeginInGameTransition(0.20f, "正在解析存档数据...");
+                break;
+            case 5: // SaveLoadedBasicInfo
+                UpdateInGameTransition(0.38f, "正在载入农场基础信息...");
+                break;
+            case 11: // SaveAddedLocations
+                UpdateInGameTransition(0.56f, "正在构建模组扩展地图...");
+                break;
+            case 6: // SaveLoadedLocations
+                UpdateInGameTransition(0.72f, "正在载入地图实体与贴图...");
+                break;
+            case 7: // Preloaded
+                UpdateInGameTransition(0.84f, "正在预热模组资产...");
+                break;
+            case 8: // Loaded
+                UpdateInGameTransition(0.90f, "存档已就绪 · 正在运行模组开局脚本...");
+                break;
+            case 9: // Ready
+                UpdateInGameTransition(0.96f, "正在完成开局事件与界面初始化...");
+                break;
+            case 12: // ReturningToTitle
+                EndInGameTransition();
+                break;
+        }
+    }
+
+    public static void OnNewDayTransition()
+    {
+        if (!StartupCompleted)
+            return;
+        BeginInGameTransition(0.25f, "正在进入新的一天 · 模组刷新中...");
+    }
+
+    public static void OnSaveGameStarted()
+    {
+        if (!StartupCompleted)
+            return;
+        if (!InGameTransitionActive)
+            BeginInGameTransition(0.45f, "正在保存存档 · 请勿切后台...");
+        else
+            UpdateInGameTransition(Math.Max(currentProgress, 0.65f), "正在保存存档 · 请勿切后台...");
+    }
+
+    /// <summary>
+    /// Hooked at the top of SMAPI Monitor.LogImpl to prevent per-frame identical mod error storms
+    /// (e.g. a mod throwing NullReferenceException 15x/sec during cutscenes) from stalling gameplay
+    /// with thousands of synchronous disk flushes. Always preserves the first 5 occurrences per 10s
+    /// window and every 100th thereafter.
+    /// </summary>
+    public static bool ShouldAllowSmapiLog(string? source, string? message, int level)
+    {
+        if (string.IsNullOrEmpty(message))
+            return true;
+
+        long now = Environment.TickCount64;
+        lock (LogThrottleLock)
+        {
+            for (int i = 0; i < LogThrottleSlots; i++)
+            {
+                ref LogThrottleSlot slot = ref LogSlots[i];
+                if (slot.Message != null
+                    && string.Equals(slot.Source, source, StringComparison.Ordinal)
+                    && string.Equals(slot.Message, message, StringComparison.Ordinal))
+                {
+                    if (now - slot.WindowStartMs > LogThrottleWindowMs)
+                    {
+                        slot.WindowStartMs = now;
+                        slot.Count = 1;
+                        return true;
+                    }
+
+                    slot.Count++;
+                    return slot.Count <= LogThrottleBurstLimit || (slot.Count % LogThrottleSampleEvery) == 0;
+                }
+            }
+
+            int idx = logSlotCursor;
+            logSlotCursor = (logSlotCursor + 1) % LogThrottleSlots;
+            LogSlots[idx] = new LogThrottleSlot
+            {
+                Source = source,
+                Message = message,
+                WindowStartMs = now,
+                Count = 1,
+            };
+            return true;
+        }
+    }
+
+    public static void ResetLogThrottleForTesting()
+    {
+        lock (LogThrottleLock)
+        {
+            Array.Clear(LogSlots, 0, LogSlots.Length);
+            logSlotCursor = 0;
+        }
     }
 
     private static string Shorten(string s, int maxLen) =>
@@ -268,8 +474,12 @@ public static class SmapiRuntimeHooks
             LaunchedCodeModCount = 0;
             StreamedOggCount = 0;
             loadedStartupAssetCount = 0;
+            transitionAssetCount = 0;
             StartupCompleted = false;
+            TrackAssetLoads = true;
+            InGameTransitionActive = false;
             IsPostLoadMods = false;
+            transitionBaseLabel = "";
             currentProgress = 0.02f;
             pendingReportWrites = 0;
             lastStatusTickMs = 0;

@@ -119,7 +119,7 @@ final class SVModStore: ObservableObject {
 
         while let fileURL = enumerator.nextObject() as? URL {
             let name = fileURL.lastPathComponent
-            if name == ".svcompat_cache" || name == "__MACOSX" {
+            if name == ".svcompat_cache" || name == ".svetc2_cache" || name == "__MACOSX" {
                 enumerator.skipDescendants()
                 continue
             }
@@ -192,6 +192,25 @@ final class SVModStore: ObservableObject {
         let cache = modsURL.appendingPathComponent(".svcompat_cache")
         try? FileManager.default.removeItem(at: cache)
         statusBanner = "已清理自动修复缓存，下次启动将重新分析全部模组"
+    }
+
+    func etc2CacheSizeMB() -> Double {
+        let cacheURL = docsURL.appendingPathComponent("svetc2_cache")
+        guard let en = FileManager.default.enumerator(at: cacheURL, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return 0
+        }
+        var total: Int64 = 0
+        while let u = en.nextObject() as? URL {
+            if let sz = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                total += Int64(sz)
+            }
+        }
+        return Double(total) / (1024.0 * 1024.0)
+    }
+
+    func clearEtc2Cache() {
+        sv_gl_clear_etc2_cache()
+        statusBanner = "已清理纹理加速缓存，下次加载大图时将重新生成"
     }
 
     func importZip(from url: URL) {
@@ -500,6 +519,21 @@ struct SVModManagerView: View {
                     Slider(value: $state.hudScale, in: 0.7...1.35)
                 }
                 Button("恢复默认触控布局") { state.resetDefaults() }
+            }
+
+            Section("性能与纹理预载缓存") {
+                HStack {
+                    Text("ETC2 纹理预载缓存")
+                    Spacer()
+                    Text(String(format: "%.1f MB", store.etc2CacheSizeMB()))
+                        .foregroundColor(.secondary)
+                        .monospacedDigit()
+                }
+                Button(role: .destructive) {
+                    store.clearEtc2Cache()
+                } label: {
+                    Label("清理纹理预载缓存", systemImage: "internaldrive")
+                }
             }
 
             Section("启动与排错开关（重启生效）") {

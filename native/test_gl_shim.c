@@ -260,6 +260,36 @@ int main(void) {
     check(ds_bgra_out[0] == 40 && ds_bgra_out[1] == 100 && ds_bgra_out[2] == 200 && ds_bgra_out[3] == 255,
           "2x box-filter downsample swizzles BGRA -> RGBA accurately");
 
+    // 12. 128-bit pixel content hash & ETC2 disk cache header codec
+    uint64_t h_a[2] = {0}, h_b[2] = {0}, h_c[2] = {0};
+    sv_rgba8_hash128(split_a, 4, 4, 0, 1, 1, h_a);
+    sv_rgba8_hash128(split_a, 4, 4, 4, 1, 1, h_b);
+    check(h_a[0] == h_b[0] && h_a[1] == h_b[1] && (h_a[0] != 0 || h_a[1] != 0),
+          "128-bit pixel hash is deterministic across tightly-packed and explicit stride");
+    uint8_t split_mut[4 * 4 * 4];
+    memcpy(split_mut, split_a, sizeof(split_mut));
+    split_mut[63] ^= 1;
+    sv_rgba8_hash128(split_mut, 4, 4, 0, 1, 1, h_c);
+    check(h_c[0] != h_a[0] || h_c[1] != h_a[1],
+          "128-bit pixel hash changes on single-bit pixel modification");
+    sv_rgba8_hash128(split_a, 4, 4, 0, 1, 2, h_c);
+    check(h_c[0] != h_a[0] || h_c[1] != h_a[1],
+          "128-bit pixel hash distinguishes 1x vs 2x downsample scale");
+
+    uint8_t hdr[32];
+    int enc_w = 0, enc_h = 0, wa = 0;
+    uint32_t dsz = 0;
+    check(sv_etc2_cache_encode_header(hdr, 2000, 10800, 1000, 5400, 1, 2, 250 * 1350 * 16) == 1,
+          "ETC2 cache header encodes valid 2x-downsampled metadata");
+    check(sv_etc2_cache_decode_header(hdr, 2000, 10800, 2, &enc_w, &enc_h, &wa, &dsz) == 1 &&
+          enc_w == 1000 && enc_h == 5400 && wa == 1 && dsz == 250u * 1350u * 16u,
+          "ETC2 cache header round-trips exact dimensions, alpha flag, and byte size");
+    check(sv_etc2_cache_decode_header(hdr, 2000, 10800, 1, &enc_w, &enc_h, &wa, &dsz) == 0,
+          "ETC2 cache header rejects mismatched scale");
+    hdr[0] ^= 0xFF;
+    check(sv_etc2_cache_decode_header(hdr, 2000, 10800, 2, &enc_w, &enc_h, &wa, &dsz) == 0,
+          "ETC2 cache header rejects corrupted magic");
+
     printf(failures == 0 ? "\nALL GL_SHIM TESTS PASSED!\n" : "\n%d GL_SHIM TEST(S) FAILED!\n", failures);
     return failures == 0 ? 0 : 1;
 }
