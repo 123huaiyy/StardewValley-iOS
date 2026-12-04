@@ -1,3 +1,4 @@
+import QuartzCore
 import SwiftUI
 import UIKit
 
@@ -69,7 +70,7 @@ final class SVOverlayState: ObservableObject {
     }
 
     func setLoadingProgress(_ progress: Double?, status: String) {
-        DispatchQueue.main.async {
+        let applyUpdate = {
             let wasEmpty = self.loadingStatus.isEmpty
             self.loadingStatus = status
             if status.isEmpty {
@@ -85,8 +86,24 @@ final class SVOverlayState: ObservableObject {
                     self.loadingStartDate = Date()
                     self.loadingElapsedSeconds = 0
                     self.startLoadingTimerLocked()
+                } else {
+                    self.loadingElapsedSeconds = max(0, Int(Date().timeIntervalSince(self.loadingStartDate)))
+                    self.refreshLoadingMemoryLocked()
                 }
             }
+        }
+
+        if Thread.isMainThread {
+            // Update SwiftUI @Published properties synchronously and briefly pump CFRunLoop so
+            // CoreAnimation/SwiftUI actually redraws on screen while SDL_main blocks in SMAPI C# loading.
+            applyUpdate()
+            if !status.isEmpty {
+                SVOverlayHost.shared.pumpRunLoopDuringLoading()
+            } else {
+                SVOverlayHost.shared.pumpRunLoopDuringLoading(force: true)
+            }
+        } else {
+            DispatchQueue.main.async(execute: applyUpdate)
         }
     }
 
@@ -182,6 +199,26 @@ final class SVOverlayHost {
     private weak var presentedModManager: UIViewController?
     private var isPromptingText = false
     private var hudHitRects: [String: CGRect] = [:]
+    private var gameLoopStarted = false
+    private var lastPumpUptime: CFTimeInterval = 0
+    private var isPumpingRunLoop = false
+
+    func notifyGameLoopStarted() {
+        gameLoopStarted = true
+    }
+
+    func pumpRunLoopDuringLoading(force: Bool = false) {
+        guard Thread.isMainThread, !gameLoopStarted, !isPumpingRunLoop else { return }
+        guard overlayContainer != nil else { return }
+        let now = CACurrentMediaTime()
+        if !force && (now - lastPumpUptime) < 0.13 {
+            return
+        }
+        lastPumpUptime = now
+        isPumpingRunLoop = true
+        defer { isPumpingRunLoop = false }
+        CFRunLoopRunInMode(CFRunLoopMode.defaultMode, 0.002, false)
+    }
 
     func updateHudHitRects(_ rects: [String: CGRect]) {
         hudHitRects = rects
@@ -197,7 +234,7 @@ final class SVOverlayHost {
     }
 
     func attach(to window: UIWindow) {
-        DispatchQueue.main.async {
+        let doAttach = {
             self.hostWindow = window
             self.overlayContainer?.removeFromSuperview()
             self.hudHitRects.removeAll()
@@ -219,6 +256,12 @@ final class SVOverlayHost {
 
             self.overlayContainer = container
             self.hostingController = hc
+        }
+        if Thread.isMainThread {
+            doAttach()
+            pumpRunLoopDuringLoading(force: true)
+        } else {
+            DispatchQueue.main.async(execute: doAttach)
         }
     }
 
@@ -317,4 +360,16 @@ public func sv_overlay_set_loading_status(_ statusPtr: UnsafePointer<CChar>?) {
 public func sv_overlay_set_loading_progress(_ progress: Float, _ statusPtr: UnsafePointer<CChar>?) {
     let status = statusPtr.map { String(cString: $0) } ?? ""
     SVOverlayState.shared.setLoadingProgress(Double(progress), status: status)
+}
+
+@_cdecl("sv_overlay_set_loading_progress_i")
+public func sv_overlay_set_loading_progress_i(_ permille: Int32, _ statusPtr: UnsafePointer<CChar>?) {
+    let status = statusPtr.map { String(cString: $0) } ?? ""
+    let ratio = Double(max(0, min(1000, permille))) / 1000.0
+    SVOverlayState.shared.setLoadingProgress(ratio, status: status)
+}
+
+@_cdecl("sv_overlay_notify_game_loop_started")
+public func sv_overlay_notify_game_loop_started() {
+    SVOverlayHost.shared.notifyGameLoopStarted()
 }

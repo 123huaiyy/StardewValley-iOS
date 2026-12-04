@@ -12,8 +12,11 @@ public static class SmapiRuntimeHooks
     [DllImport("__Internal", EntryPoint = "sv_overlay_set_loading_status")]
     private static extern void NativeSetLoadingStatus([MarshalAs(UnmanagedType.LPUTF8Str)] string status);
 
-    [DllImport("__Internal", EntryPoint = "sv_overlay_set_loading_progress")]
-    private static extern void NativeSetLoadingProgress(float progress, [MarshalAs(UnmanagedType.LPUTF8Str)] string status);
+    [DllImport("__Internal", EntryPoint = "sv_overlay_set_loading_progress_i")]
+    private static extern void NativeSetLoadingProgressI(int permille, [MarshalAs(UnmanagedType.LPUTF8Str)] string status);
+
+    [DllImport("__Internal", EntryPoint = "sv_overlay_notify_game_loop_started")]
+    private static extern void NativeNotifyGameLoopStarted();
 
     public static string? ActiveModId { get; private set; }
     public static string? ActiveModName { get; private set; }
@@ -64,7 +67,10 @@ public static class SmapiRuntimeHooks
             return;
         try
         {
-            NativeSetLoadingProgress(string.IsNullOrEmpty(status) ? 1.0f : currentProgress, status ?? "");
+            int permille = string.IsNullOrEmpty(status)
+                ? 1000
+                : Math.Clamp((int)MathF.Round(currentProgress * 1000f), 10, 990);
+            NativeSetLoadingProgressI(permille, status ?? "");
         }
         catch
         {
@@ -72,17 +78,38 @@ public static class SmapiRuntimeHooks
         }
     }
 
+    public static void NotifyGameLoopStarted()
+    {
+        if (!OperatingSystem.IsIOS())
+            return;
+        try { NativeNotifyGameLoopStarted(); } catch { }
+    }
+
+    public static void OnMetadataScanStart()
+    {
+        Console.WriteLine("[SVMono] Startup stage: scanning mod manifests (5%)");
+        ReportLoadingProgress(0.05f, "① 正在扫描模组清单...");
+    }
+
+    public static void OnMetadataReadDone()
+    {
+        Console.WriteLine("[SVMono] Startup stage: validating mod dependencies (9%)");
+        ReportLoadingProgress(0.09f, "① 正在解析模组依赖与顺序...");
+    }
+
     public static void OnLoadModsBegin(int totalMods)
     {
         TotalModCount = Math.Max(0, totalMods);
-        ReportLoadingProgress(0.05f, TotalModCount > 0 ? $"① 开始载入 {TotalModCount} 个模组..." : "① 正在扫描模组...");
+        Console.WriteLine($"[SVMono] Startup stage: loading {TotalModCount} mods (10%)");
+        ReportLoadingProgress(0.10f, TotalModCount > 0 ? $"① 开始载入 {TotalModCount} 个模组..." : "① 正在扫描模组...");
     }
 
     public static void OnModEntriesBegin(int totalCodeMods)
     {
         TotalCodeModCount = Math.Max(0, totalCodeMods);
         LaunchedCodeModCount = 0;
-        ReportLoadingProgress(0.30f, TotalCodeModCount > 0 ? $"② 初始化 {TotalCodeModCount} 个代码模组与补丁..." : "② 正在初始化模组...");
+        Console.WriteLine($"[SVMono] Startup stage: running Entry() for {TotalCodeModCount} code mods (35%)");
+        ReportLoadingProgress(0.35f, TotalCodeModCount > 0 ? $"② 初始化 {TotalCodeModCount} 个代码模组与补丁..." : "② 正在初始化模组...");
     }
 
     public static void OnModEntryStart(object? modMetadata)
@@ -102,7 +129,7 @@ public static class SmapiRuntimeHooks
         catch { }
 
         float ratio = TotalCodeModCount > 0 ? Math.Min(1f, (float)LaunchedCodeModCount / TotalCodeModCount) : 0.5f;
-        float progress = 0.30f + 0.25f * ratio;
+        float progress = 0.35f + 0.23f * ratio;
         int total = TotalCodeModCount > 0 ? TotalCodeModCount : LaunchedCodeModCount;
         string label = string.IsNullOrEmpty(displayName)
             ? $"② 初始化与补丁 {LaunchedCodeModCount}/{total}"
@@ -113,7 +140,8 @@ public static class SmapiRuntimeHooks
     public static void OnModsLoadedReady()
     {
         IsPostLoadMods = true;
-        ReportLoadingProgress(0.56f, "③ 模组载入完毕 · 正在解析内容包...");
+        Console.WriteLine("[SVMono] Startup stage: mods loaded & ready (58%)");
+        ReportLoadingProgress(0.58f, "③ 模组载入完毕 · 正在解析内容包...");
     }
 
     public static void OnStartupModFileActivity(string normalizedPath)
@@ -330,7 +358,7 @@ public static class SmapiRuntimeHooks
             lastStatusTickMs = now;
             string shortName = Shorten(ActiveModName, 24);
             float ratio = TotalModCount > 0 ? Math.Min(1f, (float)LoadedModCount / TotalModCount) : 0.5f;
-            float progress = 0.05f + 0.25f * ratio;
+            float progress = 0.10f + 0.25f * ratio;
             int total = TotalModCount > 0 ? TotalModCount : LoadedModCount;
             ReportLoadingProgress(progress, $"① 载入模组 {LoadedModCount}/{total} · {shortName}");
         }
@@ -511,6 +539,7 @@ public static class SmapiRuntimeHooks
         string modId = ActiveModId ?? Path.GetFileNameWithoutExtension(orig);
 
         ModCrashSentinel.UpdatePhase($"AutoCompat 修复 {Path.GetFileName(orig)}");
+        ReportCurrentModRewriteProgress(Path.GetFileName(orig));
         CompatRewriteResult rewrite = ModCompatRewriter.PrepareAssemblyFromBytes(modId, orig, rawAssembly);
         MergeRewriteIntoReport(modId, rewrite);
 
@@ -534,6 +563,7 @@ public static class SmapiRuntimeHooks
         string modId = ActiveModId ?? Path.GetFileNameWithoutExtension(realPath);
 
         ModCrashSentinel.UpdatePhase($"AutoCompat 修复 {Path.GetFileName(realPath)}");
+        ReportCurrentModRewriteProgress(Path.GetFileName(realPath));
         CompatRewriteResult rewrite = ModCompatRewriter.PrepareAssembly(modId, realPath);
         MergeRewriteIntoReport(modId, rewrite);
 
@@ -546,6 +576,20 @@ public static class SmapiRuntimeHooks
         Assembly loaded = Assembly.LoadFrom(rewrite.LoadedPath);
         CompatAssemblyBridge.RegisterLoadedAssembly(loaded, realPath);
         return loaded;
+    }
+
+    private static void ReportCurrentModRewriteProgress(string fileName)
+    {
+        if (StartupCompleted)
+            return;
+        long now = Environment.TickCount64;
+        if (now - lastStatusTickMs < 90)
+            return;
+        lastStatusTickMs = now;
+        int total = TotalModCount > 0 ? TotalModCount : Math.Max(1, LoadedModCount);
+        float ratio = Math.Min(1f, (float)LoadedModCount / total);
+        float progress = 0.10f + 0.25f * ratio;
+        ReportLoadingProgress(progress, $"① 修复模组 {LoadedModCount}/{total} · {Shorten(fileName, 22)}");
     }
 
     public static void MergeRewriteIntoReport(string modId, CompatRewriteResult rewrite)

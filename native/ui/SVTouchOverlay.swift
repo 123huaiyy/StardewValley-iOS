@@ -256,7 +256,7 @@ private struct SVLoadingStatusBanner: View {
                             )
                         )
                         .frame(width: max(8, geo.size.width * CGFloat(min(1.0, max(0.02, progress)))))
-                        .animation(.easeOut(duration: 0.25), value: progress)
+                        .animation(.linear(duration: 0.12), value: progress)
                 }
             }
             .frame(height: 6)

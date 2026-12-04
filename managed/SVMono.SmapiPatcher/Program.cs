@@ -217,7 +217,14 @@ static int PatchSmapi(string smapiPath, string fixesPath, string outputPath)
     HookTryLoadMod(tryLoadMod, onEnter, onExit);
     Console.WriteLine("  Hooked SCore.TryLoadMod (Crash Sentinel + ModControlStore + CompatReport)");
 
-    // 6b. Hook SCore.LoadMods for exact total mod count, Entry() progress, and phase transitions
+    // 6b. Hook SCore.InitializeBeforeFirstAssetLoaded & SCore.LoadMods for live progress bar (5% -> 58%)
+    MethodDefinition? initBeforeFirst = scoreType.Methods.FirstOrDefault(m => m.Name == "InitializeBeforeFirstAssetLoaded" && m.HasBody);
+    if (initBeforeFirst != null)
+    {
+        HookInitializeProgress(mod, initBeforeFirst, hooksType);
+        Console.WriteLine("  Hooked SCore.InitializeBeforeFirstAssetLoaded (manifest scan progress)");
+    }
+
     MethodDefinition? loadMods = scoreType.Methods.FirstOrDefault(m => m.Name == "LoadMods" && m.Parameters.Count == 4 && m.HasBody);
     if (loadMods != null)
     {
@@ -292,6 +299,40 @@ static void HookTryLoadMod(MethodDefinition method, MethodReference onEnter, Met
         il.InsertAfter(ldRes1, callExit);
         il.InsertAfter(callExit, ldRes2);
         il.InsertAfter(ldRes2, realRet);
+    }
+
+    body.OptimizeMacros();
+}
+
+static void HookInitializeProgress(ModuleDefinition mod, MethodDefinition initMethod, TypeDefinition hooksType)
+{
+    var body = initMethod.Body;
+    body.SimplifyMacros();
+    ILProcessor il = body.GetILProcessor();
+
+    MethodReference onScanStart = mod.ImportReference(RequireMethod(hooksType, "OnMetadataScanStart", 0));
+    MethodReference onReadDone = mod.ImportReference(RequireMethod(hooksType, "OnMetadataReadDone", 0));
+
+    var instrs = body.Instructions.ToList();
+    for (int i = 0; i < instrs.Count; i++)
+    {
+        if (instrs[i].OpCode == OpCodes.Ldstr && instrs[i].Operand as string == "Loading mod metadata...")
+        {
+            for (int j = i + 1; j < Math.Min(instrs.Count, i + 5); j++)
+            {
+                if (instrs[j].OpCode == OpCodes.Callvirt && instrs[j].Operand is MethodReference logMr && logMr.Name == "Log")
+                {
+                    il.InsertAfter(instrs[j], il.Create(OpCodes.Call, onScanStart));
+                    break;
+                }
+            }
+        }
+        else if (instrs[i].OpCode == OpCodes.Callvirt && instrs[i].Operand is MethodReference mr
+            && mr.Name == "ValidateManifests" && mr.DeclaringType?.Name == "ModResolver")
+        {
+            il.InsertAfter(instrs[i], il.Create(OpCodes.Call, onReadDone));
+            break;
+        }
     }
 
     body.OptimizeMacros();

@@ -66,6 +66,7 @@ public static class MobileTouchController
                 startupTickCount++;
                 if (startupTickCount == 1)
                 {
+                    SmapiRuntimeHooks.NotifyGameLoopStarted();
                     ModControlStore.FlushReport();
                     MemoryPressureGuard.ForceReclaim("post-mod-load");
                     int count = SmapiRuntimeHooks.LoadedModCount;
