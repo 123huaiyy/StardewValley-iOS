@@ -123,15 +123,22 @@ struct SVRootOverlayView: View {
                             : (state.liveMemoryRatio >= 0.72
                                 ? Color(red: 1.0, green: 0.80, blue: 0.36)
                                 : Color(red: 0.65, green: 0.94, blue: 0.68))
+                        let pillText: String = {
+                            let ram = state.liveMemoryShortText.isEmpty ? "释放" : state.liveMemoryShortText
+                            if state.liveFps > 0 {
+                                return "\(state.liveFps)f·\(ram)"
+                            }
+                            return ram
+                        }()
                         HStack(spacing: 3) {
-                            Image(systemName: "sparkles")
+                            Image(systemName: state.isJitEnabled ? "bolt.fill" : "sparkles")
                                 .font(.system(size: 10, weight: .bold))
-                            Text(state.liveMemoryShortText.isEmpty ? "释放" : state.liveMemoryShortText)
-                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            Text(pillText)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .monospacedDigit()
                         }
                         .foregroundColor(memColor)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 5)
                         .background(
                             Capsule()

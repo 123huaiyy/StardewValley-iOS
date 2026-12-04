@@ -38,6 +38,8 @@ const char *sv_bridge_get_mods_dir(void);
 const char *sv_bridge_get_dotnet_dir(void);
 void sv_bridge_get_memory_snapshot(int *out_footprint_mb, int *out_total_mb);
 void sv_bridge_get_vram_snapshot(int *out_etc2_mb, int *out_raw_mb);
+int sv_bridge_is_jit_enabled(void);
+void sv_bridge_get_fps_snapshot(int *out_fps, int *out_frame_ms);
 void sv_bridge_request_memory_purge(void);
 int sv_bridge_consume_memory_purge_request(void);
 void sv_bridge_log_line(const char *msg);

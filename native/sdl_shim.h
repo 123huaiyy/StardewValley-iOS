@@ -29,10 +29,11 @@ void sv_touch_set_control_mode(int mode);
 int sv_touch_get_auto_attack(void);
 void sv_touch_set_auto_attack(int enabled);
 
-// Screen / lifecycle state.
+// Screen / lifecycle & live FPS telemetry.
 void sv_sdl_notify_app_resign_active(int resigning);
 int sv_sdl_is_resigning_active(void);
 void sv_sdl_wait_until_active(void);
+void sv_sdl_get_fps_snapshot(int *out_fps, int *out_frame_ms);
 
 #ifdef __cplusplus
 }

@@ -28,6 +28,9 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "sv_sdl_is_resigning_active")]
     private static extern int NativeIsResigningActive();
 
+    [DllImport("__Internal", EntryPoint = "sv_touch_get_drawable_size")]
+    private static extern void NativeGetDrawableSize(out int width, out int height);
+
     private static bool reflectionInitialized;
     private static bool defaultsApplied;
     private static Type? game1Type;
@@ -46,6 +49,17 @@ public static class MobileTouchController
     private static PropertyInfo? zoomLevelProp;
     private static FieldInfo? zoomLevelField;
     private static FieldInfo? uiScaleField;
+    private static FieldInfo? locationCharsField;
+    private static PropertyInfo? charsCountProp;
+    private static PropertyInfo? characterPosProp;
+    private static FieldInfo? vec2XField;
+    private static FieldInfo? vec2YField;
+    private static PropertyInfo? farmerCurrentToolProp;
+    private static MethodInfo? faceDirectionMethod;
+    private static MethodInfo? beginUsingToolMethod;
+    private static FieldInfo? farmerControllerField;
+    private static Type? pointType;
+    private static ConstructorInfo? pathFindCtor;
     private static object? cachedOptions;
     private static object? lastTextSubscriber;
     private static int autoAttackCooldown;
@@ -122,42 +136,45 @@ public static class MobileTouchController
                 ApplyMobileDefaults(options);
             }
 
-            // 2. Smooth pinch-to-zoom -> Game1.options.zoomLevel
-            float zoomDelta = NativeConsumeZoomDelta();
-            if (options != null && MathF.Abs(zoomDelta) > 0.001f)
+            // 2. Smooth pinch-to-zoom -> Game1.options.zoomLevel (check every 2 frames)
+            if ((frameTickCounter & 1) == 0 && options != null)
             {
-                AdjustZoom(options, zoomDelta);
+                float zoomDelta = NativeConsumeZoomDelta();
+                if (MathF.Abs(zoomDelta) > 0.001f)
+                    AdjustZoom(options, zoomDelta);
             }
 
-            // 3. Auto-open iOS keyboard prompt when a Stardew TextBox gains focus (10 Hz check avoids per-frame reflection)
-            if ((frameTickCounter % 6) == 0)
+            // 3. Auto-open iOS keyboard prompt when a Stardew TextBox gains focus (~7.5 Hz)
+            if ((frameTickCounter & 7) == 2)
                 CheckTextInputSubscriber();
 
-            // 4. Optional Tap-to-Move / Auto-Attack when in active gameplay (no menu open)
-            object? activeMenu = activeMenuProp?.GetValue(null);
-            if (activeMenu == null)
+            // 4. Optional Tap-to-Move (only touches reflection when a tap actually arrived!)
+            bool hasTap = NativePopTap(out float tx, out float ty, out int fingers) != 0;
+            bool runAutoAttack = (frameTickCounter & 7) == 4 && NativeGetAutoAttack() != 0;
+            if (hasTap || runAutoAttack)
             {
-                int mode = NativeGetControlMode(); // 0=Hybrid, 1=VirtualPad, 2=TapToMove
-                if (mode != 1)
+                object? activeMenu = activeMenuProp?.GetValue(null);
+                if (activeMenu == null)
                 {
-                    while (NativePopTap(out float tx, out float ty, out int fingers) != 0)
+                    if (hasTap)
                     {
-                        if (fingers == 1)
+                        int mode = NativeGetControlMode(); // 0=Hybrid, 1=VirtualPad, 2=TapToMove
+                        if (mode != 1 && fingers == 1)
                             TryHandleTapToMove(tx, ty);
+                        while (NativePopTap(out tx, out ty, out fingers) != 0)
+                        {
+                            if (mode != 1 && fingers == 1)
+                                TryHandleTapToMove(tx, ty);
+                        }
                     }
+
+                    if (runAutoAttack)
+                        TryAutoAttackNearbyMonster();
                 }
-                else
+                else if (hasTap)
                 {
-                    // Drain taps while in pure VirtualPad mode.
                     while (NativePopTap(out _, out _, out _) != 0) { }
                 }
-
-                if (NativeGetAutoAttack() != 0)
-                    TryAutoAttackNearbyMonster();
-            }
-            else
-            {
-                while (NativePopTap(out _, out _, out _) != 0) { }
             }
         }
         catch
@@ -204,6 +221,50 @@ public static class MobileTouchController
         Type? kbType = svAsm.GetType("StardewValley.KeyboardDispatcher");
         if (kbType != null)
             kbSubscriberProp = kbType.GetProperty("Subscriber", BindingFlags.Public | BindingFlags.Instance);
+
+        Type? locType = svAsm.GetType("StardewValley.GameLocation");
+        if (locType != null)
+        {
+            locationCharsField = locType.GetField("characters", BindingFlags.Public | BindingFlags.Instance);
+            charsCountProp = locationCharsField?.FieldType.GetProperty("Count", BindingFlags.Public | BindingFlags.Instance);
+        }
+
+        Type? charType = svAsm.GetType("StardewValley.Character");
+        if (charType != null)
+        {
+            characterPosProp = charType.GetProperty("Position", BindingFlags.Public | BindingFlags.Instance);
+            faceDirectionMethod = charType.GetMethod("faceDirection", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int) }, null);
+            Type? vec2Type = characterPosProp?.PropertyType;
+            if (vec2Type != null)
+            {
+                vec2XField = vec2Type.GetField("X", BindingFlags.Public | BindingFlags.Instance);
+                vec2YField = vec2Type.GetField("Y", BindingFlags.Public | BindingFlags.Instance);
+            }
+        }
+
+        Type? farmerType = svAsm.GetType("StardewValley.Farmer");
+        if (farmerType != null)
+        {
+            farmerCurrentToolProp = farmerType.GetProperty("CurrentTool", BindingFlags.Public | BindingFlags.Instance);
+            beginUsingToolMethod = farmerType.GetMethod("BeginUsingTool", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            farmerControllerField = farmerType.GetField("controller", BindingFlags.Public | BindingFlags.Instance);
+        }
+
+        Type? pfcType = svAsm.GetType("StardewValley.Pathfinding.PathFindController");
+        if (pfcType != null)
+        {
+            pathFindCtor = pfcType.GetConstructors().FirstOrDefault(c =>
+            {
+                ParameterInfo[] ps = c.GetParameters();
+                return ps.Length == 4
+                    && ps[0].ParameterType.Name == "Character"
+                    && ps[1].ParameterType.Name == "GameLocation"
+                    && ps[2].ParameterType.Name == "Point"
+                    && ps[3].ParameterType == typeof(int);
+            });
+            if (pathFindCtor != null)
+                pointType = pathFindCtor.GetParameters()[2].ParameterType;
+        }
     }
 
     private static void UpdateTransitionBanner()
@@ -269,12 +330,17 @@ public static class MobileTouchController
     {
         try
         {
-            // Comfortable mobile zoom & UI scale defaults if user is at default 1.0 desktop zoom.
-            float curZoom = GetFloat(options, zoomLevelProp, zoomLevelField, 1.0f);
-            if (MathF.Abs(curZoom - 1.0f) < 0.01f)
-                SetFloat(options, zoomLevelProp, zoomLevelField, 1.25f);
-            if (uiScaleField != null && uiScaleField.GetValue(options) is float ui && MathF.Abs(ui - 1.0f) < 0.01f)
-                uiScaleField.SetValue(options, 1.15f);
+            // Keep 1.0 zoom & UI scale on ~760p performance-scaled drawables (matches PC 720p density),
+            // and boost to 1.25 / 1.15 only on tall 2x/3x Retina backbuffers (>= 1000 px height).
+            NativeGetDrawableSize(out _, out int dh);
+            if (dh >= 1000)
+            {
+                float curZoom = GetFloat(options, zoomLevelProp, zoomLevelField, 1.0f);
+                if (MathF.Abs(curZoom - 1.0f) < 0.01f)
+                    SetFloat(options, zoomLevelProp, zoomLevelField, 1.25f);
+                if (uiScaleField != null && uiScaleField.GetValue(options) is float ui && MathF.Abs(ui - 1.0f) < 0.01f)
+                    uiScaleField.SetValue(options, 1.15f);
+            }
         }
         catch { }
     }
@@ -335,33 +401,15 @@ public static class MobileTouchController
         int tileY = worldY / 64;
 
         // Assign PathFindController on player.controller if tile is within reasonable range and not already adjacent.
-        Assembly svAsm = game1Type!.Assembly;
-        Type? pfcType = svAsm.GetType("StardewValley.Pathfinding.PathFindController");
-        Type? pointType = viewport.GetType().Assembly.GetType("Microsoft.Xna.Framework.Point")
-            ?? Type.GetType("Microsoft.Xna.Framework.Point, MonoGame.Framework");
-        if (pfcType == null || pointType == null)
+        if (pathFindCtor == null || pointType == null)
             return;
 
         object? targetPoint = Activator.CreateInstance(pointType, tileX, tileY);
         if (targetPoint == null)
             return;
 
-        // PathFindController(Character c, GameLocation location, Point endPoint, int finalFacingDirection)
-        ConstructorInfo? ctor = pfcType.GetConstructors().FirstOrDefault(c =>
-        {
-            ParameterInfo[] ps = c.GetParameters();
-            return ps.Length == 4
-                && ps[0].ParameterType.Name == "Character"
-                && ps[1].ParameterType.Name == "GameLocation"
-                && ps[2].ParameterType.Name == "Point"
-                && ps[3].ParameterType == typeof(int);
-        });
-        if (ctor == null)
-            return;
-
-        object? controller = ctor.Invoke(new[] { player, location, targetPoint, (object)2 });
-        FieldInfo? ctrlField = player.GetType().GetField("controller", BindingFlags.Public | BindingFlags.Instance);
-        ctrlField?.SetValue(player, controller);
+        object? controller = pathFindCtor.Invoke(new[] { player, location, targetPoint, (object)2 });
+        farmerControllerField?.SetValue(player, controller);
     }
 
     private static void TryAutoAttackNearbyMonster()
@@ -372,22 +420,36 @@ public static class MobileTouchController
             return;
         }
 
-        object? player = playerProp?.GetValue(null);
+        if (locationCharsField == null || characterPosProp == null || vec2XField == null || vec2YField == null)
+            return;
+
         object? location = currentLocationProp?.GetValue(null);
-        if (player == null || location == null)
+        if (location == null)
             return;
 
-        FieldInfo? charsField = location.GetType().GetField("characters", BindingFlags.Public | BindingFlags.Instance);
-        if (charsField?.GetValue(location) is not System.Collections.IEnumerable chars)
+        object? charsObj = locationCharsField.GetValue(location);
+        if (charsObj is not System.Collections.IEnumerable chars)
             return;
 
-        PropertyInfo? posProp = player.GetType().GetProperty("Position", BindingFlags.Public | BindingFlags.Instance);
-        object? pPos = posProp?.GetValue(player);
+        // Fast-path skip when location has 0 characters (most indoor rooms & empty maps).
+        if (charsCountProp?.GetValue(charsObj) is int cnt && cnt == 0)
+            return;
+
+        // Only swing if player is actually holding a MeleeWeapon — skip all NPC iteration otherwise!
+        object? player = playerProp?.GetValue(null);
+        if (player == null)
+            return;
+
+        object? tool = farmerCurrentToolProp?.GetValue(player);
+        if (tool == null || !tool.GetType().Name.Contains("MeleeWeapon", StringComparison.Ordinal))
+            return;
+
+        object? pPos = characterPosProp.GetValue(player);
         if (pPos == null)
             return;
 
-        float px = Convert.ToSingle(pPos.GetType().GetField("X")?.GetValue(pPos) ?? 0f);
-        float py = Convert.ToSingle(pPos.GetType().GetField("Y")?.GetValue(pPos) ?? 0f);
+        float px = vec2XField.GetValue(pPos) is float fx ? fx : 0f;
+        float py = vec2YField.GetValue(pPos) is float fy ? fy : 0f;
 
         foreach (object? npc in chars)
         {
@@ -395,25 +457,19 @@ public static class MobileTouchController
             if (!(npc.GetType().Namespace?.Contains("Monsters", StringComparison.Ordinal) ?? false))
                 continue;
 
-            object? mPos = posProp?.GetValue(npc);
+            object? mPos = characterPosProp.GetValue(npc);
             if (mPos == null) continue;
-            float mx = Convert.ToSingle(mPos.GetType().GetField("X")?.GetValue(mPos) ?? 0f);
-            float my = Convert.ToSingle(mPos.GetType().GetField("Y")?.GetValue(mPos) ?? 0f);
+            float mx = vec2XField.GetValue(mPos) is float mfx ? mfx : 0f;
+            float my = vec2YField.GetValue(mPos) is float mfy ? mfy : 0f;
 
             float dx = mx - px;
             float dy = my - py;
             if (dx * dx + dy * dy < 115f * 115f)
             {
-                // Face monster and trigger weapon swing if holding a MeleeWeapon.
-                PropertyInfo? curToolProp = player.GetType().GetProperty("CurrentTool", BindingFlags.Public | BindingFlags.Instance);
-                object? tool = curToolProp?.GetValue(player);
-                if (tool != null && tool.GetType().Name.Contains("MeleeWeapon", StringComparison.Ordinal))
-                {
-                    int dir = MathF.Abs(dx) > MathF.Abs(dy) ? (dx > 0 ? 1 : 3) : (dy > 0 ? 2 : 0);
-                    player.GetType().GetMethod("faceDirection", BindingFlags.Public | BindingFlags.Instance)?.Invoke(player, new object[] { dir });
-                    player.GetType().GetMethod("BeginUsingTool", BindingFlags.Public | BindingFlags.Instance)?.Invoke(player, null);
-                    autoAttackCooldown = 14;
-                }
+                int dir = MathF.Abs(dx) > MathF.Abs(dy) ? (dx > 0 ? 1 : 3) : (dy > 0 ? 2 : 0);
+                faceDirectionMethod?.Invoke(player, new object[] { dir });
+                beginUsingToolMethod?.Invoke(player, null);
+                autoAttackCooldown = 2; // 2 * 8 ticks = ~16 frames cooldown
                 break;
             }
         }

@@ -521,7 +521,29 @@ struct SVModManagerView: View {
                 Button("恢复默认触控布局") { state.resetDefaults() }
             }
 
-            Section("实时内存释放与纹理预载缓存") {
+            Section("实时性能、内存释放与渲染优化") {
+                HStack {
+                    Text("运行引擎")
+                    Spacer()
+                    Text(state.isJitEnabled ? "⚡ 原生 ARM64 JIT（已加速）" : "解释器模式（未开启 JIT）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(state.isJitEnabled ? .green : .orange)
+                }
+                if state.liveFps > 0 {
+                    HStack {
+                        Text("实时帧率")
+                        Spacer()
+                        Text("\(state.liveFps) FPS（约 \(state.liveFrameMs) ms/帧）")
+                            .font(.caption)
+                            .foregroundColor(state.liveFps >= 45 ? .green : (state.liveFps >= 25 ? .orange : .red))
+                            .monospacedDigit()
+                    }
+                }
+                Picker("渲染分辨率（重启生效）", selection: $state.renderResolutionMode) {
+                    Text("流畅高清 ~760p（推荐）").tag(0)
+                    Text("视网膜 2x").tag(1)
+                    Text("原生满血 3x").tag(2)
+                }
                 if !state.liveMemoryFullText.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -569,6 +591,7 @@ struct SVModManagerView: View {
             }
 
             Section("启动与排错开关（重启生效）") {
+                SVFlagToggleRow(title: "禁用 JIT 强制解释器模式 (DISABLE_JIT)", flagURL: store.dotnetURL.appendingPathComponent("DISABLE_JIT"))
                 SVFlagToggleRow(title: "纯净无 SMAPI 模式 (DISABLE_SMAPI)", flagURL: store.dotnetURL.appendingPathComponent("DISABLE_SMAPI"))
                 SVFlagToggleRow(title: "输出详细 Mono 日志 (verbose)", flagURL: store.dotnetURL.appendingPathComponent("verbose"))
             }

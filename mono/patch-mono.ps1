@@ -1,23 +1,23 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$RuntimeRoot   # a dotnet/runtime checkout at tag v9.0.22
 )
 
-# Patches Mono for StS2Mono:
-#  1. An interpreter method redirect (mono_interp_redirect_method), which is how
-#     Harmony patches are applied without rewriting executable memory.
+# Patches Mono for StS2Mono / SVMono (Dual-Mode ARM64 JIT + Interpreter):
+#  1. Dual-mode method redirect (mono_interp_redirect_method): uses interpreter
+#     redirection when running without JIT, and in-place 16-byte ARM64 native
+#     trampolines when running in native ARM64 JIT mode.
 #  2. Narrow integer return values extended to 32 bits when the interpreter
-#     returns to native code on arm64, as Apple's ABI requires (a C# `false`
-#     could otherwise arrive in Godot as `true`).
-#  3. No member access checks in the interpreter (see transform.c below).
+#     returns to native code on arm64, as Apple's ABI requires.
+#  3. No member access checks in BOTH interpreter (transform.c) AND JIT
+#     (method-to-ir.c) so Harmony DMDs & publicized PC mods access private members.
 #  4. Reading the parameters of a method whose parameter is marked as having a
-#     default value but has none no longer aborts (see reflection.c below).
-#  5. Thread dumps name interpreted frames (see threads.c below).
-#  6. A method reference that differs from the method only by custom modifiers
-#     (an `init` setter against a plain one) still binds (see loader.c below).
-#  7. Code loaded from the mods folder is told it runs on Android, so mods that
-#     turn their Harmony patches off on iOS keep them (see transform.c, mods).
-#  8. A call from a mod to a game method whose signature changed between game
-#     versions is adapted instead of failing (see transform.c, drift).
+#     default value but has none no longer aborts (reflection.c).
+#  5. Thread dumps name interpreted frames (threads.c).
+#  6. A method reference differing only by custom modifiers still binds (loader.c).
+#  7. Mod platform & drift adaptation in interpreter (transform.c).
+#  8. Enable full ARM64 JIT backend on iOS (remove `jit` from ENABLE_MINIMAL in
+#     src/mono/mono.proj), add MAP_JIT fallback in mono-mmap.c, pad JITted ARM64
+#     methods to >= 16 bytes for safe detours, and apply selective inlining guard.
 # Every anchor must occur exactly once, so a changed upstream file fails loudly.
 
 $ErrorActionPreference = "Stop"
@@ -98,23 +98,118 @@ ${T}return G_LIKELY (!target) ? imethod : target;
         "static gpointer`ninterp_get_interp_method (MonoMethod *method)`n{",
         @"
 /*
- * StS2Mono: make calls to FROM run TO instead, or undo that when TO is NULL.
- * This is how Harmony patches are applied on iOS, where executable memory can't
- * be rewritten. TO must take FROM's arguments, with the instance as an explicit
- * first parameter for instance methods, which is what Harmony generates.
- * Returns -1 when FROM runs as AOT code, since those calls bypass the interpreter.
- * A method that already tiered up has a second InterpMethod that callers were
- * patched to use, so it gets the redirect too. A redirected method never runs its
- * own code again, so it can't tier up afterwards.
- * Callers come through a P/Invoke, so in GC safe mode; the lookups take runtime
- * locks that switch to GC safe mode themselves when contended, which Mono aborts
- * on unless the thread is back in GC unsafe mode first.
+ * StS2Mono / SVMono: make calls to FROM run TO instead, or undo that when TO is NULL.
+ * Dual-mode:
+ *  - In native ARM64 JIT mode (!mono_use_interpreter): compiles FROM & TO with Mono's
+ *    ARM64 JIT and writes an in-place 16-byte absolute branch (ldr x16,#8; br x16; .quad TO)
+ *    with W^X write-protect handling & icache flush, saving the original 16 bytes for unpatch.
+ *  - In no-JIT Interpreter mode (mono_use_interpreter): redirects InterpMethod->redirect.
  */
+#if !defined(DISABLE_JIT) && defined(TARGET_ARM64)
+#include <mono/utils/mono-codeman.h>
+
+typedef struct {
+${T}void *addr;
+${T}guint8 orig [16];
+} SvJitDetourBackup;
+
+static SvJitDetourBackup *sv_jit_backups = NULL;
+static int sv_jit_backup_count = 0;
+static int sv_jit_backup_cap = 0;
+
+static int
+sv_jit_redirect_method_arm64 (MonoMethod *from, MonoMethod *to)
+{
+${T}if (!from || (from->flags & METHOD_ATTRIBUTE_ABSTRACT) || (from->iflags & METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL))
+${T}${T}return -1;
+${T}if (to && ((to->flags & METHOD_ATTRIBUTE_ABSTRACT) || (to->iflags & METHOD_IMPL_ATTRIBUTE_INTERNAL_CALL)))
+${T}${T}return -1;
+
+${T}ERROR_DECL (error);
+${T}gpointer from_code = mono_jit_compile_method (from, error);
+${T}if (!is_ok (error) || !from_code) {
+${T}${T}mono_error_cleanup (error);
+${T}${T}return -1;
+${T}}
+${T}guint8 *from_addr = (guint8 *)MINI_FTNPTR_TO_ADDR (from_code);
+
+${T}guint8 *to_addr = NULL;
+${T}if (to && to != from) {
+${T}${T}gpointer to_code = mono_jit_compile_method (to, error);
+${T}${T}if (!is_ok (error) || !to_code) {
+${T}${T}${T}mono_error_cleanup (error);
+${T}${T}${T}return -1;
+${T}${T}}
+${T}${T}to_addr = (guint8 *)MINI_FTNPTR_TO_ADDR (to_code);
+${T}${T}if (to_addr == from_addr)
+${T}${T}${T}to_addr = NULL;
+${T}}
+
+${T}mono_loader_lock ();
+
+${T}int found = -1;
+${T}for (int i = 0; i < sv_jit_backup_count; i++) {
+${T}${T}if (sv_jit_backups [i].addr == from_addr) {
+${T}${T}${T}found = i;
+${T}${T}${T}break;
+${T}${T}}
+${T}}
+
+${T}if (!to_addr) {
+${T}${T}if (found >= 0) {
+${T}${T}${T}mono_codeman_enable_write ();
+${T}${T}${T}memcpy (from_addr, sv_jit_backups [found].orig, 16);
+${T}${T}${T}mono_codeman_disable_write ();
+${T}${T}${T}mono_arch_flush_icache (from_addr, 16);
+${T}${T}}
+${T}${T}mono_loader_unlock ();
+${T}${T}return 0;
+${T}}
+
+${T}if (found < 0) {
+${T}${T}if (sv_jit_backup_count >= sv_jit_backup_cap) {
+${T}${T}${T}int new_cap = sv_jit_backup_cap ? sv_jit_backup_cap * 2 : 256;
+${T}${T}${T}SvJitDetourBackup *nb = (SvJitDetourBackup *)g_realloc (sv_jit_backups, (size_t)new_cap * sizeof (SvJitDetourBackup));
+${T}${T}${T}if (nb) {
+${T}${T}${T}${T}sv_jit_backups = nb;
+${T}${T}${T}${T}sv_jit_backup_cap = new_cap;
+${T}${T}${T}}
+${T}${T}}
+${T}${T}if (sv_jit_backup_count < sv_jit_backup_cap) {
+${T}${T}${T}sv_jit_backups [sv_jit_backup_count].addr = from_addr;
+${T}${T}${T}memcpy (sv_jit_backups [sv_jit_backup_count].orig, from_addr, 16);
+${T}${T}${T}sv_jit_backup_count++;
+${T}${T}}
+${T}}
+
+${T}/* Emit 16-byte ARM64 absolute jump: ldr x16, #8; br x16; .quad to_addr */
+${T}guint32 *ins = (guint32 *)from_addr;
+${T}guint64 target64 = (guint64)(uintptr_t)to_addr;
+${T}mono_codeman_enable_write ();
+${T}memcpy (&ins [2], &target64, sizeof (target64));
+${T}mono_memory_barrier ();
+${T}ins [0] = 0x58000050u; /* ldr x16, #8 */
+${T}ins [1] = 0xD61F0200u; /* br x16 */
+${T}mono_codeman_disable_write ();
+${T}mono_arch_flush_icache (from_addr, 16);
+
+${T}mono_loader_unlock ();
+${T}return 0;
+}
+#endif
+
 int
 mono_interp_redirect_method (MonoMethod *from, MonoMethod *to)
 {
 ${T}int result = -1;
 ${T}MONO_ENTER_GC_UNSAFE;
+#if !defined(DISABLE_JIT) && defined(TARGET_ARM64)
+${T}if (!mono_use_interpreter) {
+${T}${T}result = sv_jit_redirect_method_arm64 (from, to);
+${T}${T}MONO_EXIT_GC_UNSAFE;
+${T}${T}return result;
+${T}}
+#endif
 ${T}MonoMethodSignature *sig = mono_method_signature_internal (from);
 ${T}if (sig && !mono_interp_jit_call_supported (from, sig)) {
 ${T}${T}InterpMethod *source = mono_interp_get_imethod (from);
@@ -769,5 +864,92 @@ mono_arch_set_native_call_context_ret
     @(
         "${T}${T}interp_cb->frame_arg_to_data ((MonoInterpFrameHandle)frame, sig, -1, storage);`n${T}${T}if (temp_size)`n${T}${T}${T}arg_set_val (ccontext, ainfo, storage);`n${T}}`n}",
         "${T}${T}interp_cb->frame_arg_to_data ((MonoInterpFrameHandle)frame, sig, -1, storage);`n${T}${T}if (temp_size)`n${T}${T}${T}arg_set_val (ccontext, ainfo, storage);`n${T}${T}else if (ainfo->storage == ArgInIReg)`n${T}${T}${T}extend_narrow_int_ret (sig, (host_mgreg_t*)storage);`n${T}}`n}"
+    ),
+    @(
+        "${T}max_epilog_size = 16 + 20*4;`n${T}code = realloc_code (cfg, max_epilog_size);",
+        "${T}max_epilog_size = 32 + 20*4;`n${T}code = realloc_code (cfg, max_epilog_size);"
+    ),
+    @(
+        "${T}if (enable_ptrauth)`n${T}${T}arm_retab (code);`n${T}else`n${T}${T}arm_retx (code, ARMREG_LR);`n`n${T}g_assert (code - (cfg->native_code + cfg->code_len) < max_epilog_size);",
+        "${T}if (enable_ptrauth)`n${T}${T}arm_retab (code);`n${T}else`n${T}${T}arm_retx (code, ARMREG_LR);`n`n${T}/* SVMono: guarantee >= 16 bytes per JITted ARM64 method so in-place Harmony detours always fit. */`n${T}if (!cfg->compile_aot) {`n${T}${T}while ((code - cfg->native_code) < 16)`n${T}${T}${T}arm_nop (code);`n${T}}`n`n${T}g_assert (code - (cfg->native_code + cfg->code_len) < max_epilog_size);"
+    )
+)
+
+# SVMono: Enable full ARM64 JIT backend on iOS alongside the interpreter & AOT runtime.
+Edit-Source "src/mono/mono.proj" @(
+    ,@(
+        '<_MonoCMakeArgs Include="-DENABLE_MINIMAL=jit,logging" />',
+        '<_MonoCMakeArgs Include="-DENABLE_MINIMAL=logging" />'
+    )
+)
+
+# SVMono: On iOS with JIT enabled, support both plain CS_DEBUGGED RWX and MAP_JIT fallback.
+Edit-Source "src/mono/mono/utils/mono-mmap.c" @(
+    ,@(
+        "${T}BEGIN_CRITICAL_SECTION;`n${T}ptr = mmap (addr, length, prot, mflags, -1, 0);",
+        @"
+${T}BEGIN_CRITICAL_SECTION;
+${T}ptr = mmap (addr, length, prot, mflags, -1, 0);
+#if defined(__APPLE__) && defined(HOST_IOS) && defined(MAP_JIT)
+${T}if (ptr == MAP_FAILED && (prot & PROT_EXEC) && !(mflags & MAP_JIT)) {
+${T}${T}ptr = mmap (addr, length, prot, mflags | MAP_JIT, -1, 0);
+${T}}
+#endif
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    )
+)
+
+# SVMono: JIT parity with StS2Mono's interpreter — disable member visibility failures so Harmony
+# DMDs & publicized PC mods access private/protected members cleanly, and restrict JIT inlining
+# strictly to CoreLib/System (excluding System.Private.Xml) & XNA math structs so all 2,630+
+# Harmony patches intercept every game/SMAPI/mod callsite.
+Edit-Source "src/mono/mono/mini/method-to-ir.c" @(
+    @(
+        "${T}if (cfg->gsharedvt)`n${T}${T}return FALSE;`n`n${T}if (cfg->inline_depth > 10)",
+        @"
+${T}if (cfg->gsharedvt)
+${T}${T}return FALSE;
+
+${T}/* SVMono: allow full ARM64 JIT inlining for CoreLib/System (except Xml.Serialization) and XNA math,
+${T} * while keeping game/SMAPI/SpriteBatch/mod methods non-inlined so Harmony detours always hit. */
+${T}if (!cfg->compile_aot && method && method->klass) {
+${T}${T}MonoImage *img = m_class_get_image (method->klass);
+${T}${T}const char *aname = img ? mono_image_get_name (img) : NULL;
+${T}${T}gboolean allow_inline = FALSE;
+${T}${T}if (aname) {
+${T}${T}${T}if (!strcmp (aname, "System.Private.CoreLib") || !strcmp (aname, "mscorlib") || !strcmp (aname, "netstandard")) {
+${T}${T}${T}${T}allow_inline = TRUE;
+${T}${T}${T}} else if (!strncmp (aname, "System.", 7) && strcmp (aname, "System.Private.Xml") && strcmp (aname, "System.Xml.XmlSerializer")) {
+${T}${T}${T}${T}allow_inline = TRUE;
+${T}${T}${T}} else if (!strcmp (aname, "MonoGame.Framework")) {
+${T}${T}${T}${T}const char *cname = m_class_get_name (method->klass);
+${T}${T}${T}${T}if (cname && (!strcmp (cname, "Vector2") || !strcmp (cname, "Vector3") || !strcmp (cname, "Vector4") ||
+${T}${T}${T}${T}              !strcmp (cname, "Point") || !strcmp (cname, "Rectangle") || !strcmp (cname, "Color") ||
+${T}${T}${T}${T}              !strcmp (cname, "Matrix") || !strcmp (cname, "MathHelper")))
+${T}${T}${T}${T}${T}allow_inline = TRUE;
+${T}${T}${T}}
+${T}${T}}
+${T}${T}if (!allow_inline)
+${T}${T}${T}return FALSE;
+${T}}
+
+${T}if (cfg->inline_depth > 10)
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        "${T}${T}${T}${T}if (!mono_method_can_access_method (method_definition, target_method) &&`n${T}${T}${T}${T}${T}!mono_method_can_access_method (method, cil_method))`n${T}${T}${T}${T}${T}emit_method_access_failure (cfg, method, cil_method);`n${T}${T}${T}}`n`n${T}${T}${T}if (cfg->llvm_only && cmethod && method_needs_stack_walk (cfg, cmethod)) {",
+        "${T}${T}${T}${T}if (cfg->compile_aot && !mono_method_can_access_method (method_definition, target_method) &&`n${T}${T}${T}${T}${T}!mono_method_can_access_method (method, cil_method))`n${T}${T}${T}${T}${T}emit_method_access_failure (cfg, method, cil_method);`n${T}${T}${T}}`n`n${T}${T}${T}if (cfg->llvm_only && cmethod && method_needs_stack_walk (cfg, cmethod)) {"
+    ),
+    @(
+        "${T}${T}${T}${T}if (!mono_method_can_access_method (method_definition, target_method) &&`n${T}${T}${T}${T}${T}!mono_method_can_access_method (method, cil_method))`n${T}${T}${T}${T}${T}emit_method_access_failure (cfg, method, cil_method);`n${T}${T}${T}}`n`n${T}${T}${T}if (cfg->gshared && cmethod && cmethod->klass != method->klass",
+        "${T}${T}${T}${T}if (cfg->compile_aot && !mono_method_can_access_method (method_definition, target_method) &&`n${T}${T}${T}${T}${T}!mono_method_can_access_method (method, cil_method))`n${T}${T}${T}${T}${T}emit_method_access_failure (cfg, method, cil_method);`n${T}${T}${T}}`n`n${T}${T}${T}if (cfg->gshared && cmethod && cmethod->klass != method->klass"
+    ),
+    @(
+        "${T}${T}${T}if (!dont_verify && !cfg->skip_visibility && !mono_method_can_access_field (method, field))`n${T}${T}${T}${T}FIELD_ACCESS_FAILURE (method, field);",
+        "${T}${T}${T}if (cfg->compile_aot && !dont_verify && !cfg->skip_visibility && !mono_method_can_access_field (method, field))`n${T}${T}${T}${T}FIELD_ACCESS_FAILURE (method, field);"
+    ),
+    @(
+        "${T}${T}${T}if (!dont_verify && !cfg->skip_visibility && !mono_method_can_access_method (method, cmethod))`n${T}${T}${T}${T}emit_method_access_failure (cfg, method, cil_method);",
+        "${T}${T}${T}if (cfg->compile_aot && !dont_verify && !cfg->skip_visibility && !mono_method_can_access_method (method, cmethod))`n${T}${T}${T}${T}emit_method_access_failure (cfg, method, cil_method);"
     )
 )

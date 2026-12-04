@@ -59,9 +59,12 @@ public static class SmapiRuntimeHooks
     private const long LogThrottleWindowMs = 10_000;
     private const int LogThrottleBurstLimit = 5;
     private const int LogThrottleSampleEvery = 100;
+    private const int GameplayTraceCapPerSec = 10;
     private static readonly object LogThrottleLock = new();
     private static readonly LogThrottleSlot[] LogSlots = new LogThrottleSlot[LogThrottleSlots];
     private static int logSlotCursor;
+    private static long gameplayTraceWindowMs;
+    private static int gameplayTraceCountInSec;
 
     public static void ReportLoadingStatus(string status)
     {
@@ -421,8 +424,28 @@ public static class SmapiRuntimeHooks
             return true;
 
         long now = Environment.TickCount64;
+        // During active gameplay (not startup or transitions), rate-limit noisy TRACE (level 0)
+        // spam such as EventLookup's per-frame "Loading Mods/HDPortraits/..." or MagicStardew trace loops
+        // to avoid synchronous file-I/O stalls on the game thread, while preserving all INFO/WARN/ERROR logs.
+        bool isGameplayTrace = (level == 0) && StartupCompleted && !InGameTransitionActive;
+
         lock (LogThrottleLock)
         {
+            if (isGameplayTrace)
+            {
+                if (now - gameplayTraceWindowMs >= 1000)
+                {
+                    gameplayTraceWindowMs = now;
+                    gameplayTraceCountInSec = 0;
+                }
+                if (++gameplayTraceCountInSec > GameplayTraceCapPerSec)
+                    return false;
+            }
+
+            long windowMs = isGameplayTrace ? 30_000 : LogThrottleWindowMs;
+            int burstLimit = isGameplayTrace ? 2 : LogThrottleBurstLimit;
+            int sampleEvery = isGameplayTrace ? 500 : LogThrottleSampleEvery;
+
             for (int i = 0; i < LogThrottleSlots; i++)
             {
                 ref LogThrottleSlot slot = ref LogSlots[i];
@@ -430,7 +453,7 @@ public static class SmapiRuntimeHooks
                     && string.Equals(slot.Source, source, StringComparison.Ordinal)
                     && string.Equals(slot.Message, message, StringComparison.Ordinal))
                 {
-                    if (now - slot.WindowStartMs > LogThrottleWindowMs)
+                    if (now - slot.WindowStartMs > windowMs)
                     {
                         slot.WindowStartMs = now;
                         slot.Count = 1;
@@ -438,7 +461,7 @@ public static class SmapiRuntimeHooks
                     }
 
                     slot.Count++;
-                    return slot.Count <= LogThrottleBurstLimit || (slot.Count % LogThrottleSampleEvery) == 0;
+                    return slot.Count <= burstLimit || (slot.Count % sampleEvery) == 0;
                 }
             }
 
@@ -461,6 +484,8 @@ public static class SmapiRuntimeHooks
         {
             Array.Clear(LogSlots, 0, LogSlots.Length);
             logSlotCursor = 0;
+            gameplayTraceWindowMs = 0;
+            gameplayTraceCountInSec = 0;
         }
     }
 

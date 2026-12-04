@@ -36,7 +36,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release download mono-v9.0.22-prebuilt -p "mono-ios-arm64.tar.gz" -D /tmp 2>/dev/null; then
+          if gh release download mono-v9.0.22-jit-prebuilt -p "mono-ios-arm64.tar.gz" -D /tmp 2>/dev/null; then
             mkdir -p mono-out
             tar -xzf /tmp/mono-ios-arm64.tar.gz -C mono-out
             echo "hit=true" >> "$GITHUB_OUTPUT"
@@ -68,7 +68,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release download mono-v9.0.22-prebuilt -p "mono-osx-arm64.tar.gz" -D /tmp 2>/dev/null; then
+          if gh release download mono-v9.0.22-jit-prebuilt -p "mono-osx-arm64.tar.gz" -D /tmp 2>/dev/null; then
             mkdir -p mono-out
             tar -xzf /tmp/mono-osx-arm64.tar.gz -C mono-out
             echo "hit=true" >> "$GITHUB_OUTPUT"

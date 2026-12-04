@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <malloc/malloc.h>
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -214,6 +216,60 @@ static void install_crash_logger(void) {
 
 static _Atomic int g_mem_warning_flag = 0;
 static _Atomic int g_mem_purge_requested = 0;
+static _Atomic int g_jit_active = 0;
+
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#define SV_CS_OPS_STATUS 0u
+#define SV_CS_DEBUGGED   0x10000000u
+
+static int sv_probe_ios_jit(void) {
+    char flag_path[1200];
+    snprintf(flag_path, sizeof(flag_path), "%s/DISABLE_JIT", g_dotnet_dir);
+    if (access(flag_path, F_OK) == 0) {
+        sv_blog("SVMono JIT: DISABLE_JIT flag present -> forcing Interpreter + CoreLib AOT");
+        return 0;
+    }
+
+    uint32_t cs_flags = 0;
+    int cs_rc = csops(getpid(), SV_CS_OPS_STATUS, &cs_flags, sizeof(cs_flags));
+    if (cs_rc != 0 || (cs_flags & SV_CS_DEBUGGED) == 0) {
+        sv_blog("SVMono JIT: CS_DEBUGGED not set (rc=%d, cs_flags=0x%08x) -> using Interpreter + CoreLib AOT",
+                cs_rc, cs_flags);
+        return 0;
+    }
+
+    // CS_DEBUGGED is active (LiveContainer / StikDebug / SideJIT / TrollStore):
+    // verify real ARM64 RWX execution with a 2-instruction probe (mov w0, #42; ret).
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    if (pg < 4096) pg = 16384;
+    void *mem = mmap(NULL, pg, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int used_map_jit = 0;
+#ifdef MAP_JIT
+    if (mem == MAP_FAILED) {
+        mem = mmap(NULL, pg, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+        used_map_jit = (mem != MAP_FAILED);
+    }
+#endif
+    if (mem == MAP_FAILED) {
+        sv_blog("SVMono JIT: RWX mmap failed despite CS_DEBUGGED=1 (cs_flags=0x%08x) -> falling back to Interpreter", cs_flags);
+        return 0;
+    }
+
+    uint32_t *code = (uint32_t *)mem;
+    code[0] = 0x52800540u; // mov w0, #42
+    code[1] = 0xD65F03C0u; // ret
+    sys_icache_invalidate(mem, 8);
+    int (*probe_fn)(void) = (int (*)(void))mem;
+    int probe_res = probe_fn();
+    munmap(mem, pg);
+
+    if (probe_res == 42) {
+        sv_blog("SVMono JIT: NATIVE ARM64 JIT ACTIVE! (cs_flags=0x%08x, map_jit=%d)", cs_flags, used_map_jit);
+        return 1;
+    }
+    sv_blog("SVMono JIT: probe returned %d (expected 42) -> falling back to Interpreter", probe_res);
+    return 0;
+}
 
 static unsigned long long footprint_mb(void) {
     task_vm_info_data_t info;
@@ -251,6 +307,16 @@ void sv_bridge_get_memory_snapshot(int *out_footprint_mb, int *out_total_mb) {
 __attribute__((visibility("default")))
 void sv_bridge_get_vram_snapshot(int *out_etc2_mb, int *out_raw_mb) {
     sv_gl_get_vram_stats_mb(out_etc2_mb, out_raw_mb);
+}
+
+__attribute__((visibility("default")))
+int sv_bridge_is_jit_enabled(void) {
+    return atomic_load(&g_jit_active);
+}
+
+__attribute__((visibility("default")))
+void sv_bridge_get_fps_snapshot(int *out_fps, int *out_frame_ms) {
+    sv_sdl_get_fps_snapshot(out_fps, out_frame_ms);
 }
 
 __attribute__((visibility("default")))
@@ -301,10 +367,12 @@ static void *memory_monitor_thread(void *arg) {
     (void)arg;
     pthread_setname_np("SVMono memory");
     for (;;) {
-        int vram_etc = 0, vram_raw = 0;
+        int vram_etc = 0, vram_raw = 0, fps = 0, frame_ms = 0;
         sv_gl_get_vram_stats_mb(&vram_etc, &vram_raw);
-        sv_blog("memory: footprint %llu MB, %zu MB left before iOS limit (vram: %d MB etc2 + %d MB raw)",
-                footprint_mb(), os_proc_available_memory() >> 20, vram_etc, vram_raw);
+        sv_sdl_get_fps_snapshot(&fps, &frame_ms);
+        sv_blog("memory: footprint %llu MB, %zu MB left before iOS limit (vram: %d MB etc2 + %d MB raw, fps=%d [%dms], mode=%s)",
+                footprint_mb(), os_proc_available_memory() >> 20, vram_etc, vram_raw,
+                fps, frame_ms, atomic_load(&g_jit_active) ? "JIT" : "Interp");
         sleep(15);
     }
     return NULL;
@@ -811,6 +879,11 @@ static int boot_mono_and_run(void) {
     values[6] = "true";
     values[7] = "false";
 
+    // Install crash logger BEFORE Mono initializes (with mono_set_signal_chaining(1)) so Mono's
+    // ARM64 JIT SIGSEGV NullReferenceException handler runs first at native speed and only true
+    // unhandled native crashes fall through into our crash reporter.
+    install_crash_logger();
+
     mono_trace_set_log_handler(mono_log_cb, NULL);
     mono_trace_set_level_string(g_verbose ? "debug" : "warning");
     if (g_verbose)
@@ -819,11 +892,19 @@ static int boot_mono_and_run(void) {
     mono_set_crash_chaining(1);
     mono_debug_init(MONO_DEBUG_FORMAT_MONO);
 
-    mono_aot_register_module((void **)mono_aot_module_System_Private_CoreLib_info);
-    mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP);
+    int jit_ok = sv_probe_ios_jit();
+    atomic_store(&g_jit_active, jit_ok);
+    if (jit_ok) {
+        unsetenv("MONO_INTERPRETER_OPTIONS");
+        mono_jit_set_aot_mode(MONO_AOT_MODE_NONE);
+    } else {
+        setenv("MONO_INTERPRETER_OPTIONS", "-inline", 1);
+        mono_aot_register_module((void **)mono_aot_module_System_Private_CoreLib_info);
+        mono_jit_set_aot_mode(MONO_AOT_MODE_INTERP);
+    }
 
     int rc = monovm_initialize((int)(sizeof(keys) / sizeof(keys[0])), keys, values);
-    sv_blog("monovm_initialize -> 0x%x", rc);
+    sv_blog("monovm_initialize -> 0x%x (mode=%s)", rc, jit_ok ? "NATIVE_ARM64_JIT" : "INTERP_AOT");
     if (rc != 0)
         return rc;
 
@@ -835,11 +916,10 @@ static int boot_mono_and_run(void) {
         return rc ? rc : -1;
 
     // Mono lazily initializes the VM inside the first monovm_create_delegate() call.
-    // Start the GC finalizer thread and install our crash logger ONLY after Mono is live
+    // Start the GC finalizer thread ONLY after Mono is live
     // (otherwise mono_gc_init_finalizer_thread asserts in mono-threads-coop.h:48).
     mono_gc_init_finalizer_thread();
     sv_blog("finalizer thread started");
-    install_crash_logger();
 
     sv_blog("entering SVMono.Bootstrap.EntryPoint.Run()");
     int game_rc = entry();

@@ -65,6 +65,12 @@ final class SVOverlayState: ObservableObject {
     @Published var liveMemoryFullText: String = ""
     @Published var liveMemoryRatio: Double = 0.0
     @Published var liveVramText: String = ""
+    @Published var liveFps: Int = 0
+    @Published var liveFrameMs: Int = 0
+    @Published var isJitEnabled: Bool = false
+    @Published var renderResolutionMode: Int = 0 {
+        didSet { saveConfig() }
+    }
 
     private var toastTimer: Timer?
     private var loadingTimer: Timer?
@@ -143,6 +149,12 @@ final class SVOverlayState: ObservableObject {
         var rawMb: Int32 = 0
         sv_bridge_get_vram_snapshot(&etc2Mb, &rawMb)
         liveVramText = "ETC2 \(etc2Mb) MB + 无损 \(rawMb) MB"
+        var fps: Int32 = 0
+        var frameMs: Int32 = 0
+        sv_bridge_get_fps_snapshot(&fps, &frameMs)
+        liveFps = Int(fps)
+        liveFrameMs = Int(frameMs)
+        isJitEnabled = sv_bridge_is_jit_enabled() != 0
     }
 
     private func startMemoryHudTimerLocked() {
@@ -203,6 +215,7 @@ final class SVOverlayState: ObservableObject {
         var showModHotkeys: Bool
         var hudOpacity: Double
         var hudScale: Double
+        var renderResolutionMode: Int?
     }
 
     func loadConfig() {
@@ -213,6 +226,9 @@ final class SVOverlayState: ObservableObject {
         showModHotkeys = dto.showModHotkeys
         hudOpacity = max(0.25, min(1.0, dto.hudOpacity))
         hudScale = max(0.7, min(1.4, dto.hudScale))
+        if let resMode = dto.renderResolutionMode, (0...2).contains(resMode) {
+            renderResolutionMode = resMode
+        }
     }
 
     func saveConfig() {
@@ -221,7 +237,8 @@ final class SVOverlayState: ObservableObject {
             autoAttackEnabled: autoAttackEnabled,
             showModHotkeys: showModHotkeys,
             hudOpacity: hudOpacity,
-            hudScale: hudScale
+            hudScale: hudScale,
+            renderResolutionMode: renderResolutionMode
         )
         if let data = try? JSONEncoder().encode(dto) {
             try? data.write(to: configURL, options: .atomic)

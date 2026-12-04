@@ -1554,11 +1554,12 @@ static uint8_t should_compress_texture_etc2(GLsizei width, GLsizei height) {
 }
 
 static uint8_t should_downsample_2x_before_etc2(GLsizei width, GLsizei height) {
-    // Downsample colossal HD portrait/animation sheets (>= 12 MB RGBA8, >= 1024 on both axes,
-    // e.g. 2496x2496 [23.8 MB], 2048x2048, 4096x4096, 2000x5000, 2000x7000, 2000x10800).
-    // Never touches tilesheets, fonts, or UI! Cuts VRAM by 16x (93.75% alpha / 96.9% opaque).
+    // Downsample colossal HD portrait/animation sheets (>= 5.5 MB RGBA8, >= 960 on both axes,
+    // e.g. 1000x1500 [6.0 MB], 1024x1536 [6.3 MB], 2496x2496 [23.8 MB], 4096x4096, 2000x10800).
+    // Never touches tilesheets (<= 512 wide), fonts, or UI (<= 704 wide)!
+    // Cuts VRAM by 16x (93.75% alpha / 96.9% opaque) and speeds up loading ~4x.
     size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
-    return (width >= 1024 && height >= 1024 && rgba8_bytes >= (12u * 1024u * 1024u)) ? 1 : 0;
+    return (width >= 960 && height >= 960 && rgba8_bytes >= (5632u * 1024u)) ? 1 : 0;
 }
 
 static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,

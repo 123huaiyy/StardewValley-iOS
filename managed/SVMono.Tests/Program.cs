@@ -170,6 +170,18 @@ try
     SmapiRuntimeHooks.EndInGameTransition();
     Assert(!SmapiRuntimeHooks.InGameTransitionActive && !SmapiRuntimeHooks.TrackAssetLoads,
         "EndInGameTransition cleanly clears transition HUD and disables gameplay asset tracking overhead");
+
+    // 11. Verify gameplay TRACE (level 0) rate-limiting while preserving INFO/WARN/ERROR logs
+    SmapiRuntimeHooks.ResetLogThrottleForTesting();
+    int traceAllowed = 0;
+    for (int k = 0; k < 50; k++)
+    {
+        if (SmapiRuntimeHooks.ShouldAllowSmapiLog("EventLookup", $"Loading Mods/HDPortraits/Robin_{k}", 0))
+            traceAllowed++;
+    }
+    Assert(traceAllowed == 10, $"Gameplay TRACE rate cap bounded 50 unique trace lines/sec to 10 (got {traceAllowed})");
+    Assert(SmapiRuntimeHooks.ShouldAllowSmapiLog("SMAPI", "Important warning during gameplay", 3),
+        "Gameplay TRACE rate cap never drops WARN/ERROR logs");
 }
 finally
 {
@@ -367,15 +379,26 @@ static void TestHarmonyDetour(Assembly harmonyAsm, Action<bool, string> assert)
     Type hmType = harmonyAsm.GetType("HarmonyLib.HarmonyMethod")!;
     object harmony = Activator.CreateInstance(harmonyType, "svmono.test")!;
 
+    // Warm-call before patching so ARM64 JIT compiles Add() & verifies >= 16-byte padding + no-inline!
+    int baseline = HarmonyTargetSample.Add(3, 4);
+    assert(baseline == 7, $"Harmony target baseline Add(3,4) == {baseline} (expected 7)");
+
     MethodInfo orig = typeof(HarmonyTargetSample).GetMethod("Add")!;
-    MethodInfo postfix = typeof(HarmonyTargetSample).GetMethod("AddPostfix")!;
-    object hmPostfix = Activator.CreateInstance(hmType, postfix)!;
+    MethodInfo postfix1 = typeof(HarmonyTargetSample).GetMethod("AddPostfix")!;
+    MethodInfo postfix2 = typeof(HarmonyTargetSample).GetMethod("AddPostfixMultiply")!;
+    object hmPostfix1 = Activator.CreateInstance(hmType, postfix1)!;
+    object hmPostfix2 = Activator.CreateInstance(hmType, postfix2)!;
 
     MethodInfo patchMethod = harmonyType.GetMethods().First(m => m.Name == "Patch" && m.GetParameters().Length == 5);
-    patchMethod.Invoke(harmony, new object?[] { orig, null, hmPostfix, null, null });
+    patchMethod.Invoke(harmony, new object?[] { orig, null, hmPostfix1, null, null });
 
-    int result = HarmonyTargetSample.Add(3, 4);
-    assert(result == 107, $"Harmony 2.4.2 interpreter detour modified Add(3,4) -> {result} (expected 107)");
+    int result1 = HarmonyTargetSample.Add(3, 4);
+    assert(result1 == 107, $"Harmony 2.4.2 detour #1 modified Add(3,4) -> {result1} (expected 107)");
+
+    // Stack a second Harmony patch on the SAME method (like 6 mods stacking on SpriteBatch.Draw!)
+    patchMethod.Invoke(harmony, new object?[] { orig, null, hmPostfix2, null, null });
+    int result2 = HarmonyTargetSample.Add(3, 4);
+    assert(result2 == 214, $"Harmony 2.4.2 stacked re-detour #2 modified Add(3,4) -> {result2} (expected 214)");
 }
 
 static void TestBaseOfBaseGenericCall(string tempRoot, Action<bool, string> assert)
@@ -450,4 +473,5 @@ public static class HarmonyTargetSample
 {
     public static int Add(int a, int b) => a + b;
     public static void AddPostfix(ref int __result) => __result += 100;
+    public static void AddPostfixMultiply(ref int __result) => __result *= 2;
 }

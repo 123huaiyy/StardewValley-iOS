@@ -26,6 +26,9 @@ public static class MemoryPressureGuard
     private static long largeTexBytesSinceGc;
     private static long lastGcTickMs;
     private static long lastMainTickMs;
+    private static int lastPostGcFootprintMb;
+    private static int consecutiveLowYieldGcs;
+    private static int sloTrimmedFootprintMb;
     private static int tickCounter;
     private static int watchdogStarted;
     private static int reclaimInProgress;
@@ -60,20 +63,23 @@ public static class MemoryPressureGuard
 
             bool shouldCollect =
                 warn != 0
-                || (availMb > 0 && availMb < 950 && largeTexBytesSinceGc >= 8L * 1024L * 1024L)
-                || (availMb > 0 && availMb < 1500 && largeTexBytesSinceGc >= 32L * 1024L * 1024L)
-                || (availMb > 0 && availMb < 2500 && largeTexBytesSinceGc >= 96L * 1024L * 1024L)
-                || (availMb > 0 && availMb < 3800 && largeTexBytesSinceGc >= 192L * 1024L * 1024L)
+                || (availMb > 0 && availMb < 550 && largeTexBytesSinceGc >= 24L * 1024L * 1024L)
+                || (availMb > 0 && availMb < 950 && largeTexBytesSinceGc >= 64L * 1024L * 1024L)
+                || (availMb > 0 && availMb < 1500 && largeTexBytesSinceGc >= 96L * 1024L * 1024L)
+                || (availMb > 0 && availMb < 2500 && largeTexBytesSinceGc >= 144L * 1024L * 1024L)
+                || (availMb > 0 && availMb < 3800 && largeTexBytesSinceGc >= 224L * 1024L * 1024L)
                 || (largeTexBytesSinceGc >= 320L * 1024L * 1024L);
 
             if (!shouldCollect)
                 return;
 
             long now = Environment.TickCount64;
-            if (warn == 0 && (availMb == 0 || availMb >= 1100) && now - lastGcTickMs < 400)
+            if (warn == 0 && (availMb == 0 || availMb >= 500) && now - Volatile.Read(ref lastGcTickMs) < 1200)
                 return;
 
-            bool deepPass = (warn != 0) || (availMb > 0 && availMb < 1100);
+            // Keep routine portrait/texture burst reclaims single-pass so loading stays fast;
+            // reserve 2-pass + finalizer drain strictly for real iOS memory warnings or < 480 MB headroom.
+            bool deepPass = (warn != 0) || (availMb > 0 && availMb < 480);
             RunReclaim($"tex {width}x{height}", fpBefore, deepPass);
         }
         catch
@@ -97,9 +103,22 @@ public static class MemoryPressureGuard
         try
         {
             NativeGetMemoryStats(out int fpBefore, out int availMb, out int warn);
-            if (warn != 0 || (availMb > 0 && availMb < 750 && Environment.TickCount64 - lastGcTickMs >= 6000))
+            if (warn != 0)
             {
-                RunReclaim(warn != 0 ? "ios-memory-warning" : "low-avail-tick", fpBefore, deepPass: true);
+                RunReclaim("ios-memory-warning", fpBefore, deepPass: true);
+                return;
+            }
+
+            if (availMb > 0 && availMb < 450)
+            {
+                long now = Environment.TickCount64;
+                int lastFp = Volatile.Read(ref lastPostGcFootprintMb);
+                int lowYield = Volatile.Read(ref consecutiveLowYieldGcs);
+                long cooldown = lowYield >= 2 ? 30_000 : 10_000;
+                if ((lastFp == 0 || fpBefore >= lastFp + 48) && now - Volatile.Read(ref lastGcTickMs) >= cooldown)
+                {
+                    RunReclaim("critical-avail-tick", fpBefore, deepPass: availMb < 350);
+                }
             }
         }
         catch { }
@@ -140,11 +159,39 @@ public static class MemoryPressureGuard
                 bool userForced = mainStalled && (NativeConsumeMemoryPurgeRequest() != 0);
 
                 NativeGetMemoryStats(out int fpBefore, out int availMb, out int warn);
-                bool emergency = userForced || (warn != 0) || (availMb > 0 && availMb < 1100);
-                if (!emergency)
+                int lastFp = Volatile.Read(ref lastPostGcFootprintMb);
+                int grewMb = lastFp > 0 ? (fpBefore - lastFp) : 9999;
+
+                // Reset low-yield backoff immediately whenever memory genuinely grew by >= 96 MB.
+                if (grewMb >= 96 && Volatile.Read(ref consecutiveLowYieldGcs) != 0)
+                    Volatile.Write(ref consecutiveLowYieldGcs, 0);
+
+                bool shouldRun;
+                if (userForced || warn != 0)
+                {
+                    shouldRun = true;
+                }
+                else if (mainStalled)
+                {
+                    // Main thread is blocked inside synchronous SaveLoaded/SaveGame/mod loops:
+                    // only collect when free RAM < 1050 MB AND memory actually grew (or danger < 520 MB),
+                    // preventing repeated 0-MB STW stalls once live memory stabilizes.
+                    shouldRun = availMb > 0 && ((availMb < 520) || (availMb < 1050 && grewMb >= 80));
+                }
+                else
+                {
+                    // Active gameplay: NEVER freeze smooth gameplay at 750-1100 MB free when RAM is flat!
+                    // Only intervene automatically on imminent Jetsam danger (< 420 MB free).
+                    shouldRun = availMb > 0 && availMb < 420 && (grewMb >= 48 || availMb < 320);
+                }
+
+                if (!shouldRun)
                     continue;
 
-                long minCooldown = (availMb > 0 && availMb < 700) ? 2200 : 4500;
+                int lowYield = Volatile.Read(ref consecutiveLowYieldGcs);
+                long minCooldown = mainStalled
+                    ? (availMb > 0 && availMb < 520 ? 2500 : (lowYield == 0 ? 4500 : (lowYield == 1 ? 12_000 : 30_000)))
+                    : (lowYield == 0 ? 12_000 : (lowYield == 1 ? 30_000 : (lowYield == 2 ? 60_000 : 120_000)));
                 if (!userForced && warn == 0 && now - Volatile.Read(ref lastGcTickMs) < minCooldown)
                     continue;
 
@@ -153,9 +200,9 @@ public static class MemoryPressureGuard
 
                 try
                 {
-                    // Trim StardewLoadingOptimizer decoded PNG cache if present, then compact managed heap + native malloc.
+                    // Trim StardewLoadingOptimizer decoded PNG cache only when needed, then compact managed heap + native malloc.
                     // Never call WaitForPendingFinalizers() from the background watchdog to avoid any finalizer-lock risk.
-                    TrimExternalModCaches(userForced ? "user-bg-purge" : "watchdog");
+                    TrimExternalModCaches(userForced ? "user-bg-purge" : "watchdog", fpBefore, force: userForced);
                     Volatile.Write(ref lastGcTickMs, Environment.TickCount64);
                     largeTexBytesSinceGc = 0;
 
@@ -164,6 +211,7 @@ public static class MemoryPressureGuard
 
                     NativeGetMemoryStats(out int fpAfter, out int availAfter, out _);
                     int freed = fpBefore - fpAfter;
+                    RecordReclaimOutcome(fpAfter, freed);
                     Console.WriteLine($"[SVMono.MemGuard] Watchdog reclaimed {freed} MB ({(userForced ? "user-bg" : warn != 0 ? "ios-warn" : "low-avail")}): footprint {fpBefore} -> {fpAfter} MB (avail {availAfter} MB)");
                     if (userForced)
                     {
@@ -226,7 +274,7 @@ public static class MemoryPressureGuard
                 try { NativeGetMemoryStats(out fpBefore, out _, out _); } catch { }
             }
 
-            TrimExternalModCaches(reason);
+            TrimExternalModCaches(reason, fpBefore, force: userInitiated);
 
             if (allowTempContentUnload)
                 TryUnloadTemporaryContent();
@@ -244,6 +292,7 @@ public static class MemoryPressureGuard
             NativeTrimMemory();
             NativeGetMemoryStats(out int fpAfter, out int availAfter, out _);
             int freed = fpBefore - fpAfter;
+            RecordReclaimOutcome(fpAfter, freed);
             int totalMb = fpAfter + availAfter;
             Console.WriteLine($"[SVMono.MemGuard] Deep purge reclaimed {freed} MB ({reason}): footprint {fpBefore} -> {fpAfter} MB (avail {availAfter} MB)");
 
@@ -306,16 +355,34 @@ public static class MemoryPressureGuard
         catch { }
     }
 
-    private static void TrimExternalModCaches(string reason)
+    private static void RecordReclaimOutcome(int fpAfterMb, int freedMb)
+    {
+        if (fpAfterMb > 0)
+            Volatile.Write(ref lastPostGcFootprintMb, fpAfterMb);
+        if (freedMb >= 32)
+            Volatile.Write(ref consecutiveLowYieldGcs, 0);
+        else
+            Interlocked.Increment(ref consecutiveLowYieldGcs);
+    }
+
+    private static void TrimExternalModCaches(string reason, int currentFpMb, bool force)
     {
         try
         {
             ResolveExternalCacheHandles();
             if (sloImageCacheInstanceField != null && sloImageCacheClearMethod != null)
             {
+                int lastTrimFp = Volatile.Read(ref sloTrimmedFootprintMb);
+                if (!force && lastTrimFp > 0 && currentFpMb < lastTrimFp + 64)
+                    return;
+
                 object? inst = sloImageCacheInstanceField.GetValue(null);
                 if (inst != null)
+                {
                     sloImageCacheClearMethod.Invoke(inst, new object[] { $"svmono-{reason}" });
+                    if (currentFpMb > 0)
+                        Volatile.Write(ref sloTrimmedFootprintMb, currentFpMb);
+                }
             }
         }
         catch { }
@@ -371,6 +438,7 @@ public static class MemoryPressureGuard
                 NativeTrimMemory();
                 NativeGetMemoryStats(out int fpAfterMb, out int availAfterMb, out _);
                 int freed = fpBeforeMb - fpAfterMb;
+                RecordReclaimOutcome(fpAfterMb, freed);
                 if (freed >= 32 || reason.StartsWith("post-", StringComparison.Ordinal) || reason.StartsWith("ios-", StringComparison.Ordinal))
                 {
                     Console.WriteLine($"[SVMono.MemGuard] Reclaimed {freed} MB ({reason}): footprint {fpBeforeMb} -> {fpAfterMb} MB (avail {availAfterMb} MB)");

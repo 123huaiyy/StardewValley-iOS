@@ -13,9 +13,11 @@
 #include <SDL_syswm.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 extern void sv_blog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -25,6 +27,12 @@ extern void sv_blog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static SDL_Window *g_main_window = NULL;
 static int g_drawable_w = 1280;
 static int g_drawable_h = 720;
+static int g_render_res_mode = 0; // 0=Performance HD (~760p), 1=Retina 2x, 2=Native 3x
+static CGFloat g_target_scale = 0.0;
+static _Atomic int g_live_fps = 0;
+static _Atomic int g_live_frame_ms = 0;
+static uint64_t g_fps_window_ns = 0;
+static int g_fps_frames = 0;
 static int g_mouse_x = 640;
 static int g_mouse_y = 360;
 static uint32_t g_mouse_buttons = 0;
@@ -316,6 +324,94 @@ void sv_sdl_notify_app_resign_active(int resigning) {
 
 int sv_sdl_is_resigning_active(void) { return g_resigning_active; }
 
+void sv_sdl_get_fps_snapshot(int *out_fps, int *out_frame_ms) {
+    if (out_fps) *out_fps = atomic_load(&g_live_fps);
+    if (out_frame_ms) *out_frame_ms = atomic_load(&g_live_frame_ms);
+}
+
+static int sv_load_render_res_mode(void) {
+    @autoreleasepool {
+        const char *docs = sv_bridge_get_documents_dir();
+        if (!docs || !docs[0]) return 0;
+        NSString *path = [[NSString stringWithUTF8String:docs] stringByAppendingPathComponent:@"sv_touch_config.json"];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data) return 0;
+        NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([dict isKindOfClass:[NSDictionary class]]) {
+            NSNumber *n = dict[@"renderResolutionMode"];
+            if ([n isKindOfClass:[NSNumber class]]) {
+                int v = n.intValue;
+                if (v >= 0 && v <= 2) return v;
+            }
+        }
+    }
+    return 0;
+}
+
+static CGFloat sv_compute_target_scale(void) {
+    UIScreen *scr = [UIScreen mainScreen];
+    CGFloat nativeScale = scr.nativeScale > 0.0 ? scr.nativeScale : scr.scale;
+    if (nativeScale <= 0.0) nativeScale = 2.0;
+    CGRect pts = scr.bounds;
+    CGFloat ptsH = fmin(pts.size.width, pts.size.height);
+    if (ptsH < 240.0) ptsH = 440.0;
+
+    if (g_render_res_mode == 2) {
+        return nativeScale;
+    }
+    if (g_render_res_mode == 1) {
+        return fmin(2.0, nativeScale);
+    }
+    // Mode 0 (Default: Performance HD ~760p): keeps crisp >720p pixel art (fits all PC mod menus)
+    // while cutting 3x Retina backbuffer pixels & tile/SpriteBatch.Draw loop work by ~2.5-3.0x!
+    if (nativeScale > 2.0 || (ptsH * nativeScale) > 1080.0) {
+        CGFloat desired = ceil((760.0 / ptsH) * 4.0) / 4.0;
+        if (desired < 1.5) desired = 1.5;
+        CGFloat cap = fmin(2.0, nativeScale);
+        if (desired > cap) desired = cap;
+        return desired;
+    }
+    return nativeScale;
+}
+
+static UIView *sv_find_eagl_view(UIView *root) {
+    if (!root) return nil;
+    if ([root.layer isKindOfClass:[CAEAGLLayer class]])
+        return root;
+    for (UIView *sub in root.subviews) {
+        UIView *hit = sv_find_eagl_view(sub);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+static void sv_apply_target_scale_to_window(SDL_Window *window) {
+    if (!window || g_target_scale <= 0.0) return;
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (!SDL_GetWindowWMInfo(window, &wm) || wm.subsystem != SDL_SYSWM_UIKIT || !wm.info.uikit.window)
+        return;
+
+    UIView *glView = sv_find_eagl_view(wm.info.uikit.window.rootViewController.view);
+    if (!glView)
+        glView = sv_find_eagl_view(wm.info.uikit.window);
+    if (!glView)
+        return;
+
+    if (fabs(glView.contentScaleFactor - g_target_scale) > 0.01) {
+        glView.contentScaleFactor = g_target_scale;
+        glView.layer.contentsScale = g_target_scale;
+        glView.layer.magnificationFilter = kCAFilterLinear;
+        SEL updSel = NSSelectorFromString(@"updateFrame");
+        if ([glView respondsToSelector:updSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            [glView performSelector:updSel];
+#pragma clang diagnostic pop
+        }
+    }
+}
+
 void sv_sdl_wait_until_active(void) {
     if (!g_resigning_active)
         return;
@@ -475,13 +571,16 @@ static void handle_finger_event(const SDL_Event *ev) {
 // ---- Wrapped SDL2 Functions -------------------------------------------------
 
 static int sv_SDL_Init(Uint32 flags) {
-    // Seed real iOS native screen pixel dimensions immediately so GraphicsAdapter sees true landscape size before CreateWindow.
+    // Seed target render pixel dimensions immediately so GraphicsAdapter sees true landscape size before CreateWindow.
     @autoreleasepool {
         [UIApplication sharedApplication].idleTimerDisabled = YES;
-        CGRect nb = [UIScreen mainScreen].nativeBounds;
-        int sw = (int)llround(nb.size.width);
-        int sh = (int)llround(nb.size.height);
-        if (sh > sw) { int t = sw; sw = sh; sh = t; }
+        g_render_res_mode = sv_load_render_res_mode();
+        g_target_scale = sv_compute_target_scale();
+        CGRect pts = [UIScreen mainScreen].bounds;
+        CGFloat pw = fmax(pts.size.width, pts.size.height);
+        CGFloat ph = fmin(pts.size.width, pts.size.height);
+        int sw = (int)llround(pw * g_target_scale);
+        int sh = (int)llround(ph * g_target_scale);
         if (sw >= 320 && sh >= 240) {
             g_drawable_w = sw;
             g_drawable_h = sh;
@@ -499,7 +598,8 @@ static int sv_SDL_Init(Uint32 flags) {
     // Strip haptic if unavailable on iOS without CoreHaptics init issues.
     Uint32 safe_flags = flags & ~SDL_INIT_HAPTIC;
     int rc = SDL_Init(safe_flags);
-    sv_blog("sv_SDL_Init(0x%x -> 0x%x) => %d (screen=%dx%d)", flags, safe_flags, rc, g_drawable_w, g_drawable_h);
+    sv_blog("sv_SDL_Init(0x%x -> 0x%x) => %d (screen=%dx%d, scale=%.2fx, mode=%d)",
+            flags, safe_flags, rc, g_drawable_w, g_drawable_h, (double)g_target_scale, g_render_res_mode);
     return rc;
 }
 
@@ -530,15 +630,15 @@ static void refresh_drawable_size(SDL_Window *window) {
         SDL_GetWindowSize(window, &dw, &dh);
 
     // Before SDL_GL_CreateContext creates the HighDPI EAGL renderbuffer, SDL_GL_GetDrawableSize
-    // returns UIKit logical points (e.g. 956x440) instead of physical pixels (2868x1320).
-    // Keep physical nativeBounds pixel dimensions until a real GL context exists so MonoGame
-    // ClientBounds matches the backbuffer 1:1 from frame 0.
+    // returns UIKit logical points (e.g. 956x440) instead of our scaled target pixels.
+    // Keep target pixel dimensions until a real GL context exists so MonoGame ClientBounds
+    // matches the backbuffer 1:1 from frame 0.
     if (SDL_GL_GetCurrentContext() == NULL) {
         @autoreleasepool {
-            CGRect nb = [UIScreen mainScreen].nativeBounds;
-            int sw = (int)llround(nb.size.width);
-            int sh = (int)llround(nb.size.height);
-            if (sh > sw) { int t = sw; sw = sh; sh = t; }
+            CGRect pts = [UIScreen mainScreen].bounds;
+            CGFloat sc = g_target_scale > 0.0 ? g_target_scale : [UIScreen mainScreen].nativeScale;
+            int sw = (int)llround(fmax(pts.size.width, pts.size.height) * sc);
+            int sh = (int)llround(fmin(pts.size.width, pts.size.height) * sc);
             if (sw > dw || sh > dh) {
                 dw = sw;
                 dh = sh;
@@ -592,6 +692,7 @@ static SDL_Window *sv_SDL_CreateWindow(const char *title, int x, int y, int w, i
 static SDL_GLContext sv_SDL_GL_CreateContext(SDL_Window *window) {
     SDL_GLContext ctx = SDL_GL_CreateContext(window);
     if (ctx && window) {
+        sv_apply_target_scale_to_window(window);
         SDL_SysWMinfo wm;
         SDL_VERSION(&wm.version);
         if (SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_UIKIT) {
@@ -604,8 +705,9 @@ static SDL_GLContext sv_SDL_GL_CreateContext(SDL_Window *window) {
                 sv_overlay_attach_to_window((__bridge void *)wm.info.uikit.window);
                 sv_overlay_bring_to_front((__bridge void *)wm.info.uikit.window);
             }
-            sv_blog("sv_SDL_GL_CreateContext -> %p (default_fbo=%u, resolve_fbo=%u, drawable=%dx%d)",
-                    (void *)ctx, wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer, g_drawable_w, g_drawable_h);
+            sv_blog("sv_SDL_GL_CreateContext -> %p (default_fbo=%u, resolve_fbo=%u, drawable=%dx%d, scale=%.2fx)",
+                    (void *)ctx, wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer,
+                    g_drawable_w, g_drawable_h, (double)g_target_scale);
         } else {
             refresh_drawable_size(window);
             sv_blog("sv_SDL_GL_CreateContext -> %p (WMInfo unavailable, drawable=%dx%d)", (void *)ctx, g_drawable_w, g_drawable_h);
@@ -620,6 +722,26 @@ static void sv_SDL_GL_SwapWindow(SDL_Window *window) {
         return;
     }
     SDL_GL_SwapWindow(window);
+
+    // Lightweight rolling 1-second FPS & average frame-time tracker (zero alloc, zero locks).
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    if (g_fps_window_ns == 0) {
+        g_fps_window_ns = now_ns;
+        g_fps_frames = 1;
+    } else {
+        g_fps_frames++;
+        uint64_t elapsed_ns = now_ns - g_fps_window_ns;
+        if (elapsed_ns >= 1000000000ULL) {
+            int fps = (int)((uint64_t)g_fps_frames * 1000000000ULL / elapsed_ns);
+            int avg_ms = (int)(elapsed_ns / ((uint64_t)g_fps_frames * 1000000ULL));
+            atomic_store(&g_live_fps, fps);
+            atomic_store(&g_live_frame_ms, avg_ms);
+            g_fps_window_ns = now_ns;
+            g_fps_frames = 0;
+        }
+    }
 }
 
 static void *sv_SDL_GL_GetProcAddress(const char *proc) {
