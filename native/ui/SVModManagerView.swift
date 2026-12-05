@@ -559,12 +559,12 @@ struct SVModManagerView: View {
                     }
                 }
                 Picker("渲染分辨率（重启生效）", selection: $state.renderResolutionMode) {
-                    Text("流畅高清 2x（均衡省电）").tag(0)
-                    Text("极限省电 ~760p").tag(1)
-                    Text("原生满血 3x（文字与立绘最锐利，JIT 推荐）").tag(2)
+                    Text("流畅高清 2x（推荐：1:1 点对点直出，室外帧率最高）").tag(0)
+                    Text("极限省电 ~760p（超大整合包室外提帧）").tag(1)
+                    Text("原生 3x（高像素，室外帧率略低）").tag(2)
                 }
                 Picker("贴图与立绘画质（重启生效）", selection: $state.textureQualityMode) {
-                    Text("高清原画（推荐：文字/小人无损 + 立绘 1x 高清）").tag(0)
+                    Text("高清原画（推荐：UI/文字/小人无损 + 立绘 1x 高清）").tag(0)
                     Text("极清无损（≤8MB 全无损，大内存 12G+ 专用）").tag(1)
                     Text("省内存模式（500+ 超大整合包防闪退）").tag(2)
                 }

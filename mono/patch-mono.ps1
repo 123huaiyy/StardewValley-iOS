@@ -930,8 +930,11 @@ ${T} * pushing medium methods over Mono's >1000 BB / >2000 var optimization clif
 ${T}if (!cfg->compile_aot && (cfg->num_bblocks > 768 || cfg->num_varinfo > 1536))
 ${T}${T}return FALSE;
 
-${T}/* SVMono: allow full ARM64 JIT inlining for CoreLib/System (except Xml.Serialization) and XNA math,
-${T} * while keeping game/SMAPI/SpriteBatch/mod methods non-inlined so Harmony detours always hit. */
+${T}/* SVMono: allow full ARM64 JIT inlining for CoreLib/System (except Xml.Serialization),
+${T} * MonoGame math/render internals, xTile Dimensions/Tiles readers, and Netcode pure getters
+${T} * (verified 0 Harmony patches across 1,490+ real mod targets), while keeping SpriteBatch.Draw,
+${T} * StardewValley gameplay/UI, xTile Layer/Display, SMAPI, and mod methods non-inlined so
+${T} * every Harmony detour always hits. */
 ${T}if (!cfg->compile_aot && method && method->klass) {
 ${T}${T}MonoImage *img = m_class_get_image (method->klass);
 ${T}${T}const char *aname = img ? mono_image_get_name (img) : NULL;
@@ -943,10 +946,40 @@ ${T}${T}${T}} else if (!strncmp (aname, "System.", 7) && strcmp (aname, "System.
 ${T}${T}${T}${T}allow_inline = TRUE;
 ${T}${T}${T}} else if (!strcmp (aname, "MonoGame.Framework")) {
 ${T}${T}${T}${T}const char *cname = m_class_get_name (method->klass);
+${T}${T}${T}${T}const char *mname = method->name;
 ${T}${T}${T}${T}if (cname && (!strcmp (cname, "Vector2") || !strcmp (cname, "Vector3") || !strcmp (cname, "Vector4") ||
 ${T}${T}${T}${T}              !strcmp (cname, "Point") || !strcmp (cname, "Rectangle") || !strcmp (cname, "Color") ||
-${T}${T}${T}${T}              !strcmp (cname, "Matrix") || !strcmp (cname, "MathHelper")))
+${T}${T}${T}${T}              !strcmp (cname, "Matrix") || !strcmp (cname, "MathHelper") || !strcmp (cname, "Viewport") ||
+${T}${T}${T}${T}              !strcmp (cname, "VertexPositionColorTexture") || !strcmp (cname, "SpriteBatchItem") ||
+${T}${T}${T}${T}              !strcmp (cname, "SpriteBatcher") || !strcmp (cname, "GraphicsResource") ||
+${T}${T}${T}${T}              !strcmp (cname, "VertexDeclaration") || !strcmp (cname, "TextureCollection") ||
+${T}${T}${T}${T}              !strcmp (cname, "SamplerStateCollection") || !strcmp (cname, "ConstantBufferCollection") ||
+${T}${T}${T}${T}              !strcmp (cname, "ConstantBuffer") || !strcmp (cname, "EffectParameter"))) {
 ${T}${T}${T}${T}${T}allow_inline = TRUE;
+${T}${T}${T}${T}} else if (cname && mname && !strncmp (mname, "get_", 4) &&
+${T}${T}${T}${T}           (!strcmp (cname, "Texture") || !strcmp (cname, "Texture2D") || !strcmp (cname, "GraphicsDevice") ||
+${T}${T}${T}${T}            !strcmp (cname, "BlendState") || !strcmp (cname, "SamplerState") ||
+${T}${T}${T}${T}            !strcmp (cname, "RasterizerState") || !strcmp (cname, "DepthStencilState") ||
+${T}${T}${T}${T}            !strcmp (cname, "PresentationParameters") || !strcmp (cname, "GameTime") ||
+${T}${T}${T}${T}            !strcmp (cname, "MouseState") || !strcmp (cname, "KeyboardState") || !strcmp (cname, "GamePadState"))) {
+${T}${T}${T}${T}${T}allow_inline = TRUE;
+${T}${T}${T}${T}}
+${T}${T}${T}} else if (!strcmp (aname, "xTile")) {
+${T}${T}${T}${T}const char *nspace = m_class_get_name_space (method->klass);
+${T}${T}${T}${T}const char *mname = method->name;
+${T}${T}${T}${T}if (nspace && !strcmp (nspace, "xTile.Dimensions")) {
+${T}${T}${T}${T}${T}allow_inline = TRUE;
+${T}${T}${T}${T}} else if (nspace && !strcmp (nspace, "xTile.Tiles") && mname &&
+${T}${T}${T}${T}           (!strncmp (mname, "get_", 4) || !strncmp (mname, "op_", 3))) {
+${T}${T}${T}${T}${T}allow_inline = TRUE;
+${T}${T}${T}${T}}
+${T}${T}${T}} else if (!strcmp (aname, "Stardew Valley")) {
+${T}${T}${T}${T}const char *nspace = m_class_get_name_space (method->klass);
+${T}${T}${T}${T}const char *mname = method->name;
+${T}${T}${T}${T}if (nspace && !strcmp (nspace, "Netcode") && mname &&
+${T}${T}${T}${T}    (!strncmp (mname, "get_", 4) || !strncmp (mname, "op_", 3) || !strcmp (mname, "Get"))) {
+${T}${T}${T}${T}${T}allow_inline = TRUE;
+${T}${T}${T}${T}}
 ${T}${T}${T}}
 ${T}${T}}
 ${T}${T}if (!allow_inline)

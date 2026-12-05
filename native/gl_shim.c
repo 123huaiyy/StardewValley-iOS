@@ -374,16 +374,21 @@ int sv_gl_should_compress_etc2_for_mode(int quality_mode, int startup_complete, 
         return 0;
     }
 
-    // Mode 0 (Default): HD 1x — keep < 1 MB pre-title UI/sprites and < 512 KB post-title pixel-art
-    // characters/portraits/items lossless RGBA8 when RAM is healthy (>= 2.2 GB free), and encode larger
-    // HD sheets in 1x full-resolution alpha-aware ETC2.
+    // Mode 0 (Default): HD 1x — keep core pre-title UI/menu/character sheets (<= 8 MB, including
+    // LooseSprites/Cursors 704x2256 = 6.05 MB, TitleButtons, Clouds, Farmer) and post-title pixel
+    // sprites/portraits (< 1 MB when RAM is comfortable) in 100% lossless RGBA8, while encoding large
+    // mod portrait/expansion sheets in premultiplied-alpha-safe 1x full-resolution ETC2.
     if (!startup_complete) {
+        if ((avail_mb == 0 || avail_mb >= 2000) && live_raw_mb < 260)
+            return (rgba8_bytes > (8ULL * 1024ULL * 1024ULL)) ? 1 : 0;
         if (rgba8_bytes >= (1024ULL * 1024ULL))
             return 1;
         if (rgba8_bytes >= (512ULL * 1024ULL) && avail_mb > 0 && avail_mb < 2200)
             return 1;
         return 0;
     }
+    if ((avail_mb == 0 || avail_mb >= 2400) && live_raw_mb < 360)
+        return (rgba8_bytes >= (1024ULL * 1024ULL)) ? 1 : 0;
     if ((avail_mb == 0 || avail_mb >= 2200) && live_raw_mb < 600)
         return (rgba8_bytes >= (512ULL * 1024ULL)) ? 1 : 0;
     if ((avail_mb == 0 || avail_mb >= 1400) && live_raw_mb < 420)
@@ -404,15 +409,13 @@ static const int kEtcModTable[8][4] = {
     {  47, 183, -47, -183 },
 };
 
-static uint32_t encode_etc_subblock(const uint8_t rgb[16][3], const uint8_t *alpha, const uint8_t idx[8],
+static uint32_t encode_etc_subblock(const uint8_t rgb[16][3], const uint8_t idx[8],
                                     int br, int bg, int bb,
                                     uint32_t *out_msb, uint32_t *out_lsb) {
     int delta3[8];
-    uint8_t vis[8];
     for (int k = 0; k < 8; k++) {
         int i = idx[k];
-        vis[k] = (!alpha || alpha[i] > 0) ? 1u : 0u;
-        delta3[k] = vis[k] ? (((int)rgb[i][0] - br) + ((int)rgb[i][1] - bg) + ((int)rgb[i][2] - bb)) : 0;
+        delta3[k] = ((int)rgb[i][0] - br) + ((int)rgb[i][1] - bg) + ((int)rgb[i][2] - bb);
     }
 
     int best_cw = 0;
@@ -424,10 +427,6 @@ static uint32_t encode_etc_subblock(const uint8_t rgb[16][3], const uint8_t *alp
         int err = 0;
         uint8_t codes[8];
         for (int k = 0; k < 8; k++) {
-            if (!vis[k]) {
-                codes[k] = 0;
-                continue;
-            }
             int d = delta3[k];
             uint8_t code;
             if (d >= 0)
@@ -466,32 +465,24 @@ static uint32_t encode_etc_subblock(const uint8_t rgb[16][3], const uint8_t *alp
     return (uint32_t)best_cw;
 }
 
-static void encode_etc2_rgb_block(const uint8_t rgb[16][3], const uint8_t *alpha, uint8_t out[8]) {
-    // Alpha-aware fast path for flat/constant visible blocks: ignore alpha==0 pixels so
-    // transparent (0,0,0,0) surroundings never darken sprite/portrait outlines or text edges.
-    int first_vis = -1;
-    for (int i = 0; i < 16; i++) {
-        if (!alpha || alpha[i] > 0) {
-            first_vis = i;
-            break;
-        }
-    }
-    if (first_vis < 0) {
-        sv_write_be64(out, 1ULL << 33);
-        return;
-    }
-
-    int r0 = rgb[first_vis][0], g0 = rgb[first_vis][1], b0 = rgb[first_vis][2];
+static void encode_etc2_rgb_block(const uint8_t rgb[16][3], uint8_t out[8]) {
+    // IMPORTANT: MonoGame/Stardew Valley uses PREMULTIPLIED ALPHA (GL_ONE, GL_ONE_MINUS_SRC_ALPHA).
+    // Every pixel (including transparent (0,0,0,0) pixels!) MUST be faithfully encoded so alpha==0
+    // texels always decode near (0,0,0) and never leak additive bright boxes onto the framebuffer.
+    int r0 = rgb[0][0], g0 = rgb[0][1], b0 = rgb[0][2];
     int all_same = 1;
-    for (int i = first_vis + 1; i < 16; i++) {
-        if (alpha && alpha[i] == 0)
-            continue;
+    for (int i = 1; i < 16; i++) {
         if (rgb[i][0] != r0 || rgb[i][1] != g0 || rgb[i][2] != b0) {
             all_same = 0;
             break;
         }
     }
     if (all_same) {
+        if (r0 == 0 && g0 == 0 && b0 == 0) {
+            // Exact pure black: base=(0,0,0), cw=0, mod=00(+2) -> wait: use mod=10(-2) clamped to 0!
+            sv_write_be64(out, (1ULL << 33) | (0xFFFFULL << 16));
+            return;
+        }
         int r5 = (r0 * 31 + 127) / 255;
         int g5 = (g0 * 31 + 127) / 255;
         int b5 = (b0 * 31 + 127) / 255;
@@ -527,48 +518,31 @@ static void encode_etc2_rgb_block(const uint8_t rgb[16][3], const uint8_t *alpha
         { 2, 3, 6, 7, 10, 11, 14, 15 },
     };
 
-    // Choose vertical (flip=0) vs horizontal (flip=1) 2-subblock split using visible pixels only.
+    // Choose vertical (flip=0) vs horizontal (flip=1) 2-subblock split across all 16 pixels.
     int v_avg[2][3] = {{0}}, h_avg[2][3] = {{0}};
-    int v_cnt[2] = {0, 0}, h_cnt[2] = {0, 0};
     for (int s = 0; s < 2; s++) {
         int vr = 0, vg = 0, vb = 0, hr = 0, hg = 0, hb = 0;
         for (int k = 0; k < 8; k++) {
             int vi = kVertSub[s][k];
-            if (!alpha || alpha[vi] > 0) {
-                vr += rgb[vi][0]; vg += rgb[vi][1]; vb += rgb[vi][2];
-                v_cnt[s]++;
-            }
+            vr += rgb[vi][0]; vg += rgb[vi][1]; vb += rgb[vi][2];
             int hi = kHorizSub[s][k];
-            if (!alpha || alpha[hi] > 0) {
-                hr += rgb[hi][0]; hg += rgb[hi][1]; hb += rgb[hi][2];
-                h_cnt[s]++;
-            }
+            hr += rgb[hi][0]; hg += rgb[hi][1]; hb += rgb[hi][2];
         }
-        if (v_cnt[s] > 0) {
-            v_avg[s][0] = (vr + (v_cnt[s] >> 1)) / v_cnt[s];
-            v_avg[s][1] = (vg + (v_cnt[s] >> 1)) / v_cnt[s];
-            v_avg[s][2] = (vb + (v_cnt[s] >> 1)) / v_cnt[s];
-        }
-        if (h_cnt[s] > 0) {
-            h_avg[s][0] = (hr + (h_cnt[s] >> 1)) / h_cnt[s];
-            h_avg[s][1] = (hg + (h_cnt[s] >> 1)) / h_cnt[s];
-            h_avg[s][2] = (hb + (h_cnt[s] >> 1)) / h_cnt[s];
-        }
+        v_avg[s][0] = (vr + 4) >> 3;
+        v_avg[s][1] = (vg + 4) >> 3;
+        v_avg[s][2] = (vb + 4) >> 3;
+        h_avg[s][0] = (hr + 4) >> 3;
+        h_avg[s][1] = (hg + 4) >> 3;
+        h_avg[s][2] = (hb + 4) >> 3;
     }
-    if (v_cnt[0] == 0) memcpy(v_avg[0], v_avg[1], sizeof(v_avg[0]));
-    else if (v_cnt[1] == 0) memcpy(v_avg[1], v_avg[0], sizeof(v_avg[1]));
-    if (h_cnt[0] == 0) memcpy(h_avg[0], h_avg[1], sizeof(h_avg[0]));
-    else if (h_cnt[1] == 0) memcpy(h_avg[1], h_avg[0], sizeof(h_avg[1]));
 
     int v_spread = 0, h_spread = 0;
     for (int s = 0; s < 2; s++) {
         for (int k = 0; k < 8; k++) {
             int vi = kVertSub[s][k];
-            if (!alpha || alpha[vi] > 0)
-                v_spread += abs((int)rgb[vi][0] - v_avg[s][0]) + abs((int)rgb[vi][1] - v_avg[s][1]) + abs((int)rgb[vi][2] - v_avg[s][2]);
+            v_spread += abs((int)rgb[vi][0] - v_avg[s][0]) + abs((int)rgb[vi][1] - v_avg[s][1]) + abs((int)rgb[vi][2] - v_avg[s][2]);
             int hi = kHorizSub[s][k];
-            if (!alpha || alpha[hi] > 0)
-                h_spread += abs((int)rgb[hi][0] - h_avg[s][0]) + abs((int)rgb[hi][1] - h_avg[s][1]) + abs((int)rgb[hi][2] - h_avg[s][2]);
+            h_spread += abs((int)rgb[hi][0] - h_avg[s][0]) + abs((int)rgb[hi][1] - h_avg[s][1]) + abs((int)rgb[hi][2] - h_avg[s][2]);
         }
     }
 
@@ -621,8 +595,8 @@ static void encode_etc2_rgb_block(const uint8_t rgb[16][3], const uint8_t *alpha
     }
 
     uint32_t msb = 0, lsb = 0;
-    uint32_t cw1 = encode_etc_subblock(rgb, alpha, subs[0], br1, bg1, bb1, &msb, &lsb);
-    uint32_t cw2 = encode_etc_subblock(rgb, alpha, subs[1], br2, bg2, bb2, &msb, &lsb);
+    uint32_t cw1 = encode_etc_subblock(rgb, subs[0], br1, bg1, bb1, &msb, &lsb);
+    uint32_t cw2 = encode_etc_subblock(rgb, subs[1], br2, bg2, bb2, &msb, &lsb);
 
     uint64_t word = header | ((uint64_t)cw1 << 37) | ((uint64_t)cw2 << 34) |
                     ((uint64_t)msb << 16) | (uint64_t)lsb;
@@ -731,7 +705,7 @@ static void encode_etc2_row_slice(const uint8_t *src, int width, int height, int
                 encode_eac_alpha_block(alpha, out);
                 out += 8;
             }
-            encode_etc2_rgb_block(rgb, with_alpha ? alpha : NULL, out);
+            encode_etc2_rgb_block(rgb, out);
             out += 8;
         }
     }
@@ -1039,7 +1013,7 @@ static inline uint32_t sv_read_le32(const uint8_t *p) {
 }
 
 #define SV_ETC2_CACHE_MAGIC   0x32455653u /* "SVE2" */
-#define SV_ETC2_CACHE_VERSION 2u /* v2: alpha-aware crisp ETC2 + 1x HD default */
+#define SV_ETC2_CACHE_VERSION 3u /* v3: premultiplied-alpha safe crisp ETC2 + 1x HD default */
 
 int sv_etc2_cache_encode_header(uint8_t out_hdr[32], int orig_w, int orig_h,
                                 int enc_w, int enc_h, int with_alpha, uint8_t scale, uint32_t data_size) {
@@ -1087,6 +1061,48 @@ int sv_etc2_cache_decode_header(const uint8_t hdr[32], int expected_orig_w, int 
 
 // ---- Desktop GLSL -> OpenGL ES GLSL sanitizer -------------------------------
 
+// Promote `precision mediump float;` -> `highp float` on Apple Silicon GPUs where mediump is
+// true IEEE FP16 (10-bit mantissa, 1/2048 step near 1.0). MonoGame's built-in SpriteEffect.ogl.mgfxo
+// ships with hardcoded `precision mediump float;` in its fragment shader, which quantizes UVs on
+// >512px textures (e.g. causing a 31px dark-blue bar on TitleMenu's 703/704 sky column and sub-texel
+// blur on 704x2256 Cursors, 1024x1024 Chinese font atlases, and 2048px+ HD portraits).
+static char *sv_promote_mediump_float(const char *src, int is_fragment_shader) {
+    static const char kNeedle[] = "precision mediump float;";
+    const char *hit = strstr(src, kNeedle);
+    if (!hit)
+        return strdup(src);
+    const char *rep = is_fragment_shader
+        ? "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif"
+        : "precision highp float;";
+    size_t needle_len = sizeof(kNeedle) - 1;
+    size_t rep_len = strlen(rep);
+    size_t count = 0;
+    const char *scan = src;
+    while ((scan = strstr(scan, kNeedle)) != NULL) {
+        count++;
+        scan += needle_len;
+    }
+    size_t src_len = strlen(src);
+    size_t out_len = (rep_len >= needle_len)
+        ? (src_len + count * (rep_len - needle_len) + 1)
+        : (src_len - count * (needle_len - rep_len) + 1);
+    char *out = (char *)malloc(out_len);
+    if (!out)
+        return strdup(src);
+    char *dst = out;
+    const char *cur = src;
+    while ((hit = strstr(cur, kNeedle)) != NULL) {
+        size_t chunk = (size_t)(hit - cur);
+        memcpy(dst, cur, chunk);
+        dst += chunk;
+        memcpy(dst, rep, rep_len);
+        dst += rep_len;
+        cur = hit + needle_len;
+    }
+    strcpy(dst, cur);
+    return out;
+}
+
 char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
     if (!src)
         return strdup("");
@@ -1123,26 +1139,26 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
 
     int has_precision = (strstr(body, "precision ") != NULL);
 
-    // Already valid GLSL ES (100 or 300 es): ensure fragment shader has precision.
+    // Already valid GLSL ES (100 or 300 es): ensure highp float precision.
     if (is_already_es || (version_num == 100 && has_precision)) {
         if (is_fragment_shader && !has_precision) {
             const char *hdr = (version_num >= 300)
                 ? "#version 300 es\nprecision highp float;\nprecision highp int;\n"
-                : "#version 100\nprecision mediump float;\nprecision mediump int;\n";
+                : "#version 100\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\nprecision highp int;\n#else\nprecision mediump float;\nprecision mediump int;\n#endif\n";
             size_t out_len = strlen(hdr) + strlen(body) + 1;
             char *out = (char *)malloc(out_len);
             if (!out) return NULL;
             snprintf(out, out_len, "%s%s", hdr, body);
             return out;
         }
-        return strdup(src);
+        return sv_promote_mediump_float(src, is_fragment_shader);
     }
 
-    // No #version directive (MonoGame built-in & ShadowRemove shaders): keep GLSL ES 1.00.
+    // No #version directive (MonoGame built-in & ShadowRemove shaders): keep GLSL ES 1.00 with highp float.
     if (version_num == 0) {
         if (has_precision || !is_fragment_shader)
-            return strdup(src);
-        const char *hdr = "#ifdef GL_ES\nprecision mediump float;\nprecision mediump int;\n#endif\n";
+            return sv_promote_mediump_float(src, is_fragment_shader);
+        const char *hdr = "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\nprecision highp int;\n#else\nprecision mediump float;\nprecision mediump int;\n#endif\n#endif\n";
         size_t out_len = strlen(hdr) + strlen(src) + 1;
         char *out = (char *)malloc(out_len);
         if (!out) return NULL;
@@ -1150,11 +1166,11 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
         return out;
     }
 
-    // Desktop GLSL 110 / 120 -> GLSL ES 1.00 (no #version needed, just precision).
+    // Desktop GLSL 110 / 120 -> GLSL ES 1.00 (no #version needed, inject/promote highp precision).
     if (version_num <= 120) {
-        const char *hdr = has_precision
-            ? ""
-            : "#ifdef GL_ES\nprecision mediump float;\nprecision mediump int;\n#endif\n";
+        if (has_precision)
+            return sv_promote_mediump_float(body, is_fragment_shader);
+        const char *hdr = "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\nprecision highp int;\n#else\nprecision mediump float;\nprecision mediump int;\n#endif\n#endif\n";
         size_t out_len = strlen(hdr) + strlen(body) + 1;
         char *out = (char *)malloc(out_len);
         if (!out) return NULL;
@@ -1210,6 +1226,7 @@ static GLuint g_default_fbo = 0;
 static GLuint g_resolve_fbo = 0;
 static GLuint g_bound_draw_fbo = 0;
 static GLuint g_bound_read_fbo = 0;
+static int g_fbo_shadow_valid = 0;
 static GLuint g_readback_fbo = 0;
 static GLuint g_blit_prog = 0;
 static GLuint g_blit_vao = 0;
@@ -1217,7 +1234,17 @@ static GLuint g_blit_sampler = 0;
 static GLint g_blit_loc_tex = -1;
 static GLint g_blit_loc_level = -1;
 static GLuint g_bound_tex_2d[32] = {0};
+static uint8_t g_bound_tex_2d_valid[32] = {0};
 static int g_active_tex_unit = 0;
+static int g_active_tex_unit_valid = 0;
+static GLuint g_bound_array_buf = 0;
+static int g_bound_array_buf_valid = 0;
+static GLuint g_bound_elem_buf = 0;
+static int g_bound_elem_buf_valid = 0;
+static GLuint g_attrib_divisor[16] = {0};
+static uint32_t g_attrib_divisor_valid = 0;
+static GLint g_scissor_rect[4] = {0, 0, 0, 0};
+static int g_scissor_valid = 0;
 static int g_drawable_w = 1280;
 static int g_drawable_h = 720;
 static void *g_gles_handle = NULL;
@@ -1313,8 +1340,8 @@ void sv_gl_set_etc2_cache_dir(const char *dir_path) {
             }
             struct stat st;
             if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
-                // Prune legacy pre-v2 ETC2 cache files (non-alpha-aware / legacy 4x-down) so upgraded
-                // builds immediately regenerate crisp alpha-aware 1x HD textures without manual clearing.
+                // Prune legacy pre-v3 ETC2 cache files (including broken v2 alpha-ignoring blocks) so
+                // upgraded builds immediately regenerate premultiplied-alpha-safe 1x HD textures.
                 int should_prune = 0;
                 if (st.st_size < 32) {
                     should_prune = 1;
@@ -1552,10 +1579,14 @@ static void tex_table_remove(GLuint id) {
 }
 
 void sv_gl_set_default_fbo(uint32_t fbo, uint32_t resolve_fbo) {
+    GLuint prev = g_default_fbo;
     g_default_fbo = (GLuint)fbo;
     g_resolve_fbo = (GLuint)resolve_fbo;
-    g_bound_draw_fbo = g_default_fbo;
-    g_bound_read_fbo = g_default_fbo;
+    if (prev == 0 || prev != g_default_fbo) {
+        g_bound_draw_fbo = g_default_fbo;
+        g_bound_read_fbo = g_default_fbo;
+        g_fbo_shadow_valid = 0;
+    }
 }
 
 void sv_gl_set_drawable_size(int width, int height) {
@@ -1565,16 +1596,36 @@ void sv_gl_set_drawable_size(int width, int height) {
     }
 }
 
+void sv_gl_invalidate_state_cache(void) {
+    g_fbo_shadow_valid = 0;
+    g_active_tex_unit_valid = 0;
+    memset(g_bound_tex_2d_valid, 0, sizeof(g_bound_tex_2d_valid));
+    g_bound_array_buf_valid = 0;
+    g_bound_elem_buf_valid = 0;
+    g_attrib_divisor_valid = 0;
+    g_scissor_valid = 0;
+}
+
 static void sv_glActiveTexture(GLenum texture) {
     int unit = (int)(texture - GL_TEXTURE0);
-    if (unit >= 0 && unit < 32)
+    if (unit >= 0 && unit < 32) {
+        if (g_active_tex_unit_valid && g_active_tex_unit == unit)
+            return;
         g_active_tex_unit = unit;
+        g_active_tex_unit_valid = 1;
+    } else {
+        g_active_tex_unit_valid = 0;
+    }
     glActiveTexture(texture);
 }
 
 static void sv_glBindTexture(GLenum target, GLuint texture) {
-    if (target == GL_TEXTURE_2D && g_active_tex_unit >= 0 && g_active_tex_unit < 32)
+    if (target == GL_TEXTURE_2D && g_active_tex_unit >= 0 && g_active_tex_unit < 32) {
+        if (g_bound_tex_2d_valid[g_active_tex_unit] && g_bound_tex_2d[g_active_tex_unit] == texture)
+            return;
         g_bound_tex_2d[g_active_tex_unit] = texture;
+        g_bound_tex_2d_valid[g_active_tex_unit] = 1;
+    }
     glBindTexture(target, texture);
 }
 
@@ -1583,8 +1634,10 @@ static void sv_glDeleteTextures(GLsizei n, const GLuint *textures) {
         for (GLsizei i = 0; i < n; i++) {
             tex_table_remove(textures[i]);
             for (int u = 0; u < 32; u++) {
-                if (g_bound_tex_2d[u] == textures[i])
+                if (g_bound_tex_2d[u] == textures[i]) {
                     g_bound_tex_2d[u] = 0;
+                    g_bound_tex_2d_valid[u] = 0;
+                }
             }
         }
     }
@@ -1594,14 +1647,89 @@ static void sv_glDeleteTextures(GLsizei n, const GLuint *textures) {
 static void sv_glBindFramebuffer(GLenum target, GLuint framebuffer) {
     GLuint actual = (framebuffer == 0) ? g_default_fbo : framebuffer;
     if (target == GL_FRAMEBUFFER) {
+        if (g_fbo_shadow_valid && g_bound_draw_fbo == actual && g_bound_read_fbo == actual)
+            return;
         g_bound_draw_fbo = actual;
         g_bound_read_fbo = actual;
+        g_fbo_shadow_valid = 1;
     } else if (target == GL_DRAW_FRAMEBUFFER) {
+        if (g_fbo_shadow_valid && g_bound_draw_fbo == actual)
+            return;
         g_bound_draw_fbo = actual;
     } else if (target == GL_READ_FRAMEBUFFER) {
+        if (g_fbo_shadow_valid && g_bound_read_fbo == actual)
+            return;
         g_bound_read_fbo = actual;
     }
     glBindFramebuffer(target, actual);
+}
+
+static void sv_glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers) {
+    if (framebuffers) {
+        for (GLsizei i = 0; i < n; i++) {
+            if (framebuffers[i] != 0 && (framebuffers[i] == g_bound_draw_fbo || framebuffers[i] == g_bound_read_fbo))
+                g_fbo_shadow_valid = 0;
+        }
+    }
+    glDeleteFramebuffers(n, framebuffers);
+}
+
+static void sv_glBindBuffer(GLenum target, GLuint buffer) {
+    if (target == GL_ARRAY_BUFFER) {
+        if (g_bound_array_buf_valid && g_bound_array_buf == buffer)
+            return;
+        g_bound_array_buf = buffer;
+        g_bound_array_buf_valid = 1;
+    } else if (target == GL_ELEMENT_ARRAY_BUFFER) {
+        if (g_bound_elem_buf_valid && g_bound_elem_buf == buffer)
+            return;
+        g_bound_elem_buf = buffer;
+        g_bound_elem_buf_valid = 1;
+    }
+    glBindBuffer(target, buffer);
+}
+
+static void sv_glDeleteBuffers(GLsizei n, const GLuint *buffers) {
+    if (buffers) {
+        for (GLsizei i = 0; i < n; i++) {
+            if (buffers[i] != 0) {
+                if (buffers[i] == g_bound_array_buf) g_bound_array_buf_valid = 0;
+                if (buffers[i] == g_bound_elem_buf) g_bound_elem_buf_valid = 0;
+            }
+        }
+    }
+    glDeleteBuffers(n, buffers);
+}
+
+static void sv_glBindVertexArray(GLuint array) {
+    // GL_ELEMENT_ARRAY_BUFFER binding and vertex attribute divisors are per-VAO state.
+    g_bound_elem_buf_valid = 0;
+    g_attrib_divisor_valid = 0;
+    glBindVertexArray(array);
+}
+
+static void sv_glVertexAttribDivisor(GLuint index, GLuint divisor) {
+    if (index < 16u) {
+        uint32_t bit = 1u << index;
+        if ((g_attrib_divisor_valid & bit) && g_attrib_divisor[index] == divisor)
+            return;
+        g_attrib_divisor[index] = divisor;
+        g_attrib_divisor_valid |= bit;
+    }
+    glVertexAttribDivisor(index, divisor);
+}
+
+static void sv_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+    if (g_scissor_valid &&
+        g_scissor_rect[0] == x && g_scissor_rect[1] == y &&
+        g_scissor_rect[2] == width && g_scissor_rect[3] == height)
+        return;
+    g_scissor_rect[0] = x;
+    g_scissor_rect[1] = y;
+    g_scissor_rect[2] = width;
+    g_scissor_rect[3] = height;
+    g_scissor_valid = 1;
+    glScissor(x, y, width, height);
 }
 
 static void sv_glGetIntegerv(GLenum pname, GLint *params) {
@@ -1836,6 +1964,11 @@ static int sv_readback_texture_rgba8(GLuint texId, GLint level, int lw, int lh, 
     if (prev_cull) glEnable(GL_CULL_FACE);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read);
+    g_bound_elem_buf_valid = 0;
+    g_attrib_divisor_valid = 0;
+    g_fbo_shadow_valid = 0;
+    g_active_tex_unit_valid = 0;
+    g_bound_tex_2d_valid[0] = 0;
     return ok;
 }
 
@@ -2428,6 +2561,7 @@ static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum t
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read);
+    g_fbo_shadow_valid = 0;
     if (!direct_ok && format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
         sv_readback_texture_rgba8(texId, level, lw, lh, (uint8_t *)pixels);
     }
@@ -2536,14 +2670,21 @@ typedef struct {
 
 static const GlShimEntry g_gl_shims[] = {
     { "glActiveTexture", (void *)sv_glActiveTexture },
+    { "glBindBuffer", (void *)sv_glBindBuffer },
     { "glBindFramebuffer", (void *)sv_glBindFramebuffer },
     { "glBindFramebufferEXT", (void *)sv_glBindFramebuffer },
     { "glBindFramebufferOES", (void *)sv_glBindFramebuffer },
     { "glBindTexture", (void *)sv_glBindTexture },
+    { "glBindVertexArray", (void *)sv_glBindVertexArray },
+    { "glBindVertexArrayOES", (void *)sv_glBindVertexArray },
     { "glClearDepth", (void *)sv_glClearDepth },
     { "glClearDepthf", (void *)glClearDepthf },
     { "glCompressedTexImage2D", (void *)sv_glCompressedTexImage2D },
     { "glCompressedTexSubImage2D", (void *)sv_glCompressedTexSubImage2D },
+    { "glDeleteBuffers", (void *)sv_glDeleteBuffers },
+    { "glDeleteFramebuffers", (void *)sv_glDeleteFramebuffers },
+    { "glDeleteFramebuffersEXT", (void *)sv_glDeleteFramebuffers },
+    { "glDeleteFramebuffersOES", (void *)sv_glDeleteFramebuffers },
     { "glDeleteTextures", (void *)sv_glDeleteTextures },
     { "glDepthRange", (void *)sv_glDepthRange },
     { "glDepthRangef", (void *)glDepthRangef },
@@ -2559,11 +2700,15 @@ static const GlShimEntry g_gl_shims[] = {
     { "glRenderbufferStorageEXT", (void *)sv_glRenderbufferStorage },
     { "glRenderbufferStorageOES", (void *)sv_glRenderbufferStorage },
     { "glRenderbufferStorageMultisample", (void *)sv_glRenderbufferStorageMultisample },
+    { "glScissor", (void *)sv_glScissor },
     { "glShaderSource", (void *)sv_glShaderSource },
     { "glTexImage2D", (void *)sv_glTexImage2D },
     { "glTexParameterf", (void *)sv_glTexParameterf },
     { "glTexParameteri", (void *)sv_glTexParameteri },
     { "glTexSubImage2D", (void *)sv_glTexSubImage2D },
+    { "glVertexAttribDivisor", (void *)sv_glVertexAttribDivisor },
+    { "glVertexAttribDivisorARB", (void *)sv_glVertexAttribDivisor },
+    { "glVertexAttribDivisorEXT", (void *)sv_glVertexAttribDivisor },
 };
 
 void *sv_gl_get_proc_address(const char *proc_name) {

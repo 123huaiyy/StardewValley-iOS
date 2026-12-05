@@ -11,6 +11,7 @@ extern "C" {
 // Configure iOS EAGL default framebuffer IDs captured from SDL_GetWindowWMInfo.
 void sv_gl_set_default_fbo(uint32_t fbo, uint32_t resolve_fbo);
 void sv_gl_set_drawable_size(int width, int height);
+void sv_gl_invalidate_state_cache(void);
 
 // Signal when Title Screen startup is complete (switches ETC2 from UI-protective to full post-title mode),
 // configure texture quality tier (0=HD 1x default, 1=Ultra Lossless, 2=Memory Saver),

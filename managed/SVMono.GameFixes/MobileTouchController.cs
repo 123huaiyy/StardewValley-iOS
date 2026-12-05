@@ -137,9 +137,9 @@ public static class MobileTouchController
             if (resigning)
                 return;
 
-            // Always read Game1.options fresh (loading a save replaces Game1.options with a new Options instance).
-            object? options = optionsField?.GetValue(null);
-            if (options != null && (frameTickCounter & 3) == 0)
+            // Zero-reflection fast path: check cheap native view-scale version / pinch-zoom atomics first,
+            // and only read Game1.options / Game1.gameMode via reflection when actually needed.
+            if ((frameTickCounter & 15) == 0)
             {
                 int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
                 bool enteredGameplay = (curMode == 3 && lastSeenGameMode != 3);
@@ -148,18 +148,26 @@ public static class MobileTouchController
                 {
                     if (ver != lastAppliedViewVersion || enteredGameplay)
                     {
-                        lastAppliedViewVersion = ver;
-                        ApplyViewScalePreset(options, preset, customZoom, customUi, curMode);
+                        object? options = optionsField?.GetValue(null);
+                        if (options != null)
+                        {
+                            lastAppliedViewVersion = ver;
+                            ApplyViewScalePreset(options, preset, customZoom, customUi, curMode);
+                        }
                     }
                 }
             }
 
-            // 2. Smooth pinch-to-zoom -> Game1.options.zoomLevel (check every 2 frames)
-            if ((frameTickCounter & 1) == 0 && options != null)
+            // 2. Smooth pinch-to-zoom -> Game1.options.zoomLevel (lock-free C atomic fast path)
+            if ((frameTickCounter & 1) == 0)
             {
                 float zoomDelta = NativeConsumeZoomDelta();
                 if (MathF.Abs(zoomDelta) > 0.001f)
-                    AdjustZoom(options, zoomDelta);
+                {
+                    object? options = optionsField?.GetValue(null);
+                    if (options != null)
+                        AdjustZoom(options, zoomDelta);
+                }
             }
 
             // 3. Auto-open iOS keyboard prompt when a Stardew TextBox gains focus (~7.5 Hz)
@@ -364,9 +372,9 @@ public static class MobileTouchController
                     targetZoom = 1.30f * ratio;
                     targetUi = 1.10f * ratio;
                     break;
-                case 2: // 标准掌机比例（均衡清晰）
-                    targetZoom = 1.10f * ratio;
-                    targetUi = 0.96f * ratio;
+                case 2: // 标准掌机比例（均衡清晰，匹配 UI=Zoom 免 uiScreen 离屏渲染）
+                    targetZoom = 1.05f * ratio;
+                    targetUi = targetZoom;
                     break;
                 case 3: // 宽广视野 / 适中界面
                     targetZoom = 0.88f * ratio;
@@ -380,9 +388,22 @@ public static class MobileTouchController
                     targetZoom = customZoom;
                     targetUi = customUi;
                     break;
-                default: // 0: 自动适配（推荐）
-                    targetZoom = 1.05f * ratio;
-                    targetUi = 0.95f * ratio;
+                default: // 0: 自动适配（推荐 — 2x 严格 1.00x 直出免双 FBO & 免 LinearClamp 模糊；3x 匹配 1.50x 免 uiScreen FBO）
+                    if (dh >= 820 && dh <= 960)
+                    {
+                        targetZoom = 1.00f;
+                        targetUi = 1.00f;
+                    }
+                    else if (dh < 820)
+                    {
+                        targetZoom = 1.00f;
+                        targetUi = 0.90f;
+                    }
+                    else
+                    {
+                        targetZoom = 1.00f * ratio;
+                        targetUi = 1.00f * ratio;
+                    }
                     break;
             }
 

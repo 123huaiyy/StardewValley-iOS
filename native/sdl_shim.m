@@ -69,6 +69,7 @@ static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
 static SDL_Event g_synth_queue[SYNTH_QUEUE_CAP];
 static int g_synth_head = 0;
 static int g_synth_tail = 0;
+static _Atomic int g_synth_count = 0;
 
 // Tap queue for managed Tap-to-Move
 typedef struct {
@@ -81,7 +82,9 @@ typedef struct {
 static TapEvent g_tap_queue[TAP_QUEUE_CAP];
 static int g_tap_head = 0;
 static int g_tap_tail = 0;
+static _Atomic int g_tap_count = 0;
 static float g_pending_zoom_delta = 0.0f;
+static _Atomic int g_has_zoom_delta = 0;
 
 // Virtual joystick WASD state
 static int g_joy_w = 0, g_joy_a = 0, g_joy_s = 0, g_joy_d = 0;
@@ -92,16 +95,21 @@ static void synth_push_locked(const SDL_Event *ev) {
         return; // full
     g_synth_queue[g_synth_tail] = *ev;
     g_synth_tail = next;
+    atomic_fetch_add_explicit(&g_synth_count, 1, memory_order_release);
 }
 
 static int synth_pop(SDL_Event *out) {
+    if (atomic_load_explicit(&g_synth_count, memory_order_acquire) == 0)
+        return 0;
     pthread_mutex_lock(&g_input_lock);
     if (g_synth_head == g_synth_tail) {
+        atomic_store_explicit(&g_synth_count, 0, memory_order_release);
         pthread_mutex_unlock(&g_input_lock);
         return 0;
     }
     *out = g_synth_queue[g_synth_head];
     g_synth_head = (g_synth_head + 1) % SYNTH_QUEUE_CAP;
+    atomic_fetch_sub_explicit(&g_synth_count, 1, memory_order_release);
     pthread_mutex_unlock(&g_input_lock);
     return 1;
 }
@@ -114,6 +122,7 @@ static void tap_push(float x, float y, int fingers) {
         g_tap_queue[g_tap_tail].y = y;
         g_tap_queue[g_tap_tail].fingers = fingers;
         g_tap_tail = next;
+        atomic_fetch_add_explicit(&g_tap_count, 1, memory_order_release);
     }
     pthread_mutex_unlock(&g_input_lock);
 }
@@ -254,17 +263,22 @@ void sv_input_set_joystick(float dx, float dy) {
 void sv_input_add_zoom_delta(float delta) {
     pthread_mutex_lock(&g_input_lock);
     g_pending_zoom_delta += delta;
+    atomic_store_explicit(&g_has_zoom_delta, 1, memory_order_release);
     pthread_mutex_unlock(&g_input_lock);
 }
 
 int sv_touch_pop_tap(float *out_x, float *out_y, int *out_fingers) {
+    if (atomic_load_explicit(&g_tap_count, memory_order_acquire) == 0)
+        return 0;
     pthread_mutex_lock(&g_input_lock);
     if (g_tap_head == g_tap_tail) {
+        atomic_store_explicit(&g_tap_count, 0, memory_order_release);
         pthread_mutex_unlock(&g_input_lock);
         return 0;
     }
     TapEvent t = g_tap_queue[g_tap_head];
     g_tap_head = (g_tap_head + 1) % TAP_QUEUE_CAP;
+    atomic_fetch_sub_explicit(&g_tap_count, 1, memory_order_release);
     pthread_mutex_unlock(&g_input_lock);
     if (out_x) *out_x = t.x;
     if (out_y) *out_y = t.y;
@@ -273,9 +287,12 @@ int sv_touch_pop_tap(float *out_x, float *out_y, int *out_fingers) {
 }
 
 float sv_touch_consume_zoom_delta(void) {
+    if (atomic_load_explicit(&g_has_zoom_delta, memory_order_acquire) == 0)
+        return 0.0f;
     pthread_mutex_lock(&g_input_lock);
     float d = g_pending_zoom_delta;
     g_pending_zoom_delta = 0.0f;
+    atomic_store_explicit(&g_has_zoom_delta, 0, memory_order_release);
     pthread_mutex_unlock(&g_input_lock);
     return d;
 }
@@ -753,6 +770,8 @@ static void sv_SDL_GL_SwapWindow(SDL_Window *window) {
         return;
     }
     SDL_GL_SwapWindow(window);
+    // Keep GL state-dedup shadows synchronized after SDL2's internal EAGL presentRenderbuffer.
+    sv_gl_invalidate_state_cache();
 
     // Lightweight rolling 1-second FPS & average frame-time tracker (zero alloc, zero locks).
     struct timespec ts;
