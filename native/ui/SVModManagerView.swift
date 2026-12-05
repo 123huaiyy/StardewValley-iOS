@@ -46,11 +46,14 @@ struct SVInstalledMod: Identifiable {
     var version: String
     var description: String
     var folderURL: URL
+    var topFolderName: String
     var isContentPack: Bool
     var contentPackFor: String?
     var enabled: Bool
     var quarantined: SVQuarantinedInfo?
     var report: SVModCompatEntry?
+    var nexusModId: Int?
+    var sourceLabel: String? // "LCModHub" / "N网工坊" / nil
 }
 
 final class SVModStore: ObservableObject {
@@ -59,6 +62,15 @@ final class SVModStore: ObservableObject {
     @Published var report: SVModCompatReport?
     @Published var statusBanner: String?
 
+    // LCModHub bidirectional bridge state
+    @Published var lcModHubConnected = false
+    @Published var lcModHubVersion: String?
+    @Published var lcModHubSyncedCount = 0
+    @Published var installedNexusModIds: Set<Int> = []
+    @Published var lcModHubInstalledNexusIds: Set<Int> = []
+    @Published var pendingLCModHubDownloads: [URL] = []
+    @Published var downloaderConnections: Int = 6
+
     var docsURL: URL { URL(fileURLWithPath: String(cString: sv_bridge_get_documents_dir())) }
     var modsURL: URL { URL(fileURLWithPath: String(cString: sv_bridge_get_mods_dir())) }
     var dotnetURL: URL { URL(fileURLWithPath: String(cString: sv_bridge_get_dotnet_dir())) }
@@ -66,9 +78,20 @@ final class SVModStore: ObservableObject {
     var reportURL: URL { docsURL.appendingPathComponent("mods_compat_report.json") }
 
     func reload() {
+        let migrated = SVLCModHubBridge.shared.migrateLegacyCapitalModsIfNeeded(gameDocsURL: docsURL, modsURL: modsURL)
+        if migrated > 0 {
+            statusBanner = "已自动将 \(migrated) 个旧版 Documents/Mods 模组合并接入 Documents/mods！"
+        }
+        downloaderConnections = SVLCModHubBridge.shared.readSharedDownloaderConnections(gameDocsURL: docsURL)
         loadControlConfig()
         loadCompatReport()
         scanInstalledMods()
+    }
+
+    func updateDownloaderConnections(_ count: Int) {
+        let clamped = max(1, min(8, count))
+        downloaderConnections = clamped
+        SVLCModHubBridge.shared.saveSharedDownloaderConnections(clamped, gameDocsURL: docsURL)
     }
 
     private func loadControlConfig() {
@@ -99,13 +122,43 @@ final class SVModStore: ObservableObject {
 
     private func scanInstalledMods() {
         let fm = FileManager.default
+        let bridge = SVLCModHubBridge.shared
+        let lcSnap = bridge.loadLCModHubRecords(gameDocsURL: docsURL)
+        let inGameMeta = bridge.loadInGameMeta(gameDocsURL: docsURL)
+
+        lcModHubConnected = lcSnap.connected
+        lcModHubVersion = lcSnap.version
+        pendingLCModHubDownloads = bridge.pendingLCModHubDownloads(gameDocsURL: docsURL)
+
+        // Index LCModHub records by top-level folder name & SMAPI UniqueID
+        var lcByFolder: [String: SVLCModHubRecordSummary] = [:]
+        var lcByUniqueId: [String: SVLCModHubRecordSummary] = [:]
+        var lcNxIds = Set<Int>()
+        for rec in lcSnap.records {
+            for fn in rec.deployedFolders {
+                lcByFolder[fn.lowercased()] = rec
+            }
+            for uid in rec.smapiUniqueIds {
+                lcByUniqueId[uid.lowercased()] = rec
+            }
+            if rec.nexusModId > 0 && rec.enabled && !rec.isExternal {
+                lcNxIds.insert(rec.nexusModId)
+            }
+        }
+
         var found: [SVInstalledMod] = []
+        var allNxIds = Set<Int>()
+        var lcMatchedCount = 0
+
         guard let enumerator = fm.enumerator(
             at: modsURL,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else {
             mods = []
+            installedNexusModIds = lcNxIds
+            lcModHubInstalledNexusIds = lcNxIds
+            lcModHubSyncedCount = 0
             return
         }
 
@@ -117,6 +170,10 @@ final class SVModStore: ObservableObject {
         var quarantinedByLower: [String: SVQuarantinedInfo] = [:]
         for (k, v) in config.quarantined { quarantinedByLower[k.lowercased()] = v }
 
+        let modsPrefix = modsURL.standardizedFileURL.path.hasSuffix("/")
+            ? modsURL.standardizedFileURL.path
+            : modsURL.standardizedFileURL.path + "/"
+
         while let fileURL = enumerator.nextObject() as? URL {
             let name = fileURL.lastPathComponent
             if name == ".svcompat_cache" || name == ".svetc2_cache" || name == "__MACOSX" {
@@ -125,11 +182,15 @@ final class SVModStore: ObservableObject {
             }
             guard name.lowercased() == "manifest.json" else { continue }
             guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
-            let cleaned = stripJsonComments(raw)
+            let cleaned = stripJsonCommentsAndTrailingCommas(raw)
             guard let data = cleaned.data(using: .utf8),
                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
 
             let folder = fileURL.deletingLastPathComponent()
+            let folderStd = folder.standardizedFileURL.path
+            let relPath = folderStd.hasPrefix(modsPrefix) ? String(folderStd.dropFirst(modsPrefix.count)) : folder.lastPathComponent
+            let topFolder = relPath.split(separator: "/").first.map(String.init) ?? folder.lastPathComponent
+
             let uniqueId = (dict["UniqueID"] as? String) ?? folder.lastPathComponent
             let modName = (dict["Name"] as? String) ?? uniqueId
             let author = (dict["Author"] as? String) ?? "未知作者"
@@ -137,6 +198,26 @@ final class SVModStore: ObservableObject {
             let desc = (dict["Description"] as? String) ?? ""
             let cpFor = (dict["ContentPackFor"] as? [String: Any])?["UniqueID"] as? String
             let lowId = uniqueId.lowercased()
+            let lowTop = topFolder.lowercased()
+
+            let lcMatch = lcByUniqueId[lowId] ?? lcByFolder[lowTop] ?? lcByFolder[folder.lastPathComponent.lowercased()]
+            let inGameMatch = inGameMeta[lowTop] ?? inGameMeta[folder.lastPathComponent.lowercased()]
+
+            var nxId: Int? = SVLCModHubBridge.parseNexusModId(fromUpdateKeys: dict["UpdateKeys"])
+            if nxId == nil, let lcm = lcMatch, lcm.nexusModId > 0 { nxId = lcm.nexusModId }
+            if nxId == nil, let igm = inGameMatch, igm.nexusModId > 0 { nxId = igm.nexusModId }
+            if let validNx = nxId, validNx > 0 {
+                allNxIds.insert(validNx)
+            }
+
+            var srcLabel: String? = nil
+            if let lcm = lcMatch, !lcm.isExternal {
+                srcLabel = "LCModHub"
+                lcMatchedCount += 1
+                if let validNx = nxId, validNx > 0 { lcNxIds.insert(validNx) }
+            } else if inGameMatch != nil {
+                srcLabel = "N网工坊"
+            }
 
             found.append(SVInstalledMod(
                 id: uniqueId,
@@ -145,12 +226,31 @@ final class SVModStore: ObservableObject {
                 version: version,
                 description: desc,
                 folderURL: folder,
+                topFolderName: topFolder,
                 isContentPack: cpFor != nil,
                 contentPackFor: cpFor,
                 enabled: !disabledSet.contains(lowId),
                 quarantined: quarantinedByLower[lowId],
-                report: reportByLower[lowId]
+                report: reportByLower[lowId],
+                nexusModId: nxId,
+                sourceLabel: srcLabel
             ))
+        }
+
+        // Also include any Nexus IDs from .sv_installed_meta.json whose top folder still exists on disk
+        for (_, meta) in inGameMeta where meta.nexusModId > 0 {
+            let p = modsURL.appendingPathComponent(meta.folderName).path
+            if fm.fileExists(atPath: p) {
+                allNxIds.insert(meta.nexusModId)
+            }
+        }
+        // Union with active LCModHub deployed records whose folder exists in Documents/mods
+        for rec in lcSnap.records where rec.nexusModId > 0 && rec.enabled {
+            let existsOnDisk = rec.deployedFolders.contains { fm.fileExists(atPath: modsURL.appendingPathComponent($0).path) }
+            if existsOnDisk {
+                allNxIds.insert(rec.nexusModId)
+                if !rec.isExternal { lcNxIds.insert(rec.nexusModId) }
+            }
         }
 
         found.sort { lhs, rhs in
@@ -160,6 +260,9 @@ final class SVModStore: ObservableObject {
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
         mods = found
+        installedNexusModIds = allNxIds
+        lcModHubInstalledNexusIds = lcNxIds
+        lcModHubSyncedCount = lcMatchedCount
     }
 
     func toggleMod(_ mod: SVInstalledMod) {
@@ -171,7 +274,7 @@ final class SVModStore: ObservableObject {
         }
         saveControlConfig()
         reload()
-        statusBanner = "已更新「\(mod.name)」开关，重启游戏后生效"
+        statusBanner = "已更新「\(mod.name)」开关（同步至 mods_control.json / LCModHub），重启游戏后生效"
     }
 
     func unquarantine(_ mod: SVInstalledMod) {
@@ -184,6 +287,7 @@ final class SVModStore: ObservableObject {
 
     func deleteMod(_ mod: SVInstalledMod) {
         try? FileManager.default.removeItem(at: mod.folderURL)
+        SVLCModHubBridge.shared.removeInGameMeta(gameDocsURL: docsURL, folderName: mod.topFolderName)
         reload()
         statusBanner = "已删除模组「\(mod.name)」"
     }
@@ -213,36 +317,90 @@ final class SVModStore: ObservableObject {
         statusBanner = "已清理纹理加速缓存，下次加载大图时将重新生成"
     }
 
-    func importZip(from url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    /// Extracts any supported archive (.zip / .rar / .7z / .tar.gz) into Documents/mods
+    /// using the SMAPI-aware extractor, records metadata for LCModHub sync, and reloads the store.
+    func installArchive(at archiveURL: URL,
+                        fallbackName: String? = nil,
+                        nexusModId: Int = 0,
+                        modName: String? = nil,
+                        author: String? = nil,
+                        version: String? = nil,
+                        pictureUrl: String? = nil,
+                        removeSourceAfter: Bool = false,
+                        completion: ((Bool, String) -> Void)? = nil) {
+        let targetModsPath = modsURL.path
+        let targetDocsURL = docsURL
+        let fb = (fallbackName?.isEmpty == false ? fallbackName! : archiveURL.deletingPathExtension().lastPathComponent)
 
-        var errBuf = [CChar](repeating: 0, count: 512)
-        let rc = url.path.withCString { zPtr in
-            modsURL.path.withCString { dPtr in
-                sv_zip_extract_to_dir(zPtr, dPtr, &errBuf, errBuf.count)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = archiveURL.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { archiveURL.stopAccessingSecurityScopedResource() }
+                if removeSourceAfter { try? FileManager.default.removeItem(at: archiveURL) }
             }
-        }
-        if rc == 0 {
-            reload()
-            statusBanner = "成功导入并解压 \(url.lastPathComponent)，重启游戏后生效"
-        } else {
-            let msg = String(cString: errBuf)
-            statusBanner = "导入失败: \(msg)"
+
+            var errBuf = [CChar](repeating: 0, count: 512)
+            var foldersBuf = [CChar](repeating: 0, count: 4096)
+            let rc = archiveURL.path.withCString { aPtr in
+                targetModsPath.withCString { dPtr in
+                    fb.withCString { fPtr in
+                        sv_archive_extract_mod_to_dir(aPtr, dPtr, fPtr, &foldersBuf, foldersBuf.count, &errBuf, errBuf.count)
+                    }
+                }
+            }
+
+            if rc == 0 {
+                let rawFolders = String(cString: foldersBuf)
+                let deployedFolders = rawFolders.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+                if nexusModId > 0 || (modName?.isEmpty == false) {
+                    SVLCModHubBridge.shared.recordInGameInstall(
+                        gameDocsURL: targetDocsURL,
+                        deployedFolders: deployedFolders,
+                        nexusModId: nexusModId,
+                        name: modName ?? fb,
+                        author: author ?? "",
+                        version: version ?? "",
+                        pictureUrl: pictureUrl
+                    )
+                }
+                let display = modName ?? archiveURL.lastPathComponent
+                let folderSummary = deployedFolders.count == 1
+                    ? "（目录：\(deployedFolders[0])）"
+                    : "（共 \(deployedFolders.count) 个独立模组目录）"
+                DispatchQueue.main.async {
+                    self.reload()
+                    let msg = "✅ 已解压安装「\(display)」至 Documents/mods\(folderSummary)，重启游戏后生效！"
+                    self.statusBanner = msg
+                    completion?(true, msg)
+                }
+            } else {
+                let errMsg = String(cString: errBuf)
+                DispatchQueue.main.async {
+                    let msg = "❌ 解压安装失败: \(errMsg)"
+                    self.statusBanner = msg
+                    completion?(false, msg)
+                }
+            }
         }
     }
 
-    // Minimal JSONC (// comments + trailing comma) stripper for Stardew SMAPI manifest.json files.
-    private func stripJsonComments(_ text: String) -> String {
-        var result = ""
+    func importZip(from url: URL) {
+        statusBanner = "正在解压安装 \(url.lastPathComponent)..."
+        installArchive(at: url, fallbackName: url.deletingPathExtension().lastPathComponent, removeSourceAfter: false)
+    }
+
+    // JSONC (UTF-8 BOM + // / /* */ comments + trailing commas) stripper for Stardew SMAPI manifest.json files.
+    private func stripJsonCommentsAndTrailingCommas(_ text: String) -> String {
+        let strippedBom = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+        var noComments = ""
         var inString = false
         var escaped = false
-        let chars = Array(text)
+        let chars = Array(strippedBom)
         var i = 0
         while i < chars.count {
             let c = chars[i]
             if inString {
-                result.append(c)
+                noComments.append(c)
                 if escaped { escaped = false }
                 else if c == "\\" { escaped = true }
                 else if c == "\"" { inString = false }
@@ -250,7 +408,7 @@ final class SVModStore: ObservableObject {
             } else {
                 if c == "\"" {
                     inString = true
-                    result.append(c)
+                    noComments.append(c)
                     i += 1
                 } else if c == "/" && i + 1 < chars.count && chars[i + 1] == "/" {
                     i += 2
@@ -258,12 +416,44 @@ final class SVModStore: ObservableObject {
                 } else if c == "/" && i + 1 < chars.count && chars[i + 1] == "*" {
                     i += 2
                     while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
-                    i += 2
+                    i = min(chars.count, i + 2)
                 } else {
-                    result.append(c)
+                    noComments.append(c)
                     i += 1
                 }
             }
+        }
+
+        // Remove trailing commas before } or ]
+        var result = ""
+        let c2 = Array(noComments)
+        inString = false
+        escaped = false
+        var j = 0
+        while j < c2.count {
+            let c = c2[j]
+            if inString {
+                result.append(c)
+                if escaped { escaped = false }
+                else if c == "\\" { escaped = true }
+                else if c == "\"" { inString = false }
+            } else if c == "\"" {
+                inString = true
+                result.append(c)
+            } else if c == "," {
+                var k = j + 1
+                while k < c2.count && (c2[k] == " " || c2[k] == "\t" || c2[k] == "\r" || c2[k] == "\n") {
+                    k += 1
+                }
+                if k < c2.count && (c2[k] == "}" || c2[k] == "]") {
+                    j += 1
+                    continue
+                }
+                result.append(c)
+            } else {
+                result.append(c)
+            }
+            j += 1
         }
         return result
     }
@@ -279,6 +469,13 @@ struct SVModManagerView: View {
     @State private var showZipImporter = false
     @State private var expandedModId: String?
     @Environment(\.dismiss) private var dismiss
+
+    private var importContentTypes: [UTType] {
+        var types: [UTType] = [.zip, .archive, .data]
+        if let rar = UTType(filenameExtension: "rar") { types.append(rar) }
+        if let sz = UTType(filenameExtension: "7z") { types.append(sz) }
+        return types
+    }
 
     var body: some View {
         NavigationStack {
@@ -319,7 +516,7 @@ struct SVModManagerView: View {
                     Button {
                         showZipImporter = true
                     } label: {
-                        Label("导入 ZIP", systemImage: "square.and.arrow.down")
+                        Label("导入压缩包", systemImage: "square.and.arrow.down")
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -331,7 +528,7 @@ struct SVModManagerView: View {
         .onAppear { store.reload() }
         .fileImporter(
             isPresented: $showZipImporter,
-            allowedContentTypes: [UTType.zip],
+            allowedContentTypes: importContentTypes,
             allowsMultipleSelection: false
         ) { res in
             if case .success(let urls) = res, let first = urls.first {
@@ -353,6 +550,33 @@ struct SVModManagerView: View {
     private var modManagerTab: some View {
         List {
             Section {
+                // LCModHub Bidirectional Bridge Status Row
+                HStack(spacing: 10) {
+                    Image(systemName: store.lcModHubConnected ? "link.circle.fill" : "shippingbox.circle")
+                        .font(.title3)
+                        .foregroundColor(store.lcModHubConnected ? .teal : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(store.lcModHubConnected ? "已对接 LCModHub 模块" : "独立工坊模式（未检测到 LCModHub）")
+                                .font(.subheadline.weight(.semibold))
+                            if let ver = store.lcModHubVersion, !ver.isEmpty {
+                                Text("v\(ver)")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Color.teal))
+                            }
+                        }
+                        Text(store.lcModHubConnected
+                             ? "双向互通 Documents/mods · 来自 LCModHub \(store.lcModHubSyncedCount) 个 · 同款 ⚡ \(store.downloaderConnections) 线程引擎 + \(sv_archive_supports_universal_formats() == 1 ? "ZIP/RAR/7Z" : "ZIP")"
+                             : "已内置同款类 Motrix ⚡ \(store.downloaderConnections) 线程分片下载器与 \(sv_archive_supports_universal_formats() == 1 ? "ZIP/RAR/7Z 万能解压" : "ZIP 解压")")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                }
+
                 Toggle("自动兼容修复引擎 (AutoCompat)", isOn: Binding(
                     get: { store.config.autoCompatEnabled },
                     set: {
@@ -362,14 +586,34 @@ struct SVModManagerView: View {
                     }
                 ))
                 HStack {
-                    Button("刷新列表") { store.reload() }
+                    Button("同步刷新") { store.reload() }
                     Spacer()
                     Button("清理修复缓存") { store.clearCompatCache() }
                         .foregroundColor(.orange)
                 }
                 .buttonStyle(.borderless)
             } header: {
-                Text("SMAPI 4.5.2 + Mono 9 解释器（免 JIT）")
+                Text("SMAPI 4.5.2 + Mono 9 解释器（免 JIT）· LCModHub 联动")
+            }
+
+            if !store.pendingLCModHubDownloads.isEmpty {
+                Section("LCModHub 下载缓存（可一键解压导入）") {
+                    ForEach(store.pendingLCModHubDownloads.prefix(8), id: \.path) { dlURL in
+                        HStack {
+                            Image(systemName: "doc.zipper").foregroundColor(.teal)
+                            Text(dlURL.lastPathComponent)
+                                .font(.caption)
+                                .lineLimit(1)
+                            Spacer()
+                            Button("一键导入") {
+                                store.importZip(from: dlURL)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.teal)
+                            .font(.caption2)
+                        }
+                    }
+                }
             }
 
             Section {
@@ -380,7 +624,7 @@ struct SVModManagerView: View {
                     VStack(spacing: 8) {
                         Text("Documents/mods 暂无模组")
                             .font(.subheadline).foregroundColor(.secondary)
-                        Text("点击左上角「导入 ZIP」，或切换到「N网工坊」直接下载安装星露谷 PC SMAPI 模组。")
+                        Text("点击左上角「导入压缩包」（支持 ZIP/RAR/7Z），切换「N网工坊」多线程直下，或在 LiveContainer 的 LCModHub 模块中下载安装（自动双向同步）。")
                             .font(.caption).foregroundColor(.secondary).multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
@@ -404,6 +648,9 @@ struct SVModManagerView: View {
                     HStack(spacing: 6) {
                         Text(mod.name).font(.headline)
                         statusPill(mod)
+                        if let src = mod.sourceLabel {
+                            pill(src, src == "LCModHub" ? .teal : .purple)
+                        }
                     }
                     Text("\(mod.id) · v\(mod.version) · \(mod.author)")
                         .font(.caption2)
@@ -427,6 +674,12 @@ struct SVModManagerView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if !mod.description.isEmpty {
                         Text(mod.description).font(.caption).foregroundColor(.secondary)
+                    }
+                    HStack(spacing: 10) {
+                        Text("目录: mods/\(mod.topFolderName)").font(.caption2).foregroundColor(.secondary)
+                        if let nxId = mod.nexusModId, nxId > 0 {
+                            Text("Nexus #\(nxId)").font(.caption2).foregroundColor(.teal)
+                        }
                     }
                     if let cp = mod.contentPackFor {
                         Text("内容包前置: \(cp)").font(.caption2).foregroundColor(.blue)
@@ -692,7 +945,6 @@ private struct SVLogViewerView: View {
     private func loadSelected() {
         let url = logFiles[selectedLog].1
         if let text = try? String(contentsOf: url, encoding: .utf8) {
-            // Keep tail 24 KB to stay super snappy on mobile.
             logText = text.count > 24000 ? String(text.suffix(24000)) : text
         } else {
             logText = ""
@@ -700,13 +952,17 @@ private struct SVLogViewerView: View {
     }
 }
 
-// ---- Built-in NexusMods Stardew Valley Browser + WKDownload Auto-Importer ---
+// ---- Built-in NexusMods Browser + LCModHub-Identical Multi-Stream Interceptor ---
 
 struct SVNexusBrowserTab: View {
     @ObservedObject var store: SVModStore
     @State private var searchText = ""
     @State private var currentURL = URL(string: "https://www.nexusmods.com/games/stardewvalley/mods")!
     @State private var downloadStatus: String?
+    @State private var activeDownloadRequest: SVDownloadRequest?
+    @State private var activeDownloadTitle: String = "内置多线程下载"
+    @State private var fallbackTriggerNonce: Int = 0
+    @State private var fallbackURL: URL?
 
     var body: some View {
         VStack(spacing: 6) {
@@ -717,9 +973,18 @@ struct SVNexusBrowserTab: View {
                     .onSubmit { triggerSearch() }
                 Button("搜索") { triggerSearch() }
                     .buttonStyle(.borderedProminent)
+                    .tint(.teal)
             }
             .padding(.horizontal, 12)
             .padding(.top, 4)
+
+            Text("⚡ 已启用 LCModHub 同款类 Motrix \(store.downloaderConnections) 线程加速：点击 Slow Download 自动抓直链转入多线程下载器（断点续传 + 自动解压 ZIP/RAR/7Z）")
+                .font(.caption2)
+                .foregroundColor(.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.teal.opacity(0.14))
 
             if let dl = downloadStatus {
                 Text(dl)
@@ -728,30 +993,50 @@ struct SVNexusBrowserTab: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .frame(maxWidth: .infinity)
-                    .background(Color.blue.opacity(0.85))
+                    .background(Color.teal.opacity(0.9))
             }
 
-            SVNexusWebViewPublic(url: $currentURL) { fileURL in
-                downloadStatus = "正在解压安装 \(fileURL.lastPathComponent)..."
-                DispatchQueue.global(qos: .userInitiated).async {
-                    var errBuf = [CChar](repeating: 0, count: 512)
-                    let rc = fileURL.path.withCString { zPtr in
-                        store.modsURL.path.withCString { dPtr in
-                            sv_zip_extract_to_dir(zPtr, dPtr, &errBuf, errBuf.count)
-                        }
+            SVNexusWebViewPublic(
+                url: $currentURL,
+                maxConnections: store.downloaderConnections,
+                fallbackURL: $fallbackURL,
+                fallbackTriggerNonce: $fallbackTriggerNonce,
+                onInterceptDirectDownload: { req, title in
+                    activeDownloadTitle = title
+                    activeDownloadRequest = req
+                },
+                onDownloadedFallbackFile: { fileURL in
+                    downloadStatus = "正在解压安装 \(fileURL.lastPathComponent)..."
+                    store.installArchive(at: fileURL, removeSourceAfter: true) { _, msg in
+                        downloadStatus = msg
                     }
-                    try? FileManager.default.removeItem(at: fileURL)
-                    DispatchQueue.main.async {
-                        if rc == 0 {
-                            store.reload()
-                            downloadStatus = "✅ 已自动安装至 Documents/mods，重启游戏即可生效！"
-                        } else {
-                            downloadStatus = "❌ 解压失败（仅支持 .zip）: \(String(cString: errBuf))"
-                        }
-                    }
+                },
+                onProgress: { msg in
+                    downloadStatus = msg
                 }
-            } onProgress: { msg in
-                downloadStatus = msg
+            )
+        }
+        .sheet(isPresented: Binding(
+            get: { activeDownloadRequest != nil },
+            set: { if !$0 { activeDownloadRequest = nil } }
+        )) {
+            if let req = activeDownloadRequest {
+                SVMultiStreamDownloadSheet(
+                    request: req,
+                    modTitle: activeDownloadTitle,
+                    store: store,
+                    nexusModId: SVWorkshopClient.extractModId(from: currentURL.absoluteString) ?? 0,
+                    modMeta: nil,
+                    onFinished: { msg in
+                        downloadStatus = msg
+                        activeDownloadRequest = nil
+                    },
+                    onRequestWebFallback: { fbURL in
+                        activeDownloadRequest = nil
+                        fallbackURL = fbURL
+                        fallbackTriggerNonce += 1
+                    }
+                )
             }
         }
     }
@@ -771,7 +1056,11 @@ struct SVNexusBrowserTab: View {
 
 struct SVNexusWebViewPublic: UIViewRepresentable {
     @Binding var url: URL
-    var onDownloadedZip: (URL) -> Void
+    var maxConnections: Int
+    @Binding var fallbackURL: URL?
+    @Binding var fallbackTriggerNonce: Int
+    var onInterceptDirectDownload: (SVDownloadRequest, String) -> Void
+    var onDownloadedFallbackFile: (URL) -> Void
     var onProgress: (String) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -779,43 +1068,202 @@ struct SVNexusWebViewPublic: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
+        cfg.allowsInlineMediaPlayback = true
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = context.coordinator
+        wv.uiDelegate = context.coordinator
         wv.allowsBackForwardNavigationGestures = true
+        context.coordinator.webView = wv
+        wv.evaluateJavaScript("navigator.userAgent") { res, _ in
+            if let ua = res as? String, !ua.isEmpty {
+                context.coordinator.cachedUserAgent = ua
+            }
+        }
         wv.load(URLRequest(url: url))
         return wv
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        if uiView.url?.absoluteString != url.absoluteString {
-            uiView.load(URLRequest(url: url))
+        context.coordinator.parent = self
+        if context.coordinator.lastFallbackNonce != fallbackTriggerNonce, let fb = fallbackURL {
+            context.coordinator.lastFallbackNonce = fallbackTriggerNonce
+            context.coordinator.forceWebKitDownloadOnce = true
+            uiView.load(URLRequest(url: fb))
+            return
+        }
+        if context.coordinator.lastRequestedInitialURL != url.absoluteString {
+            context.coordinator.lastRequestedInitialURL = url.absoluteString
+            if uiView.url?.absoluteString != url.absoluteString {
+                uiView.load(URLRequest(url: url))
+            }
         }
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKDownloadDelegate {
-        let parent: SVNexusWebViewPublic
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+        var parent: SVNexusWebViewPublic
+        weak var webView: WKWebView?
+        var cachedUserAgent: String?
+        var forceWebKitDownloadOnce = false
+        var lastFallbackNonce = 0
+        var lastRequestedInitialURL: String
+        private var handoffInProgress = false
         private var destURL: URL?
 
-        init(parent: SVNexusWebViewPublic) { self.parent = parent }
+        init(parent: SVNexusWebViewPublic) {
+            self.parent = parent
+            self.lastRequestedInitialURL = parent.url.absoluteString
+        }
 
-        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
-                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-            if !navigationResponse.canShowMIMEType ||
-               (navigationResponse.response.suggestedFilename?.lowercased().hasSuffix(".zip") == true) {
-                decisionHandler(.download)
-            } else {
-                decisionHandler(.allow)
+        private func isDirectDownloadURL(_ url: URL?) -> Bool {
+            guard let url else { return false }
+            let scheme = (url.scheme ?? "").lowercased()
+            guard scheme == "http" || scheme == "https" else { return false }
+
+            let ext = url.pathExtension.lowercased()
+            let exts: Set<String> = ["zip", "rar", "7z", "tar", "gz", "tgz", "xz", "txz"]
+            if exts.contains(ext) { return true }
+
+            let host = (url.host ?? "").lowercased()
+            let cdnHosts = [
+                "cf-files.nexusmods.com",
+                "supporter-files.nexusmods.com",
+                "files.nexusmods.com",
+                "files.gamebanana.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+                "gcdn.thunderstore.io",
+                "cdn.modrinth.com",
+            ]
+            for cdn in cdnHosts {
+                if host == cdn || host.hasSuffix("." + cdn) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private func handoffToMultiStream(url: URL, suggestedName: String?, referer: String?) {
+            guard !handoffInProgress else { return }
+            handoffInProgress = true
+
+            let targetHost = (url.host ?? "").lowercased()
+            let isHTTPS = (url.scheme ?? "").lowercased() == "https"
+            let store = webView?.configuration.websiteDataStore.httpCookieStore ?? WKWebsiteDataStore.default().httpCookieStore
+
+            store.getAllCookies { [weak self] cookies in
+                guard let self else { return }
+                let now = Date()
+                var pairs: [String] = []
+                for c in cookies {
+                    if let exp = c.expiresDate, exp < now { continue }
+                    if c.isSecure && !isHTTPS { continue }
+                    var dom = c.domain.lowercased()
+                    if dom.hasPrefix(".") { dom.removeFirst() }
+                    if targetHost == dom || targetHost.hasSuffix("." + dom) {
+                        pairs.append("\(c.name)=\(c.value)")
+                    }
+                }
+
+                DispatchQueue.main.async {
+                    let req = SVDownloadRequest()
+                    req.url = url
+                    req.suggestedFileName = (suggestedName?.isEmpty == false) ? suggestedName : url.lastPathComponent
+                    req.cookieHeader = pairs.isEmpty ? nil : pairs.joined(separator: "; ")
+                    req.referer = (referer?.isEmpty == false) ? referer : self.parent.url.absoluteString
+                    req.userAgent = self.cachedUserAgent
+                    req.maxConnections = UInt(max(1, min(8, self.parent.maxConnections)))
+                    let title = (suggestedName?.isEmpty == false ? suggestedName! : (url.lastPathComponent.isEmpty ? "模组下载" : url.lastPathComponent))
+                    self.parent.onInterceptDirectDownload(req, title)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        self.handoffInProgress = false
+                    }
+                }
             }
         }
 
-        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        // Keep target="_blank" inside WebView
+        func webView(_ webView: WKWebView,
+                     createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction,
+                     windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame?.isMainFrame != true, let reqURL = navigationAction.request.url {
+                webView.load(URLRequest(url: reqURL))
+            }
+            return nil
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            if cachedUserAgent == nil {
+                webView.evaluateJavaScript("navigator.userAgent") { [weak self] res, _ in
+                    if let ua = res as? String, !ua.isEmpty {
+                        self?.cachedUserAgent = ua
+                    }
+                }
+            }
+        }
+
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let reqURL = navigationAction.request.url
+            let method = (navigationAction.request.httpMethod ?? "GET").uppercased()
+            let looksLikeDownload = navigationAction.shouldPerformDownload || isDirectDownloadURL(reqURL)
+            if looksLikeDownload {
+                if !forceWebKitDownloadOnce, method == "GET", let u = reqURL {
+                    decisionHandler(.cancel)
+                    handoffToMultiStream(url: u, suggestedName: u.lastPathComponent, referer: webView.url?.absoluteString)
+                    return
+                }
+                decisionHandler(.download)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView,
+                     decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            var isAttachment = false
+            var dispName: String? = nil
+            if let http = navigationResponse.response as? HTTPURLResponse {
+                for (k, v) in http.allHeaderFields {
+                    if String(describing: k).lowercased() == "content-disposition" {
+                        let vs = String(describing: v)
+                        if vs.lowercased().contains("attachment") { isAttachment = true }
+                        dispName = SVDownloader.parseFilename(fromContentDisposition: vs)
+                        break
+                    }
+                }
+            }
+
+            if !navigationResponse.canShowMIMEType || isAttachment {
+                if !forceWebKitDownloadOnce, let respURL = navigationResponse.response.url {
+                    decisionHandler(.cancel)
+                    let sugg = dispName ?? navigationResponse.response.suggestedFilename
+                    handoffToMultiStream(url: respURL, suggestedName: sugg, referer: webView.url?.absoluteString)
+                    return
+                }
+                decisionHandler(.download)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            forceWebKitDownloadOnce = false
             download.delegate = self
-            DispatchQueue.main.async { self.parent.onProgress("正在从 NexusMods 下载模组压缩包...") }
+            DispatchQueue.main.async { self.parent.onProgress("浏览器备用通道下载中…") }
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            forceWebKitDownloadOnce = false
+            download.delegate = self
+            DispatchQueue.main.async { self.parent.onProgress("浏览器备用通道下载中…") }
         }
 
         func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                       suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(suggestedFilename)
+            let tmp = SVDownloader.downloadsDirectoryURL().appendingPathComponent(suggestedFilename)
             try? FileManager.default.removeItem(at: tmp)
             destURL = tmp
             completionHandler(tmp)
@@ -823,7 +1271,7 @@ struct SVNexusWebViewPublic: UIViewRepresentable {
 
         func downloadDidFinish(_ download: WKDownload) {
             if let file = destURL {
-                DispatchQueue.main.async { self.parent.onDownloadedZip(file) }
+                DispatchQueue.main.async { self.parent.onDownloadedFallbackFile(file) }
             }
         }
 

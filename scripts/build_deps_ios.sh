@@ -62,4 +62,73 @@ curl -fsSL --retry 5 -o "$OUT/src/lz4.c" https://raw.githubusercontent.com/lz4/l
 curl -fsSL --retry 5 -o "$OUT/src/lz4.h" https://raw.githubusercontent.com/lz4/lz4/v1.10.0/lib/lz4.h
 echo "::endgroup::"
 
+echo "::group::Build static liblzma 5.6.4 + libarchive 3.7.7 (RAR4/RAR5/7Z/TAR/ZIP)"
+XZ_VER="5.6.4"
+LA_VER="3.7.7"
+curl -fsSL --retry 5 -o "$WORK/xz.tar.gz" \
+    "https://github.com/tukaani-project/xz/releases/download/v${XZ_VER}/xz-${XZ_VER}.tar.gz"
+tar -xzf "$WORK/xz.tar.gz" -C "$WORK"
+cmake -S "$WORK/xz-${XZ_VER}" -B "$WORK/xz-build" -G Ninja \
+    -DCMAKE_SYSTEM_NAME=iOS \
+    -DCMAKE_OSX_SYSROOT="$SDK" \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN_IOS" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$OUT" \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DBUILD_TESTING=OFF \
+    -DXZ_TOOL_XZ=OFF \
+    -DXZ_TOOL_XZDEC=OFF \
+    -DXZ_TOOL_LZMADEC=OFF \
+    -DXZ_TOOL_LZMAINFO=OFF \
+    -DXZ_TOOL_SCRIPTS=OFF \
+    -DXZ_DOC=OFF \
+    -DXZ_NLS=OFF
+cmake --build "$WORK/xz-build" --parallel
+cmake --install "$WORK/xz-build"
+
+curl -fsSL --retry 5 -o "$WORK/libarchive.tar.gz" \
+    "https://github.com/libarchive/libarchive/releases/download/v${LA_VER}/libarchive-${LA_VER}.tar.gz"
+tar -xzf "$WORK/libarchive.tar.gz" -C "$WORK"
+cmake -S "$WORK/libarchive-${LA_VER}" -B "$WORK/la-build" -G Ninja \
+    -DCMAKE_SYSTEM_NAME=iOS \
+    -DCMAKE_OSX_SYSROOT="$SDK" \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN_IOS" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DENABLE_TEST=OFF \
+    -DENABLE_TAR=OFF \
+    -DENABLE_CPIO=OFF \
+    -DENABLE_CAT=OFF \
+    -DENABLE_UNZIP=OFF \
+    -DENABLE_ZLIB=ON \
+    -DZLIB_INCLUDE_DIR="$SDK/usr/include" \
+    -DZLIB_LIBRARY="$SDK/usr/lib/libz.tbd" \
+    -DENABLE_LZMA=ON \
+    -DLIBLZMA_INCLUDE_DIR="$OUT/include" \
+    -DLIBLZMA_LIBRARY="$OUT/lib/liblzma.a" \
+    -DENABLE_BZip2=OFF \
+    -DENABLE_ICONV=OFF \
+    -DENABLE_LIBXML2=OFF \
+    -DENABLE_EXPAT=OFF \
+    -DENABLE_OPENSSL=OFF \
+    -DENABLE_NETTLE=OFF \
+    -DENABLE_MBEDTLS=OFF \
+    -DENABLE_CNG=OFF \
+    -DENABLE_LZ4=OFF \
+    -DENABLE_LZO=OFF \
+    -DENABLE_ZSTD=OFF \
+    -DENABLE_LIBB2=OFF \
+    -DENABLE_PCREPOSIX=OFF \
+    -DENABLE_PCRE2POSIX=OFF \
+    -DENABLE_ACL=OFF \
+    -DENABLE_XATTR=OFF \
+    -DENABLE_WERROR=OFF
+cmake --build "$WORK/la-build" --parallel --target archive_static
+cp "$WORK/la-build/libarchive/libarchive.a" "$OUT/lib/libarchive.a"
+cp "$WORK/libarchive-${LA_VER}/libarchive/archive.h" "$OUT/include/"
+cp "$WORK/libarchive-${LA_VER}/libarchive/archive_entry.h" "$OUT/include/"
+echo "::endgroup::"
+
 ls -lh "$OUT/lib" "$OUT/src"

@@ -1039,6 +1039,37 @@ static void stage_runtime_directories(void) {
         [fm createDirectoryAtPath:saves withIntermediateDirectories:YES attributes:nil error:nil];
         [fm createDirectoryAtPath:errorLogs withIntermediateDirectories:YES attributes:nil error:nil];
 
+        // On case-sensitive iOS APFS, unify legacy/external "Documents/Mods" -> "Documents/mods"
+        // so mods deployed by older LCModHub builds or dropped manually into "Mods/" are immediately
+        // visible to SMAPI and the in-game Mod Manager without losing a single file.
+        NSString *capMods = [docs stringByAppendingPathComponent:@"Mods"];
+        struct stat capModsSt, lowModsSt;
+        int capExists = (lstat(capMods.fileSystemRepresentation, &capModsSt) == 0);
+        int lowExists = (stat(mods.fileSystemRepresentation, &lowModsSt) == 0);
+        if (capExists && lowExists) {
+            BOOL sameInode = (capModsSt.st_dev == lowModsSt.st_dev && capModsSt.st_ino == lowModsSt.st_ino);
+            if (!sameInode && S_ISDIR(capModsSt.st_mode)) {
+                NSArray<NSString *> *capItems = [fm contentsOfDirectoryAtPath:capMods error:nil];
+                for (NSString *sub in capItems) {
+                    if ([sub isEqualToString:@".DS_Store"]) {
+                        [fm removeItemAtPath:[capMods stringByAppendingPathComponent:sub] error:nil];
+                        continue;
+                    }
+                    NSString *src = [capMods stringByAppendingPathComponent:sub];
+                    NSString *dst = [mods stringByAppendingPathComponent:sub];
+                    if (![fm fileExistsAtPath:dst]) {
+                        [fm moveItemAtPath:src toPath:dst error:nil];
+                    }
+                }
+                if ([[fm contentsOfDirectoryAtPath:capMods error:nil] count] == 0) {
+                    [fm removeItemAtPath:capMods error:nil];
+                    [fm createSymbolicLinkAtPath:capMods withDestinationPath:@"mods" error:nil];
+                }
+            }
+        } else if (!capExists && lowExists) {
+            [fm createSymbolicLinkAtPath:capMods withDestinationPath:@"mods" error:nil];
+        }
+
         // On iOS/Darwin, .NET's Environment.GetFolderPath(SpecialFolder.ApplicationData) ignores
         // XDG_CONFIG_HOME and resolves to "<Documents>/.config", whereas Stardew Valley + SMAPI store
         // saves in "<Documents>/StardewValley/Saves". Symlink "<Documents>/.config/StardewValley" ->

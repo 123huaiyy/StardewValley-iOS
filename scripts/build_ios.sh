@@ -199,6 +199,16 @@ echo "::group::Compile native C / ObjC / SwiftUI"
     -c "$ROOT/native/gl_shim.c" -o "$WORK/gl_shim.o"
 "$CC" "${CFLAGS[@]}" -O2 -Wall -I"$ROOT/native" \
     -c "$ROOT/native/SVZipArchive.c" -o "$WORK/SVZipArchive.o"
+ARCHIVE_FLAGS=()
+ARCHIVE_LIBS=()
+if [ -f "$DEPS_DIR/lib/libarchive.a" ] && [ -f "$DEPS_DIR/lib/liblzma.a" ]; then
+    ARCHIVE_FLAGS+=(-DSV_USE_LIBARCHIVE=1 -I"$DEPS_DIR/include")
+    ARCHIVE_LIBS+=("$DEPS_DIR/lib/libarchive.a" "$DEPS_DIR/lib/liblzma.a")
+fi
+"$CC" "${CFLAGS[@]}" -fobjc-arc -O2 -Wall -I"$ROOT/native" "${ARCHIVE_FLAGS[@]}" \
+    -c "$ROOT/native/SVArchiveExtractor.m" -o "$WORK/SVArchiveExtractor.o"
+"$CC" "${CFLAGS[@]}" -fobjc-arc -O2 -Wall -I"$ROOT/native" \
+    -c "$ROOT/native/SVDownloader.m" -o "$WORK/SVDownloader.o"
 "$CC" "${CFLAGS[@]}" -fobjc-arc -O2 -Wall -I"$ROOT/native" -I"$DEPS_DIR/include/SDL2" \
     -c "$ROOT/native/sdl_shim.m" -o "$WORK/sdl_shim.o"
 "$CC" "${CFLAGS[@]}" -fobjc-arc -O2 -Wall -I"$ROOT/native" -I"$DEPS_DIR/include/SDL2" -I"$NATIVE/include/mono-2.0" \
@@ -213,6 +223,7 @@ echo "::group::Compile native C / ObjC / SwiftUI"
     -emit-object -o "$WORK/sv_ui.o" \
     "$ROOT/native/ui/SVOverlayHost.swift" \
     "$ROOT/native/ui/SVTouchOverlay.swift" \
+    "$ROOT/native/ui/SVLCModHubBridge.swift" \
     "$ROOT/native/ui/SVModManagerView.swift" \
     "$ROOT/native/ui/SVWorkshopView.swift"
 echo "::endgroup::"
@@ -235,9 +246,10 @@ mkdir -p "$APP_DIR/Frameworks"
 
 "$CC" "${CFLAGS[@]}" -Wl,-pie -Wl,-export_dynamic -o "$APP_DIR/StardewValley" \
     "$WORK/bridge.o" "$WORK/sdl_shim.o" "$WORK/gl_shim.o" "$WORK/lz4.o" "$WORK/lz4_bridge.o" \
-    "$WORK/SVZipArchive.o" "$WORK/native_syms.o" "$WORK/sv_ui.o" \
+    "$WORK/SVZipArchive.o" "$WORK/SVArchiveExtractor.o" "$WORK/SVDownloader.o" "$WORK/native_syms.o" "$WORK/sv_ui.o" \
     "$WORK/aot-out/System.Private.CoreLib.o" \
     "${LINK_EXTRA[@]}" \
+    "${ARCHIVE_LIBS[@]}" \
     "$DEPS_DIR/lib/libSDL2.a" \
     "$DEPS_DIR/lib/libopenal.a" \
     "$MONO_LIB/libmonosgen-2.0.a" \
