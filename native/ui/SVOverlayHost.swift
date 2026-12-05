@@ -20,6 +20,8 @@ private final class SVLandscapeHostingController<Content: View>: UIHostingContro
 /// Passthrough UIView that routes touches inside registered SwiftUI HUD hit-rects to SwiftUI
 /// and lets every other touch fall cleanly through to SDL2's EAGL view (reliable across all iOS versions).
 final class SVPassthroughView: UIView {
+    private var lastReportedBoundsSize: CGSize = .zero
+
     override func layoutSubviews() {
         super.layoutSubviews()
         for sub in subviews {
@@ -29,6 +31,10 @@ final class SVPassthroughView: UIView {
         }
         if let win = superview as? UIWindow, win.subviews.last !== self {
             win.bringSubviewToFront(self)
+        }
+        if bounds.size.width > 0 && bounds.size.height > 0 && bounds.size != lastReportedBoundsSize {
+            lastReportedBoundsSize = bounds.size
+            sv_sdl_notify_window_bounds_changed()
         }
     }
 
@@ -460,11 +466,14 @@ final class SVOverlayHost {
             guard let presenter = self.topPresenter() else { return }
             SVOverlayState.shared.isModManagerPresented = true
             self.overlayContainer?.isHidden = true
+            sv_sdl_reset_touches()
             let modal = SVLandscapeHostingController(rootView: SVModManagerView(state: SVOverlayState.shared))
             modal.modalPresentationStyle = .fullScreen
             modal.onDismiss = { [weak self] in
                 SVOverlayState.shared.isModManagerPresented = false
                 self?.overlayContainer?.isHidden = false
+                sv_sdl_reset_touches()
+                sv_sdl_notify_window_bounds_changed()
                 self?.ensureOverlayOnTop(in: nil)
             }
             self.presentedModManager = modal

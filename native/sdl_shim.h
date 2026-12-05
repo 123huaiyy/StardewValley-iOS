@@ -23,6 +23,7 @@ void sv_input_add_zoom_delta(float delta);
 int sv_touch_pop_tap(float *out_x, float *out_y, int *out_fingers);
 float sv_touch_consume_zoom_delta(void);
 void sv_touch_get_drawable_size(int *out_w, int *out_h);
+int sv_touch_get_drawable_generation(void);
 int sv_touch_has_controller(void);
 int sv_touch_get_control_mode(void); // 0=Hybrid, 1=VirtualPad, 2=TapToMove
 void sv_touch_set_control_mode(int mode);
@@ -36,6 +37,8 @@ int sv_touch_get_view_scale_config(int *out_preset, float *out_custom_zoom, floa
 
 // Screen / lifecycle & live FPS telemetry.
 void sv_sdl_notify_app_resign_active(int resigning);
+void sv_sdl_notify_window_bounds_changed(void);
+void sv_sdl_reset_touches(void);
 int sv_sdl_is_resigning_active(void);
 void sv_sdl_wait_until_active(void);
 void sv_sdl_get_fps_snapshot(int *out_fps, int *out_frame_ms);

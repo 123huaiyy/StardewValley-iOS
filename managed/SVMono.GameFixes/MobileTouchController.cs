@@ -31,16 +31,35 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "sv_touch_get_drawable_size")]
     private static extern void NativeGetDrawableSize(out int width, out int height);
 
+    [DllImport("__Internal", EntryPoint = "sv_touch_get_drawable_generation")]
+    private static extern int NativeGetDrawableGeneration();
+
     [DllImport("__Internal", EntryPoint = "sv_touch_get_view_scale_config")]
     private static extern int NativeGetViewScaleConfig(out int preset, out float customZoom, out float customUi, out int version);
 
     private static bool reflectionInitialized;
     private static int lastAppliedViewVersion = -1;
     private static int lastSeenGameMode = -1;
+    private static int lastSyncedDrawableGen = -1;
+    private static bool isSyncingBackBuffer;
     private static Type? game1Type;
     private static FieldInfo? game1InstanceField;
+    private static FieldInfo? graphicsField;
     private static MethodInfo? refreshWindowSettingsMethod;
+    private static MethodInfo? setWindowSizeMethod;
     private static FieldInfo? optionsField;
+    private static FieldInfo? windowedBorderlessField;
+    private static FieldInfo? fullscreenField;
+    private static FieldInfo? takingMapScreenshotField;
+    private static PropertyInfo? gdmIsFullScreenProp;
+    private static PropertyInfo? gdmHardwareModeSwitchProp;
+    private static PropertyInfo? gdmPrefWidthProp;
+    private static PropertyInfo? gdmPrefHeightProp;
+    private static MethodInfo? gdmApplyChangesMethod;
+    private static PropertyInfo? gdmGraphicsDeviceProp;
+    private static PropertyInfo? gdPresentationParamsProp;
+    private static PropertyInfo? ppBackBufferWidthProp;
+    private static PropertyInfo? ppBackBufferHeightProp;
     private static PropertyInfo? activeMenuProp;
     private static PropertyInfo? playerProp;
     private static PropertyInfo? currentLocationProp;
@@ -137,9 +156,16 @@ public static class MobileTouchController
             if (resigning)
                 return;
 
-            // Zero-reflection fast path: check cheap native view-scale version / pinch-zoom atomics first,
-            // and only read Game1.options / Game1.gameMode via reflection when actually needed.
-            if ((frameTickCounter & 15) == 0)
+            // Zero-reflection fast path: check cheap native drawable generation & view-scale atomics first,
+            // and only read Game1.graphics / Game1.options via reflection when actually needed.
+            int drawableGen = NativeGetDrawableGeneration();
+            bool drawableChanged = (drawableGen != lastSyncedDrawableGen);
+            if (drawableChanged || startupTickCount == 1 || startupTickCount == 6 || (frameTickCounter & 15) == 0)
+            {
+                EnsureBackBufferMatchesDrawable(drawableGen);
+            }
+
+            if (drawableChanged || (frameTickCounter & 15) == 0)
             {
                 int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
                 bool enteredGameplay = (curMode == 3 && lastSeenGameMode != 3);
@@ -222,8 +248,33 @@ public static class MobileTouchController
             return;
 
         game1InstanceField = game1Type.GetField("game1", BindingFlags.Public | BindingFlags.Static);
+        graphicsField = game1Type.GetField("graphics", BindingFlags.Public | BindingFlags.Static);
         refreshWindowSettingsMethod = game1Type.GetMethod("refreshWindowSettings", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+        setWindowSizeMethod = game1Type.GetMethod("SetWindowSize", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
         optionsField = game1Type.GetField("options", BindingFlags.Public | BindingFlags.Static);
+        takingMapScreenshotField = game1Type.GetField("takingMapScreenshot", BindingFlags.Public | BindingFlags.Instance);
+
+        Type? gdmType = graphicsField?.FieldType;
+        if (gdmType != null)
+        {
+            gdmIsFullScreenProp = gdmType.GetProperty("IsFullScreen", BindingFlags.Public | BindingFlags.Instance);
+            gdmHardwareModeSwitchProp = gdmType.GetProperty("HardwareModeSwitch", BindingFlags.Public | BindingFlags.Instance);
+            gdmPrefWidthProp = gdmType.GetProperty("PreferredBackBufferWidth", BindingFlags.Public | BindingFlags.Instance);
+            gdmPrefHeightProp = gdmType.GetProperty("PreferredBackBufferHeight", BindingFlags.Public | BindingFlags.Instance);
+            gdmApplyChangesMethod = gdmType.GetMethod("ApplyChanges", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            gdmGraphicsDeviceProp = gdmType.GetProperty("GraphicsDevice", BindingFlags.Public | BindingFlags.Instance);
+            Type? gdType = gdmGraphicsDeviceProp?.PropertyType;
+            if (gdType != null)
+            {
+                gdPresentationParamsProp = gdType.GetProperty("PresentationParameters", BindingFlags.Public | BindingFlags.Instance);
+                Type? ppType = gdPresentationParamsProp?.PropertyType;
+                if (ppType != null)
+                {
+                    ppBackBufferWidthProp = ppType.GetProperty("BackBufferWidth", BindingFlags.Public | BindingFlags.Instance);
+                    ppBackBufferHeightProp = ppType.GetProperty("BackBufferHeight", BindingFlags.Public | BindingFlags.Instance);
+                }
+            }
+        }
         activeMenuProp = game1Type.GetProperty("activeClickableMenu", BindingFlags.Public | BindingFlags.Static);
         playerProp = game1Type.GetProperty("player", BindingFlags.Public | BindingFlags.Static);
         currentLocationProp = game1Type.GetProperty("currentLocation", BindingFlags.Public | BindingFlags.Static);
@@ -244,6 +295,8 @@ public static class MobileTouchController
             uiScaleProp = optsType.GetProperty("desiredUIScale", BindingFlags.Public | BindingFlags.Instance);
             spUiScaleField = optsType.GetField("singlePlayerDesiredUIScale", BindingFlags.Public | BindingFlags.Instance);
             uiScaleField = optsType.GetField("baseUIScale", BindingFlags.Public | BindingFlags.Instance);
+            windowedBorderlessField = optsType.GetField("windowedBorderlessFullscreen", BindingFlags.Public | BindingFlags.Instance);
+            fullscreenField = optsType.GetField("fullscreen", BindingFlags.Public | BindingFlags.Instance);
         }
 
         Type? kbType = svAsm.GetType("StardewValley.KeyboardDispatcher");
@@ -352,6 +405,73 @@ public static class MobileTouchController
             }
         }
         catch { }
+    }
+
+    private static void EnsureBackBufferMatchesDrawable(int drawableGen)
+    {
+        if (isSyncingBackBuffer)
+            return;
+        try
+        {
+            NativeGetDrawableSize(out int dw, out int dh);
+            if (dw < 320 || dh < 240)
+                return;
+
+            object? graphics = graphicsField?.GetValue(null);
+            object? g1 = game1InstanceField?.GetValue(null);
+            object? options = optionsField?.GetValue(null);
+            if (graphics == null || g1 == null || options == null)
+                return;
+
+            if (isSavingProp?.GetValue(null) is bool saving && saving)
+                return;
+            if (takingMapScreenshotField?.GetValue(g1) is bool takingShot && takingShot)
+                return;
+
+            object? gd = gdmGraphicsDeviceProp?.GetValue(graphics);
+            object? pp = gd != null ? gdPresentationParamsProp?.GetValue(gd) : null;
+            if (gd == null || pp == null)
+                return;
+
+            int prefW = gdmPrefWidthProp?.GetValue(graphics) is int pw ? pw : 0;
+            int prefH = gdmPrefHeightProp?.GetValue(graphics) is int ph ? ph : 0;
+            int bbW = ppBackBufferWidthProp?.GetValue(pp) is int bw ? bw : 0;
+            int bbH = ppBackBufferHeightProp?.GetValue(pp) is int bh ? bh : 0;
+            bool isFs = gdmIsFullScreenProp?.GetValue(graphics) is bool fs && fs;
+
+            lastSyncedDrawableGen = drawableGen;
+
+            if (prefW == dw && prefH == dh && bbW == dw && bbH == dh && isFs)
+                return;
+
+            isSyncingBackBuffer = true;
+            try
+            {
+                windowedBorderlessField?.SetValue(options, true);
+                fullscreenField?.SetValue(options, false);
+                gdmHardwareModeSwitchProp?.SetValue(graphics, false);
+                gdmIsFullScreenProp?.SetValue(graphics, true);
+                gdmPrefWidthProp?.SetValue(graphics, dw);
+                gdmPrefHeightProp?.SetValue(graphics, dh);
+                gdmApplyChangesMethod?.Invoke(graphics, null);
+
+                if (setWindowSizeMethod != null)
+                    setWindowSizeMethod.Invoke(g1, new object[] { dw, dh });
+                else
+                    refreshWindowSettingsMethod?.Invoke(g1, null);
+
+                lastAppliedViewVersion = -1;
+                Console.WriteLine($"[SVMono.Display] Synced BackBuffer/Viewport ({prefW}x{prefH}, bb={bbW}x{bbH}, fs={isFs}) -> {dw}x{dh}");
+            }
+            finally
+            {
+                isSyncingBackBuffer = false;
+            }
+        }
+        catch
+        {
+            isSyncingBackBuffer = false;
+        }
     }
 
     private static void ApplyViewScalePreset(object options, int preset, float customZoom, float customUi, int gameMode)

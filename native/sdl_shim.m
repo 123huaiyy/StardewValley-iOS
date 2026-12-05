@@ -4,6 +4,7 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <OpenGLES/ES3/gl.h>
+#import <objc/runtime.h>
 
 #include "sdl_shim.h"
 #include "gl_shim.h"
@@ -27,7 +28,13 @@ extern void sv_blog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static SDL_Window *g_main_window = NULL;
 static int g_drawable_w = 1280;
 static int g_drawable_h = 720;
-static int g_render_res_mode = 0; // 0=Performance HD (~760p), 1=Retina 2x, 2=Native 3x
+static _Atomic int g_drawable_gen = 1;
+static _Atomic int g_bounds_dirty = 0;
+static int g_orientation_observers_installed = 0;
+static int g_portrait_retry_frames = 0;
+static int g_portrait_retry_attempts = 0;
+static int g_touch_diag_budget = 3;
+static int g_render_res_mode = 0; // 0=Balanced HD 2x, 1=Power-Save ~760p, 2=Native 3x
 static CGFloat g_target_scale = 0.0;
 static _Atomic int g_live_fps = 0;
 static _Atomic int g_live_frame_ms = 0;
@@ -54,6 +61,7 @@ typedef struct {
     float cur_x;
     float cur_y;
     uint32_t down_ticks;
+    uint32_t last_ticks;
 } FingerSlot;
 
 #define MAX_FINGERS 4
@@ -150,8 +158,13 @@ void sv_input_push_key(int sdl_scancode, int sdl_keycode, int pressed) {
 }
 
 void sv_input_push_mouse_move(float norm_x, float norm_y) {
-    int px = (int)(norm_x * (float)g_drawable_w);
-    int py = (int)(norm_y * (float)g_drawable_h);
+    if (norm_x < 0.0f) norm_x = 0.0f;
+    if (norm_y < 0.0f) norm_y = 0.0f;
+    if (norm_x > 1.0f) norm_x = 1.0f;
+    if (norm_y > 1.0f) norm_y = 1.0f;
+
+    int px = (int)lroundf(norm_x * (float)g_drawable_w);
+    int py = (int)lroundf(norm_y * (float)g_drawable_h);
     if (px < 0) px = 0;
     if (py < 0) py = 0;
     if (px >= g_drawable_w) px = g_drawable_w - 1;
@@ -302,6 +315,10 @@ void sv_touch_get_drawable_size(int *out_w, int *out_h) {
     if (out_h) *out_h = g_drawable_h;
 }
 
+int sv_touch_get_drawable_generation(void) {
+    return atomic_load_explicit(&g_drawable_gen, memory_order_acquire);
+}
+
 int sv_touch_has_controller(void) { return g_has_controller; }
 int sv_touch_get_control_mode(void) { return g_control_mode; }
 void sv_touch_set_control_mode(int mode) { g_control_mode = mode; }
@@ -331,36 +348,235 @@ int sv_touch_get_view_scale_config(int *out_preset, float *out_custom_zoom, floa
     pthread_mutex_unlock(&g_input_lock);
     return 1;
 }
-static void bring_overlay_to_front_for_window(SDL_Window *window) {
+// Forward declarations for orientation & drawable sync helpers.
+static void sv_reset_touch_state(void);
+static void sv_sync_window_and_drawable(SDL_Window *window, int emit_resize_if_changed);
+static void sv_request_landscape_orientation(UIWindow *uiWin, int wait_ms);
+
+static UIWindow *sv_get_uikit_window(SDL_Window *window) {
     SDL_Window *w = window ? window : g_main_window;
-    if (!w) {
-        sv_overlay_bring_to_front(NULL);
-        return;
-    }
+    if (!w) return nil;
     SDL_SysWMinfo wm;
     SDL_VERSION(&wm.version);
-    if (SDL_GetWindowWMInfo(w, &wm) && wm.subsystem == SDL_SYSWM_UIKIT && wm.info.uikit.window) {
-        sv_overlay_bring_to_front((__bridge void *)wm.info.uikit.window);
+    if (SDL_GetWindowWMInfo(w, &wm) && wm.subsystem == SDL_SYSWM_UIKIT)
+        return wm.info.uikit.window;
+    return nil;
+}
+
+static void bring_overlay_to_front_for_window(SDL_Window *window) {
+    UIWindow *uiWin = sv_get_uikit_window(window);
+    sv_overlay_bring_to_front(uiWin ? (__bridge void *)uiWin : NULL);
+}
+
+// ---- Forced Landscape Orientation (iOS 16-27 & LiveContainer) ---------------
+
+static Class g_hooked_delegate_cls = Nil;
+static Class g_hooked_vc_cls = Nil;
+
+static UIInterfaceOrientationMask sv_app_supported_orientations_imp(
+    id self, SEL _cmd, UIApplication *application, UIWindow *window)
+{
+    (void)self; (void)_cmd; (void)application; (void)window;
+    return UIInterfaceOrientationMaskLandscape;
+}
+
+static UIInterfaceOrientation sv_vc_preferred_orientation_imp(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return UIInterfaceOrientationLandscapeRight;
+}
+
+static void sv_install_landscape_delegate_hook(void) {
+    if (!pthread_main_np()) return;
+    @autoreleasepool {
+        id<UIApplicationDelegate> delegate = [UIApplication sharedApplication].delegate;
+        if (!delegate) return;
+        Class cls = object_getClass(delegate);
+        if (!cls || cls == g_hooked_delegate_cls) return;
+        SEL sel = @selector(application:supportedInterfaceOrientationsForWindow:);
+        char types[32];
+        snprintf(types, sizeof(types), "%s@:@@", @encode(UIInterfaceOrientationMask));
+        class_replaceMethod(cls, sel, (IMP)sv_app_supported_orientations_imp, types);
+        g_hooked_delegate_cls = cls;
+        sv_blog("sv_orientation: installed Landscape-only delegate hook on %s", class_getName(cls));
+    }
+}
+
+static void sv_install_vc_orientation_hook(UIViewController *vc) {
+    if (!vc || !pthread_main_np()) return;
+    Class cls = object_getClass(vc);
+    if (!cls || cls == g_hooked_vc_cls) return;
+    SEL prefSel = @selector(preferredInterfaceOrientationForPresentation);
+    char types[32];
+    snprintf(types, sizeof(types), "%s@:", @encode(UIInterfaceOrientation));
+    class_replaceMethod(cls, prefSel, (IMP)sv_vc_preferred_orientation_imp, types);
+    g_hooked_vc_cls = cls;
+}
+
+static UIWindowScene *sv_ensure_window_scene(UIWindow *uiWin) {
+    if (uiWin && uiWin.windowScene)
+        return uiWin.windowScene;
+    UIWindowScene *best = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (!best || ws.activationState == UISceneActivationStateForegroundActive) {
+            best = ws;
+            if (ws.activationState == UISceneActivationStateForegroundActive)
+                break;
+        }
+    }
+    if (uiWin && !uiWin.windowScene && best) {
+        uiWin.windowScene = best;
+    }
+    return best;
+}
+
+static void sv_install_orientation_observers(void) {
+    if (g_orientation_observers_installed || !pthread_main_np())
+        return;
+    g_orientation_observers_installed = 1;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:UIDeviceOrientationDidChangeNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+        (void)note;
+        atomic_store_explicit(&g_bounds_dirty, 1, memory_order_release);
+    }];
+    [nc addObserverForName:UISceneDidActivateNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+        (void)note;
+        atomic_store_explicit(&g_bounds_dirty, 1, memory_order_release);
+    }];
+}
+
+static void sv_request_landscape_orientation(UIWindow *uiWin, int wait_ms) {
+    if (!pthread_main_np()) return;
+    @autoreleasepool {
+        sv_install_landscape_delegate_hook();
+        if (uiWin && uiWin.rootViewController) {
+            sv_install_vc_orientation_hook(uiWin.rootViewController);
+        }
+        UIWindowScene *scene = sv_ensure_window_scene(uiWin);
+        if (uiWin && uiWin.rootViewController) {
+            if (@available(iOS 16.0, *)) {
+                [uiWin.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+            }
+        }
+
+        BOOL sceneLandscape = (scene != nil) && UIInterfaceOrientationIsLandscape(scene.interfaceOrientation);
+        BOOL winLandscape = (uiWin != nil) && (uiWin.bounds.size.width > uiWin.bounds.size.height);
+        if (sceneLandscape && (!uiWin || winLandscape)) {
+            return;
+        }
+
+        if (@available(iOS 16.0, *)) {
+            if (scene) {
+                // When currently portrait (e.g. LiveContainer host scene or iOS Portrait Lock ON),
+                // requesting LandscapeRight immediately rotates out of portrait while
+                // supportedInterfaceOrientations still allows both LandscapeLeft and LandscapeRight.
+                UIInterfaceOrientationMask firstMask = (wait_ms > 0)
+                    ? UIInterfaceOrientationMaskLandscape
+                    : UIInterfaceOrientationMaskLandscapeRight;
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:firstMask];
+                [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError *error) {
+                    if (error) {
+                        sv_blog("sv_orientation: geometry update (mask=0x%lx) note: %s",
+                                (unsigned long)firstMask, error.localizedDescription.UTF8String);
+                    }
+                }];
+            }
+        }
+
+        if (wait_ms > 0 && uiWin) {
+            int elapsed = 0;
+            int escalated = 0;
+            while (elapsed < wait_ms) {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+                elapsed += 10;
+
+                if (scene) {
+                    id<UICoordinateSpace> cs = scene.coordinateSpace;
+                    CGRect sb = cs ? cs.bounds : CGRectZero;
+                    if (sb.size.width > 0 && sb.size.height > 0 && !CGRectEqualToRect(uiWin.frame, sb)) {
+                        uiWin.frame = sb;
+                        [uiWin layoutIfNeeded];
+                    }
+                }
+
+                BOOL nowSceneLand = (scene == nil) || UIInterfaceOrientationIsLandscape(scene.interfaceOrientation);
+                BOOL nowWinLand = (uiWin.bounds.size.width > uiWin.bounds.size.height);
+                if (nowSceneLand && nowWinLand) {
+                    break;
+                }
+
+                // If generic Landscape mask didn't break Portrait Orientation Lock within 80ms,
+                // escalate once to explicit LandscapeRight.
+                if (!escalated && elapsed >= 80 && scene) {
+                    escalated = 1;
+                    if (@available(iOS 16.0, *)) {
+                        if (uiWin.rootViewController) {
+                            [uiWin.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+                        }
+                        UIWindowSceneGeometryPreferencesIOS *prefsR =
+                            [[UIWindowSceneGeometryPreferencesIOS alloc]
+                                initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscapeRight];
+                        [scene requestGeometryUpdateWithPreferences:prefsR errorHandler:^(NSError *error) {
+                            if (error) {
+                                sv_blog("sv_orientation: LandscapeRight escalation note: %s",
+                                        error.localizedDescription.UTF8String);
+                            }
+                        }];
+                    }
+                }
+            }
+            sv_blog("sv_orientation: post-request win=%.0fx%.0f sceneOrient=%ld waited=%dms",
+                    (double)uiWin.bounds.size.width, (double)uiWin.bounds.size.height,
+                    scene ? (long)scene.interfaceOrientation : -1L, elapsed);
+        }
+    }
+}
+
+void sv_sdl_notify_window_bounds_changed(void) {
+    atomic_store_explicit(&g_bounds_dirty, 1, memory_order_release);
+}
+
+void sv_sdl_reset_touches(void) {
+    if (pthread_main_np()) {
+        sv_reset_touch_state();
     } else {
-        sv_overlay_bring_to_front(NULL);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            sv_reset_touch_state();
+        });
     }
 }
 
 void sv_sdl_notify_app_resign_active(int resigning) {
     if (resigning) {
         g_resigning_active = 1;
+        sv_sdl_reset_touches();
         // Drain any pending OpenGL ES work immediately on the main thread while GPU access is still allowed.
         if (pthread_main_np() && SDL_GL_GetCurrentContext() != NULL) {
             glFinish();
         }
     } else {
         g_resigning_active = 0;
+        atomic_store_explicit(&g_bounds_dirty, 1, memory_order_release);
         if (pthread_main_np()) {
             [UIApplication sharedApplication].idleTimerDisabled = YES;
+            UIWindow *uiWin = sv_get_uikit_window(g_main_window);
+            sv_request_landscape_orientation(uiWin, 0);
+            sv_sync_window_and_drawable(g_main_window, 1);
             bring_overlay_to_front_for_window(g_main_window);
         } else {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [UIApplication sharedApplication].idleTimerDisabled = YES;
+                UIWindow *uiWin = sv_get_uikit_window(g_main_window);
+                sv_request_landscape_orientation(uiWin, 0);
+                sv_sync_window_and_drawable(g_main_window, 1);
                 bring_overlay_to_front_for_window(g_main_window);
             });
         }
@@ -393,8 +609,8 @@ static int sv_load_render_res_mode(void) {
     return 0;
 }
 
-static CGFloat sv_compute_target_scale(void) {
-    UIScreen *scr = [UIScreen mainScreen];
+static CGFloat sv_compute_target_scale_for_screen(UIScreen *scr) {
+    if (!scr) scr = [UIScreen mainScreen];
     CGFloat nativeScale = scr.nativeScale > 0.0 ? scr.nativeScale : scr.scale;
     if (nativeScale <= 0.0) nativeScale = 2.0;
     CGRect pts = scr.bounds;
@@ -422,6 +638,10 @@ static CGFloat sv_compute_target_scale(void) {
     return fmin(2.0, nativeScale);
 }
 
+static CGFloat sv_compute_target_scale(void) {
+    return sv_compute_target_scale_for_screen([UIScreen mainScreen]);
+}
+
 static UIView *sv_find_eagl_view(UIView *root) {
     if (!root) return nil;
     if ([root.layer isKindOfClass:[CAEAGLLayer class]])
@@ -433,29 +653,160 @@ static UIView *sv_find_eagl_view(UIView *root) {
     return nil;
 }
 
-static void sv_apply_target_scale_to_window(SDL_Window *window) {
-    if (!window || g_target_scale <= 0.0) return;
-    SDL_SysWMinfo wm;
-    SDL_VERSION(&wm.version);
-    if (!SDL_GetWindowWMInfo(window, &wm) || wm.subsystem != SDL_SYSWM_UIKIT || !wm.info.uikit.window)
-        return;
+static void sv_push_synthetic_window_resize(SDL_Window *window, int w, int h) {
+    if (!window || w <= 0 || h <= 0) return;
+    uint32_t winId = SDL_GetWindowID(window);
+    uint32_t now = SDL_GetTicks();
 
-    UIView *glView = sv_find_eagl_view(wm.info.uikit.window.rootViewController.view);
-    if (!glView)
-        glView = sv_find_eagl_view(wm.info.uikit.window);
-    if (!glView)
-        return;
+    SDL_Event ev1;
+    memset(&ev1, 0, sizeof(ev1));
+    ev1.type = SDL_WINDOWEVENT;
+    ev1.window.timestamp = now;
+    ev1.window.windowID = winId;
+    ev1.window.event = SDL_WINDOWEVENT_SIZE_CHANGED;
+    ev1.window.data1 = w;
+    ev1.window.data2 = h;
 
-    if (fabs(glView.contentScaleFactor - g_target_scale) > 0.01) {
-        glView.contentScaleFactor = g_target_scale;
-        glView.layer.contentsScale = g_target_scale;
-        glView.layer.magnificationFilter = kCAFilterLinear;
-        SEL updSel = NSSelectorFromString(@"updateFrame");
-        if ([glView respondsToSelector:updSel]) {
+    SDL_Event ev2 = ev1;
+    ev2.window.event = SDL_WINDOWEVENT_RESIZED;
+
+    pthread_mutex_lock(&g_input_lock);
+    synth_push_locked(&ev1);
+    synth_push_locked(&ev2);
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+static void sv_sync_window_and_drawable(SDL_Window *window, int emit_resize_if_changed) {
+    SDL_Window *win = window ? window : g_main_window;
+    if (!win) return;
+    atomic_store_explicit(&g_bounds_dirty, 0, memory_order_release);
+
+    @autoreleasepool {
+        SDL_SysWMinfo wm;
+        SDL_VERSION(&wm.version);
+        int hasWm = (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_UIKIT);
+        UIWindow *uiWin = hasWm ? wm.info.uikit.window : nil;
+        UIWindowScene *scene = uiWin ? sv_ensure_window_scene(uiWin) : nil;
+
+        if (uiWin && scene) {
+            id<UICoordinateSpace> cs = scene.coordinateSpace;
+            CGRect sb = cs ? cs.bounds : CGRectZero;
+            if (sb.size.width > 0.0 && sb.size.height > 0.0 &&
+                (fabs(uiWin.frame.size.width - sb.size.width) > 0.5 ||
+                 fabs(uiWin.frame.size.height - sb.size.height) > 0.5 ||
+                 fabs(uiWin.frame.origin.x - sb.origin.x) > 0.5 ||
+                 fabs(uiWin.frame.origin.y - sb.origin.y) > 0.5)) {
+                uiWin.frame = sb;
+                [uiWin layoutIfNeeded];
+            }
+        }
+
+        CGFloat desiredScale = sv_compute_target_scale_for_screen(uiWin ? uiWin.screen : [UIScreen mainScreen]);
+        if (desiredScale > 0.0) {
+            g_target_scale = desiredScale;
+        }
+
+        UIView *glView = nil;
+        if (uiWin) {
+            glView = sv_find_eagl_view(uiWin.rootViewController.view);
+            if (!glView)
+                glView = sv_find_eagl_view(uiWin);
+        }
+
+        int dw = 0, dh = 0;
+        if (glView && uiWin) {
+            CGRect targetFrame = glView.superview ? glView.superview.bounds : uiWin.bounds;
+            BOOL frameChanged = NO;
+            if (targetFrame.size.width > 0.0 && targetFrame.size.height > 0.0 &&
+                (fabs(glView.frame.size.width - targetFrame.size.width) > 0.5 ||
+                 fabs(glView.frame.size.height - targetFrame.size.height) > 0.5 ||
+                 fabs(glView.frame.origin.x - targetFrame.origin.x) > 0.5 ||
+                 fabs(glView.frame.origin.y - targetFrame.origin.y) > 0.5)) {
+                glView.frame = targetFrame;
+                [glView setNeedsLayout];
+                [glView layoutIfNeeded];
+                frameChanged = YES;
+            }
+
+            BOOL scaleChanged = NO;
+            if (g_target_scale > 0.0 &&
+                (fabs(glView.contentScaleFactor - g_target_scale) > 0.01 ||
+                 fabs(glView.layer.contentsScale - g_target_scale) > 0.01)) {
+                glView.contentScaleFactor = g_target_scale;
+                glView.layer.contentsScale = g_target_scale;
+                glView.layer.magnificationFilter = kCAFilterLinear;
+                scaleChanged = YES;
+            }
+
+            SDL_GL_GetDrawableSize(win, &dw, &dh);
+            int expW = (int)llround(glView.bounds.size.width * glView.contentScaleFactor);
+            int expH = (int)llround(glView.bounds.size.height * glView.contentScaleFactor);
+            if (!g_resigning_active && SDL_GL_GetCurrentContext() != NULL &&
+                (frameChanged || scaleChanged ||
+                 (expW > 0 && expH > 0 && (abs(dw - expW) > 2 || abs(dh - expH) > 2)))) {
+                SEL updSel = NSSelectorFromString(@"updateFrame");
+                if ([glView respondsToSelector:updSel]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-            [glView performSelector:updSel];
+                    [glView performSelector:updSel];
 #pragma clang diagnostic pop
+                }
+                sv_gl_invalidate_state_cache();
+                SDL_GL_GetDrawableSize(win, &dw, &dh);
+                SDL_VERSION(&wm.version);
+                hasWm = (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_UIKIT);
+            }
+            // IMPORTANT: Once SDL_uikitopenglview exists, ALWAYS trust its real EAGL backing
+            // dimensions (NEVER swap dw/dh!). Lying about portrait vs landscape causes MonoGame
+            // to render a landscape viewport into a portrait renderbuffer (left half-screen clip)
+            // and shifts touch coordinates off-axis.
+        } else {
+            // Before SDL_GL_CreateContext creates the EAGL renderbuffer, use the real UIWindow
+            // bounds if already landscape, else landscape screen dimensions so GraphicsAdapter
+            // seeds landscape display modes from frame 0.
+            CGRect pts = (uiWin && uiWin.bounds.size.width > 0.0 && uiWin.bounds.size.height > 0.0)
+                ? uiWin.bounds
+                : [UIScreen mainScreen].bounds;
+            CGFloat sc = g_target_scale > 0.0 ? g_target_scale : [UIScreen mainScreen].nativeScale;
+            dw = (int)llround(fmax(pts.size.width, pts.size.height) * sc);
+            dh = (int)llround(fmin(pts.size.width, pts.size.height) * sc);
+        }
+
+        if (hasWm && wm.info.uikit.framebuffer != 0) {
+            sv_gl_set_default_fbo(wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer);
+        }
+
+        if (dw > 0 && dh > 0) {
+            int changed = (dw != g_drawable_w || dh != g_drawable_h);
+            int old_w = g_drawable_w;
+            int old_h = g_drawable_h;
+            g_drawable_w = dw;
+            g_drawable_h = dh;
+            sv_gl_set_drawable_size(dw, dh);
+            if (g_mouse_x >= dw) g_mouse_x = dw - 1;
+            if (g_mouse_y >= dh) g_mouse_y = dh - 1;
+            if (g_mouse_x < 0) g_mouse_x = 0;
+            if (g_mouse_y < 0) g_mouse_y = 0;
+
+            if (changed) {
+                atomic_fetch_add_explicit(&g_drawable_gen, 1, memory_order_release);
+                g_touch_diag_budget = 3;
+                sv_reset_touch_state();
+                if (uiWin) {
+                    sv_overlay_bring_to_front((__bridge void *)uiWin);
+                }
+                sv_blog("sv_sync_drawable: %dx%d -> %dx%d (win=%.0fx%.0f, gl=%.0fx%.0f, scale=%.2fx, orient=%ld)",
+                        old_w, old_h, dw, dh,
+                        uiWin ? (double)uiWin.bounds.size.width : 0.0,
+                        uiWin ? (double)uiWin.bounds.size.height : 0.0,
+                        glView ? (double)glView.bounds.size.width : 0.0,
+                        glView ? (double)glView.bounds.size.height : 0.0,
+                        glView ? (double)glView.contentScaleFactor : (double)g_target_scale,
+                        scene ? (long)scene.interfaceOrientation : -1L);
+                if (emit_resize_if_changed) {
+                    sv_push_synthetic_window_resize(win, dw, dh);
+                }
+            }
         }
     }
 }
@@ -484,6 +835,9 @@ void sv_sdl_wait_until_active(void) {
         }
         sv_blog("resuming GL/game loop after returning to foreground");
         [UIApplication sharedApplication].idleTimerDisabled = YES;
+        UIWindow *uiWin = sv_get_uikit_window(g_main_window);
+        sv_request_landscape_orientation(uiWin, 0);
+        sv_sync_window_and_drawable(g_main_window, 1);
         bring_overlay_to_front_for_window(g_main_window);
     } else {
         while (g_resigning_active) {
@@ -494,11 +848,37 @@ void sv_sdl_wait_until_active(void) {
 
 // ---- Finger Gesture -> Mouse / Pinch / Tap Translation ----------------------
 
+static void sv_reset_touch_state(void) {
+    memset(g_fingers, 0, sizeof(g_fingers));
+    g_pinch_active = 0;
+    g_two_finger_tap_candidate = 0;
+    if (g_mouse_buttons & SDL_BUTTON_LMASK) {
+        sv_input_push_mouse_button(SDL_BUTTON_LEFT, 0, 1, 0, 0);
+    }
+    if (g_mouse_buttons & SDL_BUTTON_RMASK) {
+        sv_input_push_mouse_button(SDL_BUTTON_RIGHT, 0, 1, 0, 0);
+    }
+}
+
 static int count_active_fingers(void) {
     int n = 0;
     for (int i = 0; i < MAX_FINGERS; i++)
         if (g_fingers[i].active) n++;
     return n;
+}
+
+static void prune_stale_fingers(uint32_t now_ticks) {
+    int pruned = 0;
+    for (int i = 0; i < MAX_FINGERS; i++) {
+        if (g_fingers[i].active && (uint32_t)(now_ticks - g_fingers[i].last_ticks) > 4000u) {
+            g_fingers[i].active = 0;
+            pruned = 1;
+        }
+    }
+    if (pruned && count_active_fingers() < 2) {
+        g_pinch_active = 0;
+        g_two_finger_tap_candidate = 0;
+    }
 }
 
 static int find_finger(SDL_FingerID id) {
@@ -531,7 +911,9 @@ static float two_finger_dist(void) {
 }
 
 static void handle_finger_event(const SDL_Event *ev) {
+    uint32_t now = SDL_GetTicks();
     if (ev->type == SDL_FINGERDOWN) {
+        prune_stale_fingers(now);
         int slot = find_finger(ev->tfinger.fingerId);
         if (slot < 0) slot = alloc_finger(ev->tfinger.fingerId);
         if (slot < 0) return;
@@ -540,7 +922,8 @@ static void handle_finger_event(const SDL_Event *ev) {
         g_fingers[slot].start_y = ev->tfinger.y;
         g_fingers[slot].cur_x = ev->tfinger.x;
         g_fingers[slot].cur_y = ev->tfinger.y;
-        g_fingers[slot].down_ticks = SDL_GetTicks();
+        g_fingers[slot].down_ticks = now;
+        g_fingers[slot].last_ticks = now;
 
         int active = count_active_fingers();
         if (active == 1) {
@@ -548,6 +931,20 @@ static void handle_finger_event(const SDL_Event *ev) {
             g_two_finger_tap_candidate = 0;
             // Direct single-finger mouse down for universal UI / menu / toolbar interaction.
             sv_input_push_mouse_button(SDL_BUTTON_LEFT, 1, 0, ev->tfinger.x, ev->tfinger.y);
+            if (g_touch_diag_budget > 0) {
+                g_touch_diag_budget--;
+                UIWindow *uiWin = sv_get_uikit_window(g_main_window);
+                UIView *glView = uiWin ? (sv_find_eagl_view(uiWin.rootViewController.view) ?: sv_find_eagl_view(uiWin)) : nil;
+                UIWindowScene *scene = uiWin ? uiWin.windowScene : nil;
+                sv_blog("sv_touch: norm=(%.3f,%.3f) -> mouse=(%d,%d) drawable=%dx%d win=%.0fx%.0f gl=%.0fx%.0f scale=%.2f orient=%ld",
+                        ev->tfinger.x, ev->tfinger.y, g_mouse_x, g_mouse_y, g_drawable_w, g_drawable_h,
+                        uiWin ? (double)uiWin.bounds.size.width : 0.0,
+                        uiWin ? (double)uiWin.bounds.size.height : 0.0,
+                        glView ? (double)glView.bounds.size.width : 0.0,
+                        glView ? (double)glView.bounds.size.height : 0.0,
+                        glView ? (double)glView.contentScaleFactor : (double)g_target_scale,
+                        scene ? (long)scene.interfaceOrientation : -1L);
+            }
         } else if (active == 2) {
             // Release left button so two-finger pinch or two-finger right-click doesn't drag.
             if (g_mouse_buttons & SDL_BUTTON_LMASK)
@@ -555,13 +952,14 @@ static void handle_finger_event(const SDL_Event *ev) {
             g_pinch_active = 1;
             g_pinch_last_dist = two_finger_dist();
             g_two_finger_tap_candidate = 1;
-            g_two_finger_start_ticks = SDL_GetTicks();
+            g_two_finger_start_ticks = now;
         }
     } else if (ev->type == SDL_FINGERMOTION) {
         int slot = find_finger(ev->tfinger.fingerId);
         if (slot < 0) return;
         g_fingers[slot].cur_x = ev->tfinger.x;
         g_fingers[slot].cur_y = ev->tfinger.y;
+        g_fingers[slot].last_ticks = now;
 
         int active = count_active_fingers();
         if (active == 1 && !g_pinch_active) {
@@ -582,12 +980,12 @@ static void handle_finger_event(const SDL_Event *ev) {
         float sy = g_fingers[slot].start_y;
         float cx = ev->tfinger.x;
         float cy = ev->tfinger.y;
-        uint32_t dt = SDL_GetTicks() - g_fingers[slot].down_ticks;
+        uint32_t dt = now - g_fingers[slot].down_ticks;
         g_fingers[slot].active = 0;
 
         int remaining = count_active_fingers();
         if (g_two_finger_tap_candidate && remaining == 1) {
-            uint32_t two_dt = SDL_GetTicks() - g_two_finger_start_ticks;
+            uint32_t two_dt = now - g_two_finger_start_ticks;
             if (two_dt < 260) {
                 // Two-finger quick tap -> Right-click at midpoint!
                 int other = -1;
@@ -622,6 +1020,8 @@ static int sv_SDL_Init(Uint32 flags) {
     // Seed target render pixel dimensions immediately so GraphicsAdapter sees true landscape size before CreateWindow.
     @autoreleasepool {
         [UIApplication sharedApplication].idleTimerDisabled = YES;
+        sv_install_landscape_delegate_hook();
+        sv_install_orientation_observers();
         g_render_res_mode = sv_load_render_res_mode();
         g_target_scale = sv_compute_target_scale();
         CGRect pts = [UIScreen mainScreen].bounds;
@@ -670,49 +1070,9 @@ static int sv_SDL_GL_SetAttribute(SDL_GLattr attr, int value) {
     }
 }
 
-static void refresh_drawable_size(SDL_Window *window) {
-    if (!window) return;
-    int dw = 0, dh = 0;
-    SDL_GL_GetDrawableSize(window, &dw, &dh);
-    if (dw <= 0 || dh <= 0)
-        SDL_GetWindowSize(window, &dw, &dh);
-
-    // Before SDL_GL_CreateContext creates the HighDPI EAGL renderbuffer, SDL_GL_GetDrawableSize
-    // returns UIKit logical points (e.g. 956x440) instead of our scaled target pixels.
-    // Keep target pixel dimensions until a real GL context exists so MonoGame ClientBounds
-    // matches the backbuffer 1:1 from frame 0.
-    if (SDL_GL_GetCurrentContext() == NULL) {
-        @autoreleasepool {
-            CGRect pts = [UIScreen mainScreen].bounds;
-            CGFloat sc = g_target_scale > 0.0 ? g_target_scale : [UIScreen mainScreen].nativeScale;
-            int sw = (int)llround(fmax(pts.size.width, pts.size.height) * sc);
-            int sh = (int)llround(fmin(pts.size.width, pts.size.height) * sc);
-            if (sw > dw || sh > dh) {
-                dw = sw;
-                dh = sh;
-            }
-        }
-    }
-
-    if (dw > 0 && dh > 0) {
-        // Ensure landscape width >= height if iOS briefly reports portrait dimensions during boot.
-        if (dh > dw) {
-            int t = dw; dw = dh; dh = t;
-        }
-        g_drawable_w = dw;
-        g_drawable_h = dh;
-        sv_gl_set_drawable_size(dw, dh);
-    }
-    // Keep default FBO synchronized if SDL_uikitopenglview recreated its framebuffer on rotation/resize.
-    SDL_SysWMinfo wm;
-    SDL_VERSION(&wm.version);
-    if (SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_UIKIT && wm.info.uikit.framebuffer != 0) {
-        sv_gl_set_default_fbo(wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer);
-    }
-}
-
 static SDL_Window *sv_SDL_CreateWindow(const char *title, int x, int y, int w, int h, Uint32 flags) {
     (void)x; (void)y; (void)w; (void)h; (void)flags;
+    sv_install_landscape_delegate_hook();
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -723,41 +1083,59 @@ static SDL_Window *sv_SDL_CreateWindow(const char *title, int x, int y, int w, i
     Uint32 ios_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
     SDL_Window *win = SDL_CreateWindow(title ? title : "Stardew Valley", 0, 0, 0, 0, ios_flags);
     g_main_window = win;
-    refresh_drawable_size(win);
-    sv_blog("sv_SDL_CreateWindow -> %p (drawable=%dx%d)", (void *)win, g_drawable_w, g_drawable_h);
 
     if (win) {
-        SDL_SysWMinfo wm;
-        SDL_VERSION(&wm.version);
-        if (SDL_GetWindowWMInfo(win, &wm) && wm.subsystem == SDL_SYSWM_UIKIT) {
-            UIWindow *uiWin = wm.info.uikit.window;
+        UIWindow *uiWin = sv_get_uikit_window(win);
+        if (uiWin) {
+            // Proactively rotate the active UIWindowScene to Landscape BEFORE GL context creation
+            // so even LiveContainer launches (which start in Portrait) get a full Landscape window.
+            sv_request_landscape_orientation(uiWin, 260);
             sv_overlay_attach_to_window((__bridge void *)uiWin);
         }
+        sv_sync_window_and_drawable(win, 0);
+        sv_blog("sv_SDL_CreateWindow -> %p (drawable=%dx%d, win=%.0fx%.0f)",
+                (void *)win, g_drawable_w, g_drawable_h,
+                uiWin ? (double)uiWin.bounds.size.width : 0.0,
+                uiWin ? (double)uiWin.bounds.size.height : 0.0);
     }
     return win;
 }
 
 static SDL_GLContext sv_SDL_GL_CreateContext(SDL_Window *window) {
+    if (window) {
+        UIWindow *preWin = sv_get_uikit_window(window);
+        if (preWin && preWin.bounds.size.height > preWin.bounds.size.width) {
+            sv_request_landscape_orientation(preWin, 180);
+        }
+    }
     SDL_GLContext ctx = SDL_GL_CreateContext(window);
     if (ctx && window) {
-        sv_apply_target_scale_to_window(window);
+        g_portrait_retry_frames = 0;
+        g_portrait_retry_attempts = 0;
+        sv_sync_window_and_drawable(window, 0);
+
         SDL_SysWMinfo wm;
         SDL_VERSION(&wm.version);
         if (SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_UIKIT) {
             sv_gl_set_default_fbo(wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer);
-            refresh_drawable_size(window);
             // CRITICAL: SDL_GL_CreateContext attaches SDL_uikitopenglview as rootViewController.view
             // on TOP of existing UIWindow subviews. Re-attach / raise the SwiftUI HUD overlay NOW
             // so virtual controls & floating gear stay visually and interactively above the GL view!
-            if (wm.info.uikit.window) {
-                sv_overlay_attach_to_window((__bridge void *)wm.info.uikit.window);
-                sv_overlay_bring_to_front((__bridge void *)wm.info.uikit.window);
+            UIWindow *uiWin = wm.info.uikit.window;
+            UIView *glView = uiWin ? (sv_find_eagl_view(uiWin.rootViewController.view) ?: sv_find_eagl_view(uiWin)) : nil;
+            if (uiWin) {
+                sv_overlay_attach_to_window((__bridge void *)uiWin);
+                sv_overlay_bring_to_front((__bridge void *)uiWin);
             }
-            sv_blog("sv_SDL_GL_CreateContext -> %p (default_fbo=%u, resolve_fbo=%u, drawable=%dx%d, scale=%.2fx)",
+            sv_blog("sv_SDL_GL_CreateContext -> %p (default_fbo=%u, resolve_fbo=%u, drawable=%dx%d, win=%.0fx%.0f, gl=%.0fx%.0f, scale=%.2fx)",
                     (void *)ctx, wm.info.uikit.framebuffer, wm.info.uikit.resolveFramebuffer,
-                    g_drawable_w, g_drawable_h, (double)g_target_scale);
+                    g_drawable_w, g_drawable_h,
+                    uiWin ? (double)uiWin.bounds.size.width : 0.0,
+                    uiWin ? (double)uiWin.bounds.size.height : 0.0,
+                    glView ? (double)glView.bounds.size.width : 0.0,
+                    glView ? (double)glView.bounds.size.height : 0.0,
+                    glView ? (double)glView.contentScaleFactor : (double)g_target_scale);
         } else {
-            refresh_drawable_size(window);
             sv_blog("sv_SDL_GL_CreateContext -> %p (WMInfo unavailable, drawable=%dx%d)", (void *)ctx, g_drawable_w, g_drawable_h);
         }
     }
@@ -772,6 +1150,20 @@ static void sv_SDL_GL_SwapWindow(SDL_Window *window) {
     SDL_GL_SwapWindow(window);
     // Keep GL state-dedup shadows synchronized after SDL2's internal EAGL presentRenderbuffer.
     sv_gl_invalidate_state_cache();
+
+    // Fast 1-instruction atomic check: re-sync EAGL view & drawable size on rotation / resize.
+    if (atomic_load_explicit(&g_bounds_dirty, memory_order_acquire)) {
+        sv_sync_window_and_drawable(window ? window : g_main_window, 1);
+    } else if (g_drawable_h > g_drawable_w && g_portrait_retry_attempts < 15) {
+        // Deferred startup recovery if LiveContainer/iOS scene became active after CreateWindow.
+        if (++g_portrait_retry_frames >= 20) {
+            g_portrait_retry_frames = 0;
+            g_portrait_retry_attempts++;
+            UIWindow *uiWin = sv_get_uikit_window(window ? window : g_main_window);
+            sv_request_landscape_orientation(uiWin, 0);
+            sv_sync_window_and_drawable(window ? window : g_main_window, 1);
+        }
+    }
 
     // Lightweight rolling 1-second FPS & average frame-time tracker (zero alloc, zero locks).
     struct timespec ts;
@@ -799,9 +1191,34 @@ static void *sv_SDL_GL_GetProcAddress(const char *proc) {
 }
 
 static void sv_SDL_GetWindowSize(SDL_Window *window, int *w, int *h) {
-    refresh_drawable_size(window);
+    sv_sync_window_and_drawable(window, 0);
     if (w) *w = g_drawable_w;
     if (h) *h = g_drawable_h;
+}
+
+static void sv_SDL_GetWindowPosition(SDL_Window *window, int *x, int *y) {
+    (void)window;
+    // Always report (0, 0) so MonoGame's Mouse.PlatformGetState (globalMouse - ClientBounds.X/Y)
+    // NEVER subtracts a non-zero offset from touch coordinates.
+    if (x) *x = 0;
+    if (y) *y = 0;
+}
+
+static int sv_SDL_GetWindowBordersSize(SDL_Window *window, int *top, int *left, int *bottom, int *right) {
+    (void)window;
+    if (top) *top = 0;
+    if (left) *left = 0;
+    if (bottom) *bottom = 0;
+    if (right) *right = 0;
+    return 0;
+}
+
+static Uint32 sv_SDL_GetWindowFlags(SDL_Window *window) {
+    Uint32 f = SDL_GetWindowFlags(window);
+    if (window && window == g_main_window && !g_resigning_active) {
+        f |= (SDL_WINDOW_SHOWN | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS);
+    }
+    return f;
 }
 
 static void sv_SDL_SetWindowSize(SDL_Window *window, int w, int h) {
@@ -896,6 +1313,11 @@ static int sv_SDL_PollEvent(SDL_Event *event) {
     if (!event)
         return SDL_PollEvent(NULL);
 
+    // 0. If UIKit notified a rotation / scene bounds change, sync drawable BEFORE handling touches!
+    if (atomic_load_explicit(&g_bounds_dirty, memory_order_acquire)) {
+        sv_sync_window_and_drawable(g_main_window, 1);
+    }
+
     // 1. Drain synthetic events from SwiftUI HUD / touch translation first.
     if (synth_pop(event))
         return 1;
@@ -915,7 +1337,13 @@ static int sv_SDL_PollEvent(SDL_Event *event) {
                 if (event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
                     event->window.event == SDL_WINDOWEVENT_RESIZED ||
                     event->window.event == SDL_WINDOWEVENT_SHOWN) {
-                    refresh_drawable_size(g_main_window);
+                    if (event->window.event == SDL_WINDOWEVENT_SHOWN) {
+                        UIWindow *uiWin = sv_get_uikit_window(g_main_window);
+                        if (uiWin && uiWin.bounds.size.height > uiWin.bounds.size.width) {
+                            sv_request_landscape_orientation(uiWin, 0);
+                        }
+                    }
+                    sv_sync_window_and_drawable(g_main_window, 0);
                     bring_overlay_to_front_for_window(g_main_window);
                     if (event->window.event != SDL_WINDOWEVENT_SHOWN) {
                         event->window.data1 = g_drawable_w;
@@ -979,6 +1407,9 @@ static const SdlShimEntry g_sdl_shims[] = {
     { "SDL_GetDisplayMode", (void *)sv_SDL_GetDisplayMode },
     { "SDL_GetGlobalMouseState", (void *)sv_SDL_GetGlobalMouseState },
     { "SDL_GetMouseState", (void *)sv_SDL_GetMouseState },
+    { "SDL_GetWindowBordersSize", (void *)sv_SDL_GetWindowBordersSize },
+    { "SDL_GetWindowFlags", (void *)sv_SDL_GetWindowFlags },
+    { "SDL_GetWindowPosition", (void *)sv_SDL_GetWindowPosition },
     { "SDL_GetWindowSize", (void *)sv_SDL_GetWindowSize },
     { "SDL_Init", (void *)sv_SDL_Init },
     { "SDL_PollEvent", (void *)sv_SDL_PollEvent },
