@@ -13,8 +13,11 @@ void sv_gl_set_default_fbo(uint32_t fbo, uint32_t resolve_fbo);
 void sv_gl_set_drawable_size(int width, int height);
 
 // Signal when Title Screen startup is complete (switches ETC2 from UI-protective to full post-title mode),
+// configure texture quality tier (0=HD 1x default, 1=Ultra Lossless, 2=Memory Saver),
 // configure persistent on-disk ETC2 pre-cache directory, and query live VRAM telemetry.
 void sv_gl_set_startup_complete(int complete);
+void sv_gl_set_texture_quality_mode(int mode);
+int sv_gl_get_texture_quality_mode(void);
 void sv_gl_set_etc2_cache_dir(const char *dir_path);
 void sv_gl_clear_etc2_cache(void);
 void sv_gl_get_vram_stats_mb(int *out_compressed_mb, int *out_uncompressed_mb);
@@ -33,6 +36,15 @@ void sv_rgba8_to_rgba4444_dither(const uint8_t *src, int width, int height, int 
 
 // Check whether any pixel in an RGBA8/BGRA8 buffer has alpha < 255 (1 = has transparency, 0 = fully opaque).
 int sv_rgba8_has_alpha(const uint8_t *src, int width, int height, int row_stride_px);
+
+// Detect monochrome/white-on-transparent glyph atlases (Chinese_0..3, SpriteFont1.zh-CN, SmallFont, mod fonts)
+// so text textures always remain 100% lossless RGBA8 with zero downsampling or ETC2 block artifacts.
+int sv_rgba8_is_font_atlas(const uint8_t *src, int width, int height, int row_stride_px, int is_bgra);
+
+// Pure texture-quality policy helpers (unit-tested directly by test_gl_shim.c).
+uint8_t sv_gl_choose_downsample_scale_for_mode(int quality_mode, int width, int height, int avail_mb, int max_tex_size);
+int sv_gl_should_compress_etc2_for_mode(int quality_mode, int startup_complete, int is_font,
+                                        int width, int height, int avail_mb, int live_raw_mb, int max_tex_size);
 
 // Encode 32-bit RGBA8/BGRA8 pixels into OpenGL ES 3.0 core hardware ETC2 compressed blocks:
 //   with_alpha == 0 -> GL_COMPRESSED_RGB8_ETC2      (4 bpp = 87.5% VRAM savings, 8 bytes / 4x4 block)

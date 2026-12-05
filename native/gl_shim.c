@@ -249,6 +249,148 @@ int sv_rgba8_has_alpha(const uint8_t *src, int width, int height, int row_stride
     return 0;
 }
 
+int sv_rgba8_is_font_atlas(const uint8_t *src, int width, int height, int row_stride_px, int is_bgra) {
+    if (!src || width < 128 || height < 128 || width > 2048 || height > 2048)
+        return 0;
+    int stride = (row_stride_px > 0) ? row_stride_px : width;
+    int step = (width >= 1024 || height >= 1024) ? 4 : 2;
+    int r_off = is_bgra ? 2 : 0;
+    int b_off = is_bgra ? 0 : 2;
+    uint32_t total = 0;
+    uint32_t transparent_cnt = 0;
+    uint32_t visible_cnt = 0;
+    uint32_t mono_cnt = 0;
+
+    for (int y = 0; y < height; y += step) {
+        const uint8_t *row = src + ((size_t)y * (size_t)stride) * 4u;
+        for (int x = 0; x < width; x += step) {
+            const uint8_t *p = row + (size_t)x * 4u;
+            uint8_t a = p[3];
+            total++;
+            if (a == 0) {
+                transparent_cnt++;
+                continue;
+            }
+            if (a >= 16) {
+                uint8_t r = p[r_off], g = p[1], b = p[b_off];
+                int mn = r < g ? r : g; if (b < mn) mn = b;
+                int mx = r > g ? r : g; if (b > mx) mx = b;
+                visible_cnt++;
+                if (mx - mn <= 10)
+                    mono_cnt++;
+            }
+        }
+    }
+    if (total == 0 || transparent_cnt * 10u < total)
+        return 0;
+    if (visible_cnt < 16u)
+        return 0;
+    return (mono_cnt * 100u >= visible_cnt * 97u) ? 1 : 0;
+}
+
+uint8_t sv_gl_choose_downsample_scale_for_mode(int quality_mode, int width, int height, int avail_mb, int max_tex_size) {
+    if (width <= 0 || height <= 0)
+        return 1;
+    // Hardware safety guard: never exceed OpenGL ES GL_MAX_TEXTURE_SIZE (prevents GL_INVALID_VALUE black textures).
+    if (max_tex_size > 0 && (width > max_tex_size || height > max_tex_size)) {
+        if ((width / 2) <= max_tex_size && (height / 2) <= max_tex_size)
+            return 2;
+        return 4;
+    }
+    // Never downsample pixel-art tilesheets (<= 512 wide), vanilla fonts, or LooseSprites/Cursors (704x2256).
+    if (width < 960 || height < 960)
+        return 1;
+
+    uint64_t rgba8_bytes = (uint64_t)width * (uint64_t)height * 4ULL;
+
+    if (quality_mode == 1) {
+        // Mode 1: Ultra Lossless / Full 1x HD — only 2x-downscale giant >= 32 MB sheets under true OOM emergency.
+        if (avail_mb > 0 && avail_mb < 1000 && rgba8_bytes >= (32ULL * 1024ULL * 1024ULL))
+            return 2;
+        return 1;
+    }
+
+    if (quality_mode == 2) {
+        // Mode 2: Memory Saver (for 500+ mod packs or 4-6 GB RAM devices).
+        if (width >= 1200 && height >= 1200 && rgba8_bytes >= (12ULL * 1024ULL * 1024ULL))
+            return 4;
+        if (rgba8_bytes >= (5632ULL * 1024ULL) && avail_mb > 0 && avail_mb < 2400)
+            return 4;
+        if (rgba8_bytes >= (3584ULL * 1024ULL))
+            return 2;
+        return 1;
+    }
+
+    // Mode 0 (Default): HD 1x — preserve full native resolution on all HD portraits & character sprite sheets
+    // whenever free RAM is comfortable (>= 2.0 GB free), gracefully stepping down ONLY under real memory pressure!
+    if (avail_mb > 0 && avail_mb < 1200) {
+        if (width >= 1200 && height >= 1200 && rgba8_bytes >= (48ULL * 1024ULL * 1024ULL))
+            return 4;
+        if (rgba8_bytes >= (8ULL * 1024ULL * 1024ULL))
+            return 2;
+        return 1;
+    }
+    if (avail_mb > 0 && avail_mb < 2000) {
+        if (rgba8_bytes >= (24ULL * 1024ULL * 1024ULL))
+            return 2;
+        return 1;
+    }
+    return 1;
+}
+
+int sv_gl_should_compress_etc2_for_mode(int quality_mode, int startup_complete, int is_font,
+                                        int width, int height, int avail_mb, int live_raw_mb, int max_tex_size) {
+    if (width <= 0 || height <= 0)
+        return 0;
+    // Oversized textures must go through the ETC2/downscale pipeline so they fit hardware GL_MAX_TEXTURE_SIZE.
+    if (max_tex_size > 0 && (width > max_tex_size || height > max_tex_size))
+        return 1;
+
+    uint64_t rgba8_bytes = (uint64_t)width * (uint64_t)height * 4ULL;
+
+    // Keep all detected font/text glyph atlases (Chinese_0..3 1024x1024, SpriteFont1.zh-CN, SmallFont, mod fonts)
+    // in 100% lossless RGBA8 across ALL quality modes so Chinese & UI text is always razor-sharp!
+    if (is_font && rgba8_bytes <= (16ULL * 1024ULL * 1024ULL) && live_raw_mb < 420 && (avail_mb == 0 || avail_mb >= 800))
+        return 0;
+
+    if (quality_mode == 1) {
+        // Mode 1: Ultra Lossless — keep <= 8 MB textures (all characters, UI, and medium HD portraits)
+        // in lossless RGBA8 while RAM is comfortable; compress > 8 MB sheets at 1x full HD ETC2.
+        if ((avail_mb == 0 || avail_mb >= 1800) && live_raw_mb < 1200)
+            return (rgba8_bytes > (8ULL * 1024ULL * 1024ULL)) ? 1 : 0;
+        if ((avail_mb == 0 || avail_mb >= 1200) && live_raw_mb < 700)
+            return (rgba8_bytes >= (512ULL * 1024ULL)) ? 1 : 0;
+        return (rgba8_bytes >= (128ULL * 1024ULL)) ? 1 : 0;
+    }
+
+    if (quality_mode == 2) {
+        // Mode 2: Memory Saver — aggressive ETC2 compression for 500+ mod packs / low-RAM devices.
+        if (rgba8_bytes >= (1024ULL * 1024ULL))
+            return 1;
+        if (startup_complete)
+            return (rgba8_bytes >= (16ULL * 1024ULL)) ? 1 : 0;
+        if (rgba8_bytes >= (512ULL * 1024ULL) && avail_mb > 0 && avail_mb < 4200)
+            return 1;
+        return 0;
+    }
+
+    // Mode 0 (Default): HD 1x — keep < 1 MB pre-title UI/sprites and < 512 KB post-title pixel-art
+    // characters/portraits/items lossless RGBA8 when RAM is healthy (>= 2.2 GB free), and encode larger
+    // HD sheets in 1x full-resolution alpha-aware ETC2.
+    if (!startup_complete) {
+        if (rgba8_bytes >= (1024ULL * 1024ULL))
+            return 1;
+        if (rgba8_bytes >= (512ULL * 1024ULL) && avail_mb > 0 && avail_mb < 2200)
+            return 1;
+        return 0;
+    }
+    if ((avail_mb == 0 || avail_mb >= 2200) && live_raw_mb < 600)
+        return (rgba8_bytes >= (512ULL * 1024ULL)) ? 1 : 0;
+    if ((avail_mb == 0 || avail_mb >= 1400) && live_raw_mb < 420)
+        return (rgba8_bytes >= (128ULL * 1024ULL)) ? 1 : 0;
+    return (rgba8_bytes >= (16ULL * 1024ULL)) ? 1 : 0;
+}
+
 static const int kEtcModTable[8][4] = {
     // Indexed by (msb << 1) | lsb per OpenGL ES 3.0 Spec Tables C.4 & C.5:
     // 00 -> +small, 01 -> +large, 10 -> -small, 11 -> -large
@@ -262,13 +404,15 @@ static const int kEtcModTable[8][4] = {
     {  47, 183, -47, -183 },
 };
 
-static uint32_t encode_etc_subblock(const uint8_t rgb[16][3], const uint8_t idx[8],
+static uint32_t encode_etc_subblock(const uint8_t rgb[16][3], const uint8_t *alpha, const uint8_t idx[8],
                                     int br, int bg, int bb,
                                     uint32_t *out_msb, uint32_t *out_lsb) {
     int delta3[8];
+    uint8_t vis[8];
     for (int k = 0; k < 8; k++) {
         int i = idx[k];
-        delta3[k] = ((int)rgb[i][0] - br) + ((int)rgb[i][1] - bg) + ((int)rgb[i][2] - bb);
+        vis[k] = (!alpha || alpha[i] > 0) ? 1u : 0u;
+        delta3[k] = vis[k] ? (((int)rgb[i][0] - br) + ((int)rgb[i][1] - bg) + ((int)rgb[i][2] - bb)) : 0;
     }
 
     int best_cw = 0;
@@ -280,6 +424,10 @@ static uint32_t encode_etc_subblock(const uint8_t rgb[16][3], const uint8_t idx[
         int err = 0;
         uint8_t codes[8];
         for (int k = 0; k < 8; k++) {
+            if (!vis[k]) {
+                codes[k] = 0;
+                continue;
+            }
             int d = delta3[k];
             uint8_t code;
             if (d >= 0)
@@ -318,11 +466,26 @@ static uint32_t encode_etc_subblock(const uint8_t rgb[16][3], const uint8_t idx[
     return (uint32_t)best_cw;
 }
 
-static void encode_etc2_rgb_block(const uint8_t rgb[16][3], uint8_t out[8]) {
-    // Fast path for flat/constant 4x4 blocks (extremely common in Stardew sprites & transparent areas).
-    int r0 = rgb[0][0], g0 = rgb[0][1], b0 = rgb[0][2];
+static void encode_etc2_rgb_block(const uint8_t rgb[16][3], const uint8_t *alpha, uint8_t out[8]) {
+    // Alpha-aware fast path for flat/constant visible blocks: ignore alpha==0 pixels so
+    // transparent (0,0,0,0) surroundings never darken sprite/portrait outlines or text edges.
+    int first_vis = -1;
+    for (int i = 0; i < 16; i++) {
+        if (!alpha || alpha[i] > 0) {
+            first_vis = i;
+            break;
+        }
+    }
+    if (first_vis < 0) {
+        sv_write_be64(out, 1ULL << 33);
+        return;
+    }
+
+    int r0 = rgb[first_vis][0], g0 = rgb[first_vis][1], b0 = rgb[first_vis][2];
     int all_same = 1;
-    for (int i = 1; i < 16; i++) {
+    for (int i = first_vis + 1; i < 16; i++) {
+        if (alpha && alpha[i] == 0)
+            continue;
         if (rgb[i][0] != r0 || rgb[i][1] != g0 || rgb[i][2] != b0) {
             all_same = 0;
             break;
@@ -364,26 +527,48 @@ static void encode_etc2_rgb_block(const uint8_t rgb[16][3], uint8_t out[8]) {
         { 2, 3, 6, 7, 10, 11, 14, 15 },
     };
 
-    // Choose vertical (flip=0) vs horizontal (flip=1) 2-subblock split by lower L1 color spread.
-    int v_avg[2][3], h_avg[2][3];
+    // Choose vertical (flip=0) vs horizontal (flip=1) 2-subblock split using visible pixels only.
+    int v_avg[2][3] = {{0}}, h_avg[2][3] = {{0}};
+    int v_cnt[2] = {0, 0}, h_cnt[2] = {0, 0};
     for (int s = 0; s < 2; s++) {
         int vr = 0, vg = 0, vb = 0, hr = 0, hg = 0, hb = 0;
         for (int k = 0; k < 8; k++) {
             int vi = kVertSub[s][k];
+            if (!alpha || alpha[vi] > 0) {
+                vr += rgb[vi][0]; vg += rgb[vi][1]; vb += rgb[vi][2];
+                v_cnt[s]++;
+            }
             int hi = kHorizSub[s][k];
-            vr += rgb[vi][0]; vg += rgb[vi][1]; vb += rgb[vi][2];
-            hr += rgb[hi][0]; hg += rgb[hi][1]; hb += rgb[hi][2];
+            if (!alpha || alpha[hi] > 0) {
+                hr += rgb[hi][0]; hg += rgb[hi][1]; hb += rgb[hi][2];
+                h_cnt[s]++;
+            }
         }
-        v_avg[s][0] = (vr + 4) >> 3; v_avg[s][1] = (vg + 4) >> 3; v_avg[s][2] = (vb + 4) >> 3;
-        h_avg[s][0] = (hr + 4) >> 3; h_avg[s][1] = (hg + 4) >> 3; h_avg[s][2] = (hb + 4) >> 3;
+        if (v_cnt[s] > 0) {
+            v_avg[s][0] = (vr + (v_cnt[s] >> 1)) / v_cnt[s];
+            v_avg[s][1] = (vg + (v_cnt[s] >> 1)) / v_cnt[s];
+            v_avg[s][2] = (vb + (v_cnt[s] >> 1)) / v_cnt[s];
+        }
+        if (h_cnt[s] > 0) {
+            h_avg[s][0] = (hr + (h_cnt[s] >> 1)) / h_cnt[s];
+            h_avg[s][1] = (hg + (h_cnt[s] >> 1)) / h_cnt[s];
+            h_avg[s][2] = (hb + (h_cnt[s] >> 1)) / h_cnt[s];
+        }
     }
+    if (v_cnt[0] == 0) memcpy(v_avg[0], v_avg[1], sizeof(v_avg[0]));
+    else if (v_cnt[1] == 0) memcpy(v_avg[1], v_avg[0], sizeof(v_avg[1]));
+    if (h_cnt[0] == 0) memcpy(h_avg[0], h_avg[1], sizeof(h_avg[0]));
+    else if (h_cnt[1] == 0) memcpy(h_avg[1], h_avg[0], sizeof(h_avg[1]));
+
     int v_spread = 0, h_spread = 0;
     for (int s = 0; s < 2; s++) {
         for (int k = 0; k < 8; k++) {
             int vi = kVertSub[s][k];
+            if (!alpha || alpha[vi] > 0)
+                v_spread += abs((int)rgb[vi][0] - v_avg[s][0]) + abs((int)rgb[vi][1] - v_avg[s][1]) + abs((int)rgb[vi][2] - v_avg[s][2]);
             int hi = kHorizSub[s][k];
-            v_spread += abs((int)rgb[vi][0] - v_avg[s][0]) + abs((int)rgb[vi][1] - v_avg[s][1]) + abs((int)rgb[vi][2] - v_avg[s][2]);
-            h_spread += abs((int)rgb[hi][0] - h_avg[s][0]) + abs((int)rgb[hi][1] - h_avg[s][1]) + abs((int)rgb[hi][2] - h_avg[s][2]);
+            if (!alpha || alpha[hi] > 0)
+                h_spread += abs((int)rgb[hi][0] - h_avg[s][0]) + abs((int)rgb[hi][1] - h_avg[s][1]) + abs((int)rgb[hi][2] - h_avg[s][2]);
         }
     }
 
@@ -436,8 +621,8 @@ static void encode_etc2_rgb_block(const uint8_t rgb[16][3], uint8_t out[8]) {
     }
 
     uint32_t msb = 0, lsb = 0;
-    uint32_t cw1 = encode_etc_subblock(rgb, subs[0], br1, bg1, bb1, &msb, &lsb);
-    uint32_t cw2 = encode_etc_subblock(rgb, subs[1], br2, bg2, bb2, &msb, &lsb);
+    uint32_t cw1 = encode_etc_subblock(rgb, alpha, subs[0], br1, bg1, bb1, &msb, &lsb);
+    uint32_t cw2 = encode_etc_subblock(rgb, alpha, subs[1], br2, bg2, bb2, &msb, &lsb);
 
     uint64_t word = header | ((uint64_t)cw1 << 37) | ((uint64_t)cw2 << 34) |
                     ((uint64_t)msb << 16) | (uint64_t)lsb;
@@ -546,7 +731,7 @@ static void encode_etc2_row_slice(const uint8_t *src, int width, int height, int
                 encode_eac_alpha_block(alpha, out);
                 out += 8;
             }
-            encode_etc2_rgb_block(rgb, out);
+            encode_etc2_rgb_block(rgb, with_alpha ? alpha : NULL, out);
             out += 8;
         }
     }
@@ -854,7 +1039,7 @@ static inline uint32_t sv_read_le32(const uint8_t *p) {
 }
 
 #define SV_ETC2_CACHE_MAGIC   0x32455653u /* "SVE2" */
-#define SV_ETC2_CACHE_VERSION 1u
+#define SV_ETC2_CACHE_VERSION 2u /* v2: alpha-aware crisp ETC2 + 1x HD default */
 
 int sv_etc2_cache_encode_header(uint8_t out_hdr[32], int orig_w, int orig_h,
                                 int enc_w, int enc_h, int with_alpha, uint8_t scale, uint32_t data_size) {
@@ -1061,11 +1246,14 @@ static uint64_t g_vram_last_logged_mb = 0;
 static uint32_t g_vram_compressed_count = 0;
 static uint32_t g_vram_cache_hits = 0;
 static _Atomic int g_startup_complete = 0;
+static _Atomic int g_tex_quality_mode = 0; // 0=HD 1x (default), 1=Ultra Lossless, 2=Memory Saver
+static _Atomic int g_max_tex_size = 0;
+static _Atomic uint32_t g_lossless_font_count = 0;
 static _Atomic uint64_t g_live_compressed_bytes = 0;
 static _Atomic uint64_t g_live_uncompressed_bytes = 0;
 
-// Persistent on-disk ETC2 texture pre-cache (Documents/svetc2_cache, bounded at 768 MB).
-#define SV_ETC2_CACHE_MAX_BYTES (768ULL * 1024ULL * 1024ULL)
+// Persistent on-disk ETC2 texture pre-cache (Documents/svetc2_cache, bounded at 1280 MB for crisp 1x HD sheets).
+#define SV_ETC2_CACHE_MAX_BYTES (1280ULL * 1024ULL * 1024ULL)
 #define SV_ETC2_CACHE_MIN_RGBA_BYTES (512u * 1024u)
 static char g_etc2_cache_dir[1024] = {0};
 static _Atomic uint64_t g_etc2_cache_bytes = 0;
@@ -1073,6 +1261,29 @@ static _Atomic uint64_t g_etc2_cache_bytes = 0;
 __attribute__((visibility("default")))
 void sv_gl_set_startup_complete(int complete) {
     atomic_store(&g_startup_complete, complete ? 1 : 0);
+}
+
+__attribute__((visibility("default")))
+void sv_gl_set_texture_quality_mode(int mode) {
+    if (mode < 0 || mode > 2) mode = 0;
+    atomic_store(&g_tex_quality_mode, mode);
+}
+
+__attribute__((visibility("default")))
+int sv_gl_get_texture_quality_mode(void) {
+    return atomic_load(&g_tex_quality_mode);
+}
+
+static int sv_gl_get_max_tex_size(void) {
+    int cached = atomic_load(&g_max_tex_size);
+    if (cached > 0)
+        return cached;
+    GLint max_sz = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_sz);
+    if (max_sz < 4096)
+        max_sz = 4096;
+    atomic_store(&g_max_tex_size, (int)max_sz);
+    return (int)max_sz;
 }
 
 __attribute__((visibility("default")))
@@ -1102,20 +1313,19 @@ void sv_gl_set_etc2_cache_dir(const char *dir_path) {
             }
             struct stat st;
             if (stat(full, &st) == 0 && S_ISREG(st.st_mode)) {
-                // Prune legacy 2x-downsampled cache files that now qualify for 4x downsampling,
-                // immediately freeing hundreds of MB in full caches while keeping all warm 1x sheets!
+                // Prune legacy pre-v2 ETC2 cache files (non-alpha-aware / legacy 4x-down) so upgraded
+                // builds immediately regenerate crisp alpha-aware 1x HD textures without manual clearing.
                 int should_prune = 0;
-                if (st.st_size >= 32) {
+                if (st.st_size < 32) {
+                    should_prune = 1;
+                } else {
                     FILE *cf = fopen(full, "rb");
                     if (cf) {
                         uint8_t hdr[32];
-                        if (fread(hdr, 1, 32, cf) == 32 && sv_read_le32(hdr) == SV_ETC2_CACHE_MAGIC) {
-                            int ow = (int)sv_read_le32(hdr + 8);
-                            int oh = (int)sv_read_le32(hdr + 12);
-                            uint8_t sc = hdr[25];
-                            uint64_t orig_rgba = (uint64_t)(ow > 0 ? ow : 0) * (uint64_t)(oh > 0 ? oh : 0) * 4ULL;
-                            if (sc == 2 && ow >= 1200 && oh >= 1200 && orig_rgba >= (12ULL * 1024ULL * 1024ULL))
-                                should_prune = 1;
+                        if (fread(hdr, 1, 32, cf) != 32 ||
+                            sv_read_le32(hdr + 0) != SV_ETC2_CACHE_MAGIC ||
+                            sv_read_le32(hdr + 4) != SV_ETC2_CACHE_VERSION) {
+                            should_prune = 1;
                         }
                         fclose(cf);
                     }
@@ -1133,8 +1343,9 @@ void sv_gl_set_etc2_cache_dir(const char *dir_path) {
     }
     atomic_store(&g_etc2_cache_bytes, total);
     char msg[260];
-    snprintf(msg, sizeof(msg), "gl_shim: ETC2 disk cache ready (%u files, %llu MB / %llu MB max, pruned %u legacy 2x)",
-             count, (unsigned long long)(total >> 20), (unsigned long long)(SV_ETC2_CACHE_MAX_BYTES >> 20), pruned);
+    snprintf(msg, sizeof(msg), "gl_shim: ETC2 disk cache ready (v%u, mode=%d, %u files, %llu MB / %llu MB max, pruned %u legacy)",
+             SV_ETC2_CACHE_VERSION, atomic_load(&g_tex_quality_mode), count,
+             (unsigned long long)(total >> 20), (unsigned long long)(SV_ETC2_CACHE_MAX_BYTES >> 20), pruned);
     sv_bridge_log_line(msg);
 }
 
@@ -1628,41 +1839,41 @@ static int sv_readback_texture_rgba8(GLuint texId, GLint level, int lw, int lh, 
     return ok;
 }
 
-static uint8_t should_compress_texture_etc2(GLsizei width, GLsizei height) {
-    size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
+static uint8_t should_compress_texture_etc2(const void *pixels, GLsizei width, GLsizei height,
+                                            int row_stride_px, int is_bgra) {
+    int mode = atomic_load(&g_tex_quality_mode);
+    int startup_done = atomic_load(&g_startup_complete);
     int avail_mb = sv_bridge_get_available_memory_mb();
-    // Before Title Screen finishes, keep small < 1 MB UI/font sheets in lossless 32-bit RGBA8,
-    // while immediately ETC2-compressing >= 1 MB sheets (cuts pre-title raw VRAM from ~128 MB -> ~40 MB).
-    // Once Title Screen is ready (g_startup_complete == 1), immediately ETC2-compress EVERY >= 16 KB
-    // mod texture from texture #1 (eliminates +113 MB raw leak from thousands of 16-64 KB mod sheets).
-    if (rgba8_bytes >= (1024u * 1024u))
-        return 1;
-    if (atomic_load(&g_startup_complete)) {
-        return (rgba8_bytes >= (16u * 1024u)) ? 1 : 0;
+    int live_raw_mb = (int)(atomic_load(&g_live_uncompressed_bytes) >> 20);
+    int max_tex = sv_gl_get_max_tex_size();
+
+    // Only run the fast font-atlas scan when a texture is in the font size range (128..2048) and
+    // would otherwise be compressed. Keeps Chinese_0..3 (1024x1024), SpriteFont1.zh-CN, SmallFont,
+    // and mod custom fonts 100% lossless RGBA8!
+    int is_font = 0;
+    if (pixels && width >= 128 && height >= 128 && width <= 2048 && height <= 2048 &&
+        sv_gl_should_compress_etc2_for_mode(mode, startup_done, 0, width, height, avail_mb, live_raw_mb, max_tex)) {
+        is_font = sv_rgba8_is_font_atlas((const uint8_t *)pixels, width, height, row_stride_px, is_bgra);
+        if (is_font) {
+            uint32_t fc = atomic_fetch_add(&g_lossless_font_count, 1) + 1;
+            if (fc <= 8) {
+                char fmsg[160];
+                snprintf(fmsg, sizeof(fmsg), "gl_shim: kept font/text atlas %dx%d lossless RGBA8 (#%u)",
+                         (int)width, (int)height, fc);
+                sv_bridge_log_line(fmsg);
+            }
+        }
     }
-    if (rgba8_bytes >= (512u * 1024u) && avail_mb > 0 && avail_mb < 4200)
-        return 1;
-    return 0;
+
+    return (uint8_t)sv_gl_should_compress_etc2_for_mode(
+        mode, startup_done, is_font, width, height, avail_mb, live_raw_mb, max_tex);
 }
 
 static uint8_t choose_etc2_downsample_scale(GLsizei width, GLsizei height) {
-    // Never touch pixel-art tilesheets (<= 512 wide), vanilla fonts, or LooseSprites/Cursors (704x2256)!
-    if (width < 960 || height < 960)
-        return 1;
-    size_t rgba8_bytes = (size_t)width * (size_t)height * 4;
+    int mode = atomic_load(&g_tex_quality_mode);
     int avail_mb = sv_bridge_get_available_memory_mb();
-    // 4x box-downsample (64x alpha / 128x opaque VRAM savings!) for colossal HD portrait/animation sheets:
-    //   e.g. 2160x15120 (130 MB -> 2.0 MB), 2000x10800 (86 MB -> 1.35 MB), 4096x4096 (67 MB -> 1.0 MB),
-    //   2496x2496, 2400x4792, 2000x5000..7000, 1280x3840, 1600x2400 -> still >= 250px/portrait on iPhone!
-    if (width >= 1200 && height >= 1200 && rgba8_bytes >= (12u * 1024u * 1024u))
-        return 4;
-    // Under memory pressure (< 2.4 GB free), also 4x-downsample >= 5.5 MB HD portraits (e.g. 1000x1500 -> 250x375).
-    if (rgba8_bytes >= (5632u * 1024u) && avail_mb > 0 && avail_mb < 2400)
-        return 4;
-    // Standard 2x box-downsample (16x VRAM savings) for large >= 3.5 MB HD sheets (e.g. 960x1280, 1000x1500, 1792x1008).
-    if (rgba8_bytes >= (3584u * 1024u))
-        return 2;
-    return 1;
+    int max_tex = sv_gl_get_max_tex_size();
+    return sv_gl_choose_downsample_scale_for_mode(mode, width, height, avail_mb, max_tex);
 }
 
 static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
@@ -1704,7 +1915,7 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_len);
         int want_etc2 = 0;
         if (level == 0) {
-            if (should_compress_texture_etc2(width, height)) {
+            if (should_compress_texture_etc2(pixels, width, height, row_len, orig_is_bgra)) {
                 want_etc2 = 1;
                 target_scale = choose_etc2_downsample_scale(width, height);
             }
@@ -1883,7 +2094,7 @@ static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
             // Full-texture SetData(rect) upload on an uncompressed Texture2D -> route to ETC2 compression!
             if (tex_mode == SV_TEX_MODE_RGBA8 && level == 0 &&
                 xoffset == 0 && yoffset == 0 && width == tex_w && height == tex_h &&
-                should_compress_texture_etc2(width, height)) {
+                should_compress_texture_etc2(pixels, width, height, prev_row_len, orig_is_bgra)) {
                 sv_glTexImage2D(target, 0, GL_RGBA, width, height, 0, format, type, pixels);
                 return;
             }

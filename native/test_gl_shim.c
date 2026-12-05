@@ -328,6 +328,65 @@ int main(void) {
     check(sv_etc2_cache_decode_header(hdr, 2000, 10800, 2, &enc_w, &enc_h, &wa, &dsz) == 0,
           "ETC2 cache header rejects corrupted magic");
 
+    // 13. Alpha-aware ETC2 RGB encoder: transparent (0,0,0,0) neighbors must NOT darken bright visible sprite pixels!
+    uint8_t halo_blk[4 * 4 * 4];
+    memset(halo_blk, 0, sizeof(halo_blk));
+    for (int x = 0; x < 4; x++) {
+        // Only row y=0 is visible warm skin tone (248, 212, 184, 255); rows y=1..3 are transparent (0,0,0,0).
+        uint8_t *p = halo_blk + x * 4;
+        p[0] = 248; p[1] = 212; p[2] = 184; p[3] = 255;
+    }
+    uint8_t etc_halo[16];
+    sv_rgba8_to_etc2(halo_blk, 4, 4, 0, 0, 1, etc_halo);
+    ref_decode_etc2_block(etc_halo, 1, dec);
+    check(abs((int)dec[0][0][0] - 248) <= 8 && abs((int)dec[0][0][1] - 212) <= 8 &&
+          abs((int)dec[0][0][2] - 184) <= 8 && dec[0][0][3] == 255 && dec[3][3][3] == 0,
+          "Alpha-aware ETC2 preserves bright edge pixels next to transparent (0,0,0,0) without dark halos");
+
+    // 14. Monochrome font atlas auto-detection (Chinese_0..3 1024x1024 pattern vs colorful HD portrait)
+    uint8_t *font_buf = (uint8_t *)calloc(256u * 256u, 4u);
+    uint8_t *port_buf = (uint8_t *)calloc(256u * 256u, 4u);
+    for (int y = 16; y < 120; y++) {
+        for (int x = 16; x < 240; x++) {
+            if (((x ^ y) & 7) < 3) {
+                uint8_t *fp = font_buf + ((size_t)y * 256u + (size_t)x) * 4u;
+                fp[0] = 255; fp[1] = 255; fp[2] = 255; fp[3] = (y & 1) ? 255 : 140;
+            }
+            uint8_t *pp = port_buf + ((size_t)y * 256u + (size_t)x) * 4u;
+            pp[0] = (x < 128) ? 245 : 70;
+            pp[1] = (x < 128) ? 200 : 130;
+            pp[2] = (x < 128) ? 175 : 225;
+            pp[3] = 255;
+        }
+    }
+    check(sv_rgba8_is_font_atlas(font_buf, 256, 256, 0, 0) == 1,
+          "Monochrome white-on-transparent glyph sheet detected as font atlas");
+    check(sv_rgba8_is_font_atlas(port_buf, 256, 256, 0, 0) == 0,
+          "Colorful portrait sheet is NOT misclassified as font atlas");
+    free(font_buf);
+    free(port_buf);
+
+    // 15. Texture quality tier policies (Mode 0=HD 1x, Mode 1=Ultra Lossless, Mode 2=Memory Saver)
+    check(sv_gl_should_compress_etc2_for_mode(0, 1, 1, 1024, 1024, 3800, 120, 16384) == 0 &&
+          sv_gl_should_compress_etc2_for_mode(1, 1, 1, 1024, 1024, 3800, 120, 16384) == 0 &&
+          sv_gl_should_compress_etc2_for_mode(2, 1, 1, 1024, 1024, 3800, 120, 16384) == 0,
+          "1024x1024 Chinese font atlas stays 100% lossless RGBA8 across all 3 quality modes");
+    check(sv_gl_should_compress_etc2_for_mode(0, 1, 0, 128, 384, 3800, 200, 16384) == 0 &&
+          sv_gl_choose_downsample_scale_for_mode(0, 1200, 3000, 3800, 16384) == 1 &&
+          sv_gl_choose_downsample_scale_for_mode(0, 2496, 2496, 3800, 16384) == 1 &&
+          sv_gl_choose_downsample_scale_for_mode(0, 2000, 10800, 3800, 16384) == 1,
+          "Mode 0 (HD 1x): pixel characters stay lossless and HD portrait sheets stay full 1x resolution");
+    check(sv_gl_choose_downsample_scale_for_mode(0, 2000, 7000, 900, 16384) == 4 &&
+          sv_gl_choose_downsample_scale_for_mode(0, 1200, 3000, 900, 16384) == 2 &&
+          sv_gl_choose_downsample_scale_for_mode(0, 2000, 10800, 3800, 8192) == 2,
+          "Mode 0 anti-OOM pressure fallback and GL_MAX_TEXTURE_SIZE hardware cap work cleanly");
+    check(sv_gl_should_compress_etc2_for_mode(1, 1, 0, 1024, 1536, 3800, 300, 16384) == 0 &&
+          sv_gl_should_compress_etc2_for_mode(1, 1, 0, 2000, 5000, 3800, 300, 16384) == 1 &&
+          sv_gl_choose_downsample_scale_for_mode(1, 2000, 10800, 3800, 16384) == 1,
+          "Mode 1 (Ultra): <=8MB HD portraits stay lossless RGBA8 and giant sheets stay 1x");
+    check(sv_gl_choose_downsample_scale_for_mode(2, 2000, 5000, 3800, 16384) == 4,
+          "Mode 2 (Memory Saver): giant sheets still 4x-downsample for 500+ mod packs");
+
     printf(failures == 0 ? "\nALL GL_SHIM TESTS PASSED!\n" : "\n%d GL_SHIM TEST(S) FAILED!\n", failures);
     return failures == 0 ? 0 : 1;
 }

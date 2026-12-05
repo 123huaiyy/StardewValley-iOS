@@ -80,6 +80,11 @@ final class SVOverlayState: ObservableObject {
     @Published var renderResolutionMode: Int = 0 {
         didSet { saveConfig() }
     }
+    // 0=HD 1x (Lossless fonts + lossless pixel sprites + 1x HD portraits, default),
+    // 1=Ultra Lossless (<=8MB lossless RGBA8 + 1x HD sheets), 2=Memory Saver (500+ mod packs)
+    @Published var textureQualityMode: Int = 0 {
+        didSet { saveConfig() }
+    }
     // Live view/UI scale presets (applied immediately without restart):
     // 0=Auto, 1=Large/Close, 2=Handheld, 3=Wide, 4=UltraWide/PC, 5=Custom sliders
     @Published var viewScalePreset: Int = 0 {
@@ -249,6 +254,7 @@ final class SVOverlayState: ObservableObject {
         var hudOpacity: Double
         var hudScale: Double
         var renderResolutionMode: Int?
+        var textureQualityMode: Int?
         var viewScalePreset: Int?
         var customZoomLevel: Double?
         var customUiScale: Double?
@@ -264,6 +270,9 @@ final class SVOverlayState: ObservableObject {
         hudScale = max(0.7, min(1.4, dto.hudScale))
         if let resMode = dto.renderResolutionMode, (0...2).contains(resMode) {
             renderResolutionMode = resMode
+        }
+        if let texMode = dto.textureQualityMode, (0...2).contains(texMode) {
+            textureQualityMode = texMode
         }
         if let preset = dto.viewScalePreset, (0...5).contains(preset) {
             viewScalePreset = preset
@@ -284,6 +293,7 @@ final class SVOverlayState: ObservableObject {
             hudOpacity: hudOpacity,
             hudScale: hudScale,
             renderResolutionMode: renderResolutionMode,
+            textureQualityMode: textureQualityMode,
             viewScalePreset: viewScalePreset,
             customZoomLevel: customZoomLevel,
             customUiScale: customUiScale

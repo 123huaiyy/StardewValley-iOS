@@ -1225,6 +1225,23 @@ static void stage_runtime_directories(void) {
             }
         }
 
+        // Load user's saved texture quality mode (0=HD 1x default, 1=Ultra Lossless, 2=Memory Saver)
+        // before initializing the ETC2 disk cache or uploading any GL textures.
+        int texQualityMode = 0;
+        NSString *touchCfgPath = [docs stringByAppendingPathComponent:@"sv_touch_config.json"];
+        NSData *touchCfgData = [NSData dataWithContentsOfFile:touchCfgPath];
+        if (touchCfgData) {
+            NSDictionary *cfgDict = [NSJSONSerialization JSONObjectWithData:touchCfgData options:0 error:nil];
+            if ([cfgDict isKindOfClass:[NSDictionary class]]) {
+                NSNumber *tm = cfgDict[@"textureQualityMode"];
+                if ([tm isKindOfClass:[NSNumber class]]) {
+                    int v = tm.intValue;
+                    if (v >= 0 && v <= 2) texQualityMode = v;
+                }
+            }
+        }
+        sv_gl_set_texture_quality_mode(texQualityMode);
+
         // Configure persistent on-disk ETC2 texture pre-cache outside Documents/mods & Documents/dotnet
         // so SMAPI never scans it and IPA updates preserve warm compressed textures across launches.
         NSString *etc2Cache = [docs stringByAppendingPathComponent:@"svetc2_cache"];
