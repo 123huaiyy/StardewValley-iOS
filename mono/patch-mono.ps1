@@ -128,6 +128,10 @@ ${T}${T}return -1;
 ${T}ERROR_DECL (error);
 ${T}gpointer from_code = mono_jit_compile_method (from, error);
 ${T}if (!is_ok (error) || !from_code) {
+${T}${T}g_warning ("SVMono JIT detour: failed compiling target %s::%s (%s)",
+${T}${T}${T}from->klass ? m_class_get_name (from->klass) : "?",
+${T}${T}${T}from->name ? from->name : "?",
+${T}${T}${T}!is_ok (error) ? mono_error_get_message (error) : "null code");
 ${T}${T}mono_error_cleanup (error);
 ${T}${T}return -1;
 ${T}}
@@ -137,6 +141,12 @@ ${T}guint8 *to_addr = NULL;
 ${T}if (to && to != from) {
 ${T}${T}gpointer to_code = mono_jit_compile_method (to, error);
 ${T}${T}if (!is_ok (error) || !to_code) {
+${T}${T}${T}g_warning ("SVMono JIT detour: failed compiling replacement %s::%s for %s::%s (%s)",
+${T}${T}${T}${T}to->klass ? m_class_get_name (to->klass) : "?",
+${T}${T}${T}${T}to->name ? to->name : "?",
+${T}${T}${T}${T}from->klass ? m_class_get_name (from->klass) : "?",
+${T}${T}${T}${T}from->name ? from->name : "?",
+${T}${T}${T}${T}!is_ok (error) ? mono_error_get_message (error) : "null code");
 ${T}${T}${T}mono_error_cleanup (error);
 ${T}${T}${T}return -1;
 ${T}${T}}
@@ -911,6 +921,15 @@ Edit-Source "src/mono/mono/mini/method-to-ir.c" @(
 ${T}if (cfg->gsharedvt)
 ${T}${T}return FALSE;
 
+${T}/* SVMono: stop inlining once the caller method has already grown large (e.g. giant
+${T} * mod map-initializer methods with 3,000-5,000 collection initializers and ~10,000+
+${T} * [AggressiveInlining] List<T>.Add calls). Unbounded inlining otherwise explodes CFG
+${T} * depth to 30,000-45,000 BBs, stack frames to 500 KB-1 MB (overflowing iOS's 1 MB
+${T} * UIKit main-thread stack), and native code to 1.5+ MB per one-shot method, while
+${T} * pushing medium methods over Mono's >1000 BB / >2000 var optimization cliff. */
+${T}if (!cfg->compile_aot && (cfg->num_bblocks > 768 || cfg->num_varinfo > 1536))
+${T}${T}return FALSE;
+
 ${T}/* SVMono: allow full ARM64 JIT inlining for CoreLib/System (except Xml.Serialization) and XNA math,
 ${T} * while keeping game/SMAPI/SpriteBatch/mod methods non-inlined so Harmony detours always hit. */
 ${T}if (!cfg->compile_aot && method && method->klass) {
@@ -965,6 +984,45 @@ ${T}if (cfg->inline_depth > 10)
     @(
         "${T}${T}${T}${T}${T}${T}${T}struct_method_sig->has_type_parameters ||`n${T}${T}${T}${T}${T}${T}${T}!mono_method_can_access_method (method, struct_method)) {",
         "${T}${T}${T}${T}${T}${T}${T}struct_method_sig->has_type_parameters ||`n${T}${T}${T}${T}${T}${T}${T}!cfg->compile_aot ||`n${T}${T}${T}${T}${T}${T}${T}!mono_method_can_access_method (method, struct_method)) {"
+    ),
+    # SVMono: avoid allocating a permanent OP_LOCAL (cfg->varinfo + 8-byte stack slot) for
+    # every scalar/object MONO_CEE_DUP in JIT mode. Giant collection initializers emit 10,000+
+    # dup instructions, tripping Mono's num_varinfo > 2000 liveness cliff and bloating stack
+    # frames by 100-500 KB on iOS's 1 MB main-thread stack. Direct vreg moves are 100% equivalent
+    # because both loads execute immediately before any subsequent IL instruction.
+    @(
+        "${T}${T}case MONO_CEE_DUP: {`n${T}${T}${T}MonoInst *temp, *store;`n${T}${T}${T}sp--;`n${T}${T}${T}ins = *sp;`n${T}${T}${T}klass = ins->klass;`n`n${T}${T}${T}temp = mono_compile_create_var (cfg, type_from_stack_type (ins), OP_LOCAL);",
+        @"
+${T}${T}case MONO_CEE_DUP: {
+${T}${T}${T}MonoInst *temp, *store;
+${T}${T}${T}sp--;
+${T}${T}${T}ins = *sp;
+${T}${T}${T}klass = ins->klass;
+
+#if SIZEOF_REGISTER == 8
+${T}${T}${T}if (!cfg->compile_aot && !cfg->gsharedvt && ins->dreg != -1 &&
+${T}${T}${T}    (ins->type == STACK_I4 || ins->type == STACK_I8 || ins->type == STACK_R4 ||
+${T}${T}${T}     ins->type == STACK_R8 || ins->type == STACK_PTR || ins->type == STACK_OBJ)) {
+${T}${T}${T}${T}MonoType *dup_type = type_from_stack_type (ins);
+${T}${T}${T}${T}int src_dreg = ins->dreg;
+${T}${T}${T}${T}guint16 move_op = GUINT_TO_OPCODE (mono_type_to_regmove (cfg, dup_type));
+${T}${T}${T}${T}for (int dup_i = 0; dup_i < 2; ++dup_i) {
+${T}${T}${T}${T}${T}MonoInst *copy;
+${T}${T}${T}${T}${T}MONO_INST_NEW (cfg, copy, move_op);
+${T}${T}${T}${T}${T}mini_type_to_eval_stack_type (cfg, dup_type, copy);
+${T}${T}${T}${T}${T}copy->klass = klass;
+${T}${T}${T}${T}${T}copy->sreg1 = src_dreg;
+${T}${T}${T}${T}${T}copy->dreg = alloc_dreg (cfg, (MonoStackType)copy->type);
+${T}${T}${T}${T}${T}MONO_ADD_INS (cfg->cbb, copy);
+${T}${T}${T}${T}${T}*sp++ = copy;
+${T}${T}${T}${T}}
+${T}${T}${T}${T}inline_costs += 2;
+${T}${T}${T}${T}break;
+${T}${T}${T}}
+#endif
+
+${T}${T}${T}temp = mono_compile_create_var (cfg, type_from_stack_type (ins), OP_LOCAL);
+"@.Replace("`r`n", "`n").TrimEnd("`n")
     )
 )
 
@@ -1380,6 +1438,140 @@ ${T}}
 )
 
 Edit-Source "src/mono/mono/mini/mini.c" @(
+    # SVMono: replace recursive df_visit and compute_reachable with iterative heap-backed DFS.
+    # Large mod methods (e.g. StardewDruid OnMapLoad / big switch/state-machine methods) can
+    # create 15,000-45,000+ chained basic blocks; recursive df_visit (~48-64 B/frame on ARM64)
+    # silently overflows Apple iOS's 1 MB UIKit main-thread stack during JIT compilation.
+    @(
+        @"
+static void
+df_visit (MonoBasicBlock *start, int *dfn, MonoBasicBlock **array)
+{
+${T}int i;
+
+${T}array [*dfn] = start;
+${T}/* g_print ("visit %d at %p (BB%ld)\n", *dfn, start->cil_code, start->block_num); */
+${T}for (i = 0; i < start->out_count; ++i) {
+${T}${T}if (start->out_bb [i]->dfn)
+${T}${T}${T}continue;
+${T}${T}(*dfn)++;
+${T}${T}start->out_bb [i]->dfn = *dfn;
+${T}${T}start->out_bb [i]->df_parent = start;
+${T}${T}array [*dfn] = start->out_bb [i];
+${T}${T}df_visit (start->out_bb [i], dfn, array);
+${T}}
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n"),
+        @"
+typedef struct {
+${T}MonoBasicBlock *bb;
+${T}int next_out;
+} SvDfFrame;
+
+static void
+df_visit (MonoBasicBlock *start, int *dfn, MonoBasicBlock **array)
+{
+${T}SvDfFrame inline_stack [64];
+${T}SvDfFrame *stack = inline_stack;
+${T}int cap = 64;
+${T}int top = 0;
+
+${T}array [*dfn] = start;
+${T}stack [top].bb = start;
+${T}stack [top].next_out = 0;
+${T}top++;
+
+${T}while (top > 0) {
+${T}${T}SvDfFrame *frame = &stack [top - 1];
+${T}${T}MonoBasicBlock *cur = frame->bb;
+${T}${T}if (frame->next_out >= cur->out_count) {
+${T}${T}${T}top--;
+${T}${T}${T}continue;
+${T}${T}}
+${T}${T}MonoBasicBlock *child = cur->out_bb [frame->next_out++];
+${T}${T}if (child->dfn)
+${T}${T}${T}continue;
+${T}${T}(*dfn)++;
+${T}${T}child->dfn = *dfn;
+${T}${T}child->df_parent = cur;
+${T}${T}array [*dfn] = child;
+${T}${T}if (top >= cap) {
+${T}${T}${T}int new_cap = cap * 2;
+${T}${T}${T}if (stack == inline_stack) {
+${T}${T}${T}${T}stack = (SvDfFrame *)g_malloc (sizeof (SvDfFrame) * (size_t)new_cap);
+${T}${T}${T}${T}for (int k = 0; k < top; ++k)
+${T}${T}${T}${T}${T}stack [k] = inline_stack [k];
+${T}${T}${T}} else {
+${T}${T}${T}${T}stack = (SvDfFrame *)g_realloc (stack, sizeof (SvDfFrame) * (size_t)new_cap);
+${T}${T}${T}}
+${T}${T}${T}cap = new_cap;
+${T}${T}}
+${T}${T}stack [top].bb = child;
+${T}${T}stack [top].next_out = 0;
+${T}${T}top++;
+${T}}
+
+${T}if (stack != inline_stack)
+${T}${T}g_free (stack);
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        @"
+static void
+compute_reachable (MonoBasicBlock *bb)
+{
+${T}int i;
+
+${T}if (!(bb->flags & BB_VISITED)) {
+${T}${T}bb->flags |= BB_VISITED;
+${T}${T}for (i = 0; i < bb->out_count; ++i)
+${T}${T}${T}compute_reachable (bb->out_bb [i]);
+${T}}
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n"),
+        @"
+static void
+compute_reachable (MonoBasicBlock *bb)
+{
+${T}if (bb->flags & BB_VISITED)
+${T}${T}return;
+
+${T}MonoBasicBlock *inline_stack [64];
+${T}MonoBasicBlock **stack = inline_stack;
+${T}int cap = 64;
+${T}int top = 0;
+
+${T}bb->flags |= BB_VISITED;
+${T}stack [top++] = bb;
+
+${T}while (top > 0) {
+${T}${T}MonoBasicBlock *cur = stack [--top];
+${T}${T}for (int i = 0; i < cur->out_count; ++i) {
+${T}${T}${T}MonoBasicBlock *child = cur->out_bb [i];
+${T}${T}${T}if (!(child->flags & BB_VISITED)) {
+${T}${T}${T}${T}child->flags |= BB_VISITED;
+${T}${T}${T}${T}if (top >= cap) {
+${T}${T}${T}${T}${T}int new_cap = cap * 2;
+${T}${T}${T}${T}${T}if (stack == inline_stack) {
+${T}${T}${T}${T}${T}${T}stack = (MonoBasicBlock **)g_malloc (sizeof (MonoBasicBlock *) * (size_t)new_cap);
+${T}${T}${T}${T}${T}${T}for (int k = 0; k < top; ++k)
+${T}${T}${T}${T}${T}${T}${T}stack [k] = inline_stack [k];
+${T}${T}${T}${T}${T}} else {
+${T}${T}${T}${T}${T}${T}stack = (MonoBasicBlock **)g_realloc (stack, sizeof (MonoBasicBlock *) * (size_t)new_cap);
+${T}${T}${T}${T}${T}}
+${T}${T}${T}${T}${T}cap = new_cap;
+${T}${T}${T}${T}}
+${T}${T}${T}${T}stack [top++] = child;
+${T}${T}${T}}
+${T}${T}}
+${T}}
+
+${T}if (stack != inline_stack)
+${T}${T}g_free (stack);
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
     @(
         "${T}${T}${T}for (i = 0; i < patch_info->data.table->table_size; i++) {`n${T}${T}${T}${T}/* Might be NULL if the switch is eliminated */`n${T}${T}${T}${T}if (patch_info->data.table->table [i]) {`n${T}${T}${T}${T}${T}g_assert (patch_info->data.table->table [i]->native_offset);`n${T}${T}${T}${T}${T}table [i] = GINT_TO_POINTER (patch_info->data.table->table [i]->native_offset);`n${T}${T}${T}${T}} else {`n${T}${T}${T}${T}${T}table [i] = NULL;`n${T}${T}${T}${T}}`n${T}${T}${T}}",
         @"
@@ -1897,5 +2089,97 @@ Edit-Source "src/mono/mono/mini/tramp-arm64-gsharedvt.c" @(
     @(
         "${T}g_assert ((code - buf) < buf_len);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"gsharedvt_trampoline`", buf, GPTRDIFF_TO_UINT32 (code - buf), ji, unwind_ops);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf), -1, NULL);",
         "${T}g_assert ((code - buf_rw) < buf_len);`n`n${T}if (info)`n${T}${T}*info = mono_tramp_info_create (`"gsharedvt_trampoline`", buf, GPTRDIFF_TO_UINT32 (code - buf_rw), ji, unwind_ops);`n`n${T}MINI_END_CODEGEN (buf, GPTRDIFF_TO_INT (code - buf_rw), -1, NULL);"
+    )
+)
+
+# SVMono: convert recursive visit_bb in liveness.c to iterative heap-backed DFS so methods
+# with exception clauses / foreach loops and deep CFGs cannot overflow iOS's 1 MB main stack.
+Edit-Source "src/mono/mono/mini/liveness.c" @(
+    @(
+        @"
+static void
+visit_bb (MonoCompile *cfg, MonoBasicBlock *bb, MonoPtrSet *visited)
+{
+${T}int i;
+${T}MonoInst *ins;
+
+${T}if (mono_ptrset_contains (visited, bb))
+${T}${T}return;
+"@.Replace("`r`n", "`n").TrimEnd("`n"),
+        @"
+static void
+visit_bb (MonoCompile *cfg, MonoBasicBlock *start_bb, MonoPtrSet *visited)
+{
+${T}int i;
+${T}MonoInst *ins;
+
+${T}if (mono_ptrset_contains (visited, start_bb))
+${T}${T}return;
+
+${T}MonoBasicBlock *inline_stack [64];
+${T}MonoBasicBlock **stack = inline_stack;
+${T}int cap = 64;
+${T}int top = 0;
+${T}stack [top++] = start_bb;
+
+${T}while (top > 0) {
+${T}${T}MonoBasicBlock *bb = stack [--top];
+${T}${T}if (mono_ptrset_contains (visited, bb))
+${T}${T}${T}continue;
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    ),
+    @(
+        @"
+${T}mono_ptrset_add (visited, bb);
+
+${T}/*
+${T} * Need to visit all bblocks reachable from this one since they can be
+${T} * reached during exception handling.
+${T} */
+${T}for (i = 0; i < bb->out_count; ++i) {
+${T}${T}visit_bb (cfg, bb->out_bb [i], visited);
+${T}}
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n"),
+        @"
+${T}mono_ptrset_add (visited, bb);
+
+${T}/*
+${T} * Need to visit all bblocks reachable from this one since they can be
+${T} * reached during exception handling.
+${T} */
+${T}for (i = 0; i < bb->out_count; ++i) {
+${T}${T}MonoBasicBlock *child = bb->out_bb [i];
+${T}${T}if (!mono_ptrset_contains (visited, child)) {
+${T}${T}${T}if (top >= cap) {
+${T}${T}${T}${T}int new_cap = cap * 2;
+${T}${T}${T}${T}if (stack == inline_stack) {
+${T}${T}${T}${T}${T}stack = (MonoBasicBlock **)g_malloc (sizeof (MonoBasicBlock *) * (size_t)new_cap);
+${T}${T}${T}${T}${T}for (int k = 0; k < top; ++k)
+${T}${T}${T}${T}${T}${T}stack [k] = inline_stack [k];
+${T}${T}${T}${T}} else {
+${T}${T}${T}${T}${T}stack = (MonoBasicBlock **)g_realloc (stack, sizeof (MonoBasicBlock *) * (size_t)new_cap);
+${T}${T}${T}${T}}
+${T}${T}${T}${T}cap = new_cap;
+${T}${T}${T}}
+${T}${T}${T}stack [top++] = child;
+${T}${T}}
+${T}}
+${T}}
+
+${T}if (stack != inline_stack)
+${T}${T}g_free (stack);
+}
+"@.Replace("`r`n", "`n").TrimEnd("`n")
+    )
+)
+
+# SVMono: set SA_ONSTACK for SIGSEGV/SIGBUS on Darwin ARM64 so that when the host installs
+# a sigaltstack() (bridge.m), stack overflows deliver a full crash report instead of dying
+# silently inside XNU with zero bridge.log / console.log output.
+Edit-Source "src/mono/mono/mini/mini-posix.c" @(
+    ,@(
+        "${T}sa.sa_flags = SA_SIGINFO | flags;`n#ifdef MONO_ARCH_SIGSEGV_ON_ALTSTACK",
+        "${T}sa.sa_flags = SA_SIGINFO | flags;`n#if defined(MONO_ARCH_SIGSEGV_ON_ALTSTACK) || ((defined(HOST_DARWIN) || defined(__APPLE__)) && defined(TARGET_ARM64))"
     )
 )

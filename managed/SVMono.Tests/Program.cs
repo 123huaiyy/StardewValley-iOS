@@ -605,6 +605,165 @@ static void TestDualMapJitCoverage(Action<bool, string> assert)
     var cvFn = (Func<MultiInterfaceImpl, int[,], string>)dmCallvirt.CreateDelegate(typeof(Func<MultiInterfaceImpl, int[,], string>));
     string cvRes = cvFn(impl, new int[2, 3]);
     assert(!string.IsNullOrEmpty(cvRes), $"JIT ownerless DynamicMethod ldarg+callvirt (class-accessors.c:92 regression) returned '{cvRes}'");
+
+    // 12h. Regression test for StardewDruid OnMapLoad silent crash on iOS's 1 MB UIKit main-thread stack:
+    //      Emits a 5,040-element Dictionary<int, List<List<int>>> collection initializer (~15,120 List.Add calls
+    //      and ~15,180 dup instructions, matching Atoll/Gate and exceeding Grove/Temple/Sanctuary) + try/finally,
+    //      then JIT-compiles and executes it on a dedicated 1 MB stack thread (matching iOS UIKit main thread).
+    //      Unpatched Mono 9.0.22 inlines List<T>.Add unboundedly (~45,000 BBs) and silently stack-overflows
+    //      inside recursive df_visit() / giant unshared local frames.
+    {
+        const int rows = 60;
+        const int cols = 84; // 5,040 inner lists => 15,120 List.Add + 15,180 dup
+        var ab = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName("SvStardewDruidMapInitTest"),
+            System.Reflection.Emit.AssemblyBuilderAccess.RunAndCollect);
+        var mb = ab.DefineDynamicModule("m");
+        var tb = mb.DefineType("HugeMapInit",
+            System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.Abstract | System.Reflection.TypeAttributes.Sealed);
+        var met = tb.DefineMethod("BuildHugeMapCodes",
+            System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static,
+            typeof(long), Type.EmptyTypes);
+        var il = met.GetILGenerator();
+
+        var dictType = typeof(Dictionary<int, List<List<int>>>);
+        var outerType = typeof(List<List<int>>);
+        var innerType = typeof(List<int>);
+        var dictCtor = dictType.GetConstructor(Type.EmptyTypes)!;
+        var dictSetItem = dictType.GetMethod("set_Item", new[] { typeof(int), outerType })!;
+        var dictClear = dictType.GetMethod(nameof(Dictionary<int, List<List<int>>>.Clear))!;
+        var outerCtor = outerType.GetConstructor(Type.EmptyTypes)!;
+        var outerAdd = outerType.GetMethod(nameof(List<List<int>>.Add), new[] { innerType })!;
+        var innerCtor = innerType.GetConstructor(Type.EmptyTypes)!;
+        var innerAdd = innerType.GetMethod(nameof(List<int>.Add), new[] { typeof(int) })!;
+        var sumHelper = typeof(DualMapJitExerciser).GetMethod(nameof(DualMapJitExerciser.SumMapCodes))!;
+
+        var locDict = il.DeclareLocal(dictType);
+        var locSum = il.DeclareLocal(typeof(long));
+
+        il.Emit(System.Reflection.Emit.OpCodes.Newobj, dictCtor);
+        long expectedSum = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            il.Emit(System.Reflection.Emit.OpCodes.Dup);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4, r);
+            il.Emit(System.Reflection.Emit.OpCodes.Newobj, outerCtor);
+            for (int c = 0; c < cols; c++)
+            {
+                int tileType = (r + c) % 7 + 1;
+                expectedSum += c + tileType;
+                il.Emit(System.Reflection.Emit.OpCodes.Dup);
+                il.Emit(System.Reflection.Emit.OpCodes.Newobj, innerCtor);
+                il.Emit(System.Reflection.Emit.OpCodes.Dup);
+                il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4, c);
+                il.Emit(System.Reflection.Emit.OpCodes.Callvirt, innerAdd);
+                il.Emit(System.Reflection.Emit.OpCodes.Dup);
+                il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4, tileType);
+                il.Emit(System.Reflection.Emit.OpCodes.Callvirt, innerAdd);
+                il.Emit(System.Reflection.Emit.OpCodes.Callvirt, outerAdd);
+            }
+            il.Emit(System.Reflection.Emit.OpCodes.Callvirt, dictSetItem);
+        }
+        il.Emit(System.Reflection.Emit.OpCodes.Stloc, locDict);
+
+        il.Emit(System.Reflection.Emit.OpCodes.Ldc_I8, 0L);
+        il.Emit(System.Reflection.Emit.OpCodes.Stloc, locSum);
+        il.BeginExceptionBlock();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldloc, locDict);
+        il.Emit(System.Reflection.Emit.OpCodes.Call, sumHelper);
+        il.Emit(System.Reflection.Emit.OpCodes.Stloc, locSum);
+        il.BeginFinallyBlock();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldloc, locDict);
+        il.Emit(System.Reflection.Emit.OpCodes.Callvirt, dictClear);
+        il.EndExceptionBlock();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldloc, locSum);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+
+        var created = tb.CreateType()!;
+        var targetMethod = created.GetMethod("BuildHugeMapCodes")!;
+
+        long actualSum = -1;
+        Exception? threadEx = null;
+        var t = new Thread(() =>
+        {
+            try
+            {
+                var fn = (Func<long>)targetMethod.CreateDelegate(typeof(Func<long>));
+                actualSum = fn();
+            }
+            catch (Exception ex) { threadEx = ex; }
+        }, maxStackSize: 1024 * 1024);
+        t.Start();
+        t.Join();
+        assert(threadEx == null && actualSum == expectedSum,
+            $"JIT 5,040-element StardewDruid map initializer on 1 MB stack returned {actualSum} (expected {expectedSum}, err={threadEx?.Message ?? "none"})");
+    }
+
+    // 12i. Deep 24,000+ BB linear CFG inside a finally block with an unreachable BB, compiled & run on a 1 MB stack:
+    //      Directly exercises iterative df_visit(), compute_reachable(), and liveness.c visit_bb() so no deep
+    //      branch/switch method can ever stack-overflow iOS's 1 MB UIKit main-thread stack during JIT compilation.
+    {
+        const int branches = 12000;
+        var ab = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(
+            new AssemblyName("SvDeepCfg1MbTest"),
+            System.Reflection.Emit.AssemblyBuilderAccess.RunAndCollect);
+        var mb = ab.DefineDynamicModule("m");
+        var tb = mb.DefineType("DeepCfgType",
+            System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.Abstract | System.Reflection.TypeAttributes.Sealed);
+        var met = tb.DefineMethod("RunDeepCfg",
+            System.Reflection.MethodAttributes.Public | System.Reflection.MethodAttributes.Static,
+            typeof(int), new[] { typeof(int) });
+        var il = met.GetILGenerator();
+        var locRes = il.DeclareLocal(typeof(int));
+
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Stloc, locRes);
+
+        // Unreachable block so mono_bb_ordering triggers compute_reachable() over the full 24,000+ BB graph.
+        var afterDead = il.DefineLabel();
+        il.Emit(System.Reflection.Emit.OpCodes.Br_S, afterDead);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Pop);
+        il.MarkLabel(afterDead);
+
+        il.BeginExceptionBlock();
+        il.Emit(System.Reflection.Emit.OpCodes.Nop);
+        il.BeginFinallyBlock();
+        for (int i = 0; i < branches; i++)
+        {
+            var skip = il.DefineLabel();
+            il.Emit(System.Reflection.Emit.OpCodes.Ldloc, locRes);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Blt_S, skip);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldloc, locRes);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4_1);
+            il.Emit(System.Reflection.Emit.OpCodes.Add);
+            il.Emit(System.Reflection.Emit.OpCodes.Stloc, locRes);
+            il.MarkLabel(skip);
+        }
+        il.EndExceptionBlock();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldloc, locRes);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+
+        var created = tb.CreateType()!;
+        var targetMethod = created.GetMethod("RunDeepCfg")!;
+
+        int cfgRes = -1;
+        Exception? cfgEx = null;
+        var t = new Thread(() =>
+        {
+            try
+            {
+                var fn = (Func<int, int>)targetMethod.CreateDelegate(typeof(Func<int, int>));
+                cfgRes = fn(5);
+            }
+            catch (Exception ex) { cfgEx = ex; }
+        }, maxStackSize: 1024 * 1024);
+        t.Start();
+        t.Join();
+        assert(cfgEx == null && cfgRes == 5 + branches,
+            $"JIT 24,000+ BB deep CFG (df_visit/compute_reachable/visit_bb) on 1 MB stack returned {cfgRes} (expected {5 + branches}, err={cfgEx?.Message ?? "none"})");
+    }
 }
 
 public class FakeContentManagerBase
@@ -661,6 +820,19 @@ public static class DualMapJitExerciser
     {
         var list = new List<T>(2) { val };
         return list[0];
+    }
+
+    public static long SumMapCodes(Dictionary<int, List<List<int>>> codes)
+    {
+        long total = 0;
+        foreach (var kvp in codes)
+        {
+            foreach (var pair in kvp.Value)
+            {
+                total += pair[0] + pair[1];
+            }
+        }
+        return total;
     }
 
     public static int ExceptionFilterAndRethrow(int code)

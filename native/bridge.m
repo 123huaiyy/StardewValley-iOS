@@ -123,6 +123,7 @@ static struct sigaction g_prev_actions[NSIG];
 static const int g_crash_signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS };
 static volatile sig_atomic_t g_crash_reports = 0;
 static NSUncaughtExceptionHandler *g_prev_exception_handler = NULL;
+static uint8_t g_alt_stack[128 * 1024] __attribute__((aligned(16)));
 
 static void raw_write(int fd, const char *s) {
     size_t len = strlen(s);
@@ -181,10 +182,27 @@ static void crash_handler(int sig, siginfo_t *info, void *context) {
 #if defined(__arm64__)
         ucontext_t *uc = (ucontext_t *)context;
         if (uc && uc->uc_mcontext) {
+            uint64_t sp_val = uc->uc_mcontext->__ss.__sp;
             raw_write(fd, "pc "); raw_hex(fd, uc->uc_mcontext->__ss.__pc);
             raw_write(fd, " lr "); raw_hex(fd, uc->uc_mcontext->__ss.__lr);
-            raw_write(fd, " sp "); raw_hex(fd, uc->uc_mcontext->__ss.__sp);
+            raw_write(fd, " sp "); raw_hex(fd, sp_val);
             raw_write(fd, "\n");
+            pthread_t self = pthread_self();
+            uintptr_t stack_top = (uintptr_t)pthread_get_stackaddr_np(self);
+            size_t stack_size = pthread_get_stacksize_np(self);
+            uintptr_t stack_bottom = (stack_top > stack_size) ? (stack_top - stack_size) : 0;
+            uintptr_t fault = (uintptr_t)(info ? info->si_addr : NULL);
+            if (stack_bottom != 0) {
+                raw_write(fd, "stack ["); raw_hex(fd, (uint64_t)stack_bottom);
+                raw_write(fd, " .. "); raw_hex(fd, (uint64_t)stack_top);
+                raw_write(fd, "] size "); raw_dec(fd, (long)stack_size);
+                uintptr_t guard_lo = (stack_bottom > 65536u) ? (stack_bottom - 65536u) : 0;
+                if ((sp_val != 0 && sp_val <= (uint64_t)(stack_bottom + 4096u)) ||
+                    (fault != 0 && fault >= guard_lo && fault <= stack_bottom + 4096u)) {
+                    raw_write(fd, " *** STACK OVERFLOW ***");
+                }
+                raw_write(fd, "\n");
+            }
         }
 #endif
         void *frames[64];
@@ -215,6 +233,13 @@ static void uncaught_objc_exception(NSException *ex) {
 }
 
 static void install_crash_logger(void) {
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = g_alt_stack;
+    ss.ss_size = sizeof(g_alt_stack);
+    ss.ss_flags = 0;
+    int alt_ok = (sigaltstack(&ss, NULL) == 0);
+
     for (size_t i = 0; i < sizeof(g_crash_signals) / sizeof(g_crash_signals[0]); i++) {
         int sig = g_crash_signals[i];
         struct sigaction sa;
@@ -226,7 +251,9 @@ static void install_crash_logger(void) {
     }
     g_prev_exception_handler = NSGetUncaughtExceptionHandler();
     NSSetUncaughtExceptionHandler(&uncaught_objc_exception);
-    sv_blog("crash logger installed");
+    sv_blog("crash logger installed (altstack=%s, main_stack=%zuKB)",
+            alt_ok ? "128KB" : "failed",
+            pthread_get_stacksize_np(pthread_self()) >> 10);
 }
 
 static _Atomic int g_mem_warning_flag = 0;
