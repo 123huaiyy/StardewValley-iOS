@@ -427,15 +427,17 @@ static uint32_t encode_etc_subblock(const uint8_t rgb[16][3], const uint8_t idx[
         int err = 0;
         uint8_t codes[8];
         for (int k = 0; k < 8; k++) {
+            int i = idx[k];
             int d = delta3[k];
             uint8_t code;
-            if (d >= 0)
+            if (d > 0)
                 code = (d > mid3) ? 1u : 0u;
-            else
+            else if (d < 0)
                 code = (-d > mid3) ? 3u : 2u;
+            else
+                code = (rgb[i][0] == 0 && rgb[i][1] == 0 && rgb[i][2] == 0) ? 2u : 0u;
             codes[k] = code;
             int m = kEtcModTable[cw][code];
-            int i = idx[k];
             int er = sv_clamp255(br + m) - (int)rgb[i][0];
             int eg = sv_clamp255(bg + m) - (int)rgb[i][1];
             int eb = sv_clamp255(bb + m) - (int)rgb[i][2];
