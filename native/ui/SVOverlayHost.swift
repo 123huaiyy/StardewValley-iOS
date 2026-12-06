@@ -52,6 +52,7 @@ final class SVOverlayState: ObservableObject {
     static let shared = SVOverlayState()
 
     @Published var isModManagerPresented: Bool = false
+    @Published var isEditingLayout: Bool = false
     @Published var isHudHidden: Bool = false
     @Published var controllerConnected: Bool = false
     @Published var showModHotkeys: Bool = true
@@ -313,13 +314,17 @@ final class SVOverlayState: ObservableObject {
         controlMode = 0
         autoAttackEnabled = true
         showModHotkeys = true
-        hudOpacity = 0.72
+        hudOpacity = 0.78
         hudScale = 1.0
         viewScalePreset = 0
         customZoomLevel = 1.15
         customUiScale = 1.00
         isHudHidden = false
-        showToast("已恢复默认触控与界面比例配置")
+        SVTouchLayoutStore.shared.theme = .woodMinimal
+        SVTouchLayoutStore.shared.hapticsEnabled = true
+        SVTouchLayoutStore.shared.snapToGrid = true
+        SVTouchLayoutStore.shared.applyPreset(.minimalGamepad)
+        showToast("已恢复默认星露谷简约手柄与界面比例配置")
     }
 }
 
@@ -329,6 +334,7 @@ final class SVOverlayHost {
     private var overlayContainer: SVPassthroughView?
     private var hostingController: UIHostingController<SVRootOverlayView>?
     private weak var presentedModManager: UIViewController?
+    private weak var presentedEditorSheet: UIViewController?
     private var isPromptingText = false
     private var hudHitRects: [String: CGRect] = [:]
     private var gameLoopStarted = false
@@ -371,6 +377,9 @@ final class SVOverlayHost {
     }
 
     func isPointInHud(_ windowPoint: CGPoint) -> Bool {
+        if SVOverlayState.shared.isEditingLayout {
+            return true
+        }
         for rect in hudHitRects.values {
             if !rect.isEmpty && rect.insetBy(dx: -6, dy: -6).contains(windowPoint) {
                 return true
@@ -392,7 +401,7 @@ final class SVOverlayHost {
                 container.frame = win.bounds
                 self.hostingController?.view.frame = container.bounds
             }
-            container.isHidden = SVOverlayState.shared.isModManagerPresented
+            container.isHidden = SVOverlayState.shared.isModManagerPresented || self.presentedEditorSheet != nil
             container.alpha = 1.0
             container.layer.zPosition = 10000
             if win.subviews.last !== container {
@@ -477,6 +486,50 @@ final class SVOverlayHost {
                 self?.ensureOverlayOnTop(in: nil)
             }
             self.presentedModManager = modal
+            presenter.present(modal, animated: true)
+        }
+    }
+
+    /// Closes the Mod/Settings modal (if open) and enters live on-screen custom button layout editing over the game.
+    func openLayoutEditor() {
+        DispatchQueue.main.async {
+            let enterEdit = {
+                SVOverlayState.shared.isHudHidden = false
+                SVOverlayState.shared.isEditingLayout = true
+                sv_sdl_reset_touches()
+                self.overlayContainer?.isHidden = false
+                self.ensureOverlayOnTop(in: nil)
+            }
+            if let existing = self.presentedModManager, existing.presentingViewController != nil {
+                existing.dismiss(animated: true) {
+                    SVOverlayState.shared.isModManagerPresented = false
+                    self.presentedModManager = nil
+                    enterEdit()
+                }
+            } else {
+                enterEdit()
+            }
+        }
+    }
+
+    /// Presents a landscape-locked SwiftUI sheet from the host window's root VC while temporarily hiding the HUD overlay.
+    func presentEditorSheet<Content: View>(_ content: Content) {
+        DispatchQueue.main.async {
+            if let existing = self.presentedEditorSheet, existing.presentingViewController != nil {
+                return
+            }
+            guard let presenter = self.topPresenter() else { return }
+            self.overlayContainer?.isHidden = true
+            sv_sdl_reset_touches()
+            let modal = SVLandscapeHostingController(rootView: content)
+            modal.modalPresentationStyle = .pageSheet
+            modal.onDismiss = { [weak self] in
+                self?.presentedEditorSheet = nil
+                self?.overlayContainer?.isHidden = SVOverlayState.shared.isModManagerPresented
+                sv_sdl_reset_touches()
+                self?.ensureOverlayOnTop(in: nil)
+            }
+            self.presentedEditorSheet = modal
             presenter.present(modal, animated: true)
         }
     }

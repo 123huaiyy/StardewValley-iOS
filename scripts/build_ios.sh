@@ -222,6 +222,7 @@ fi
     -parse-as-library -whole-module-optimization \
     -emit-object -o "$WORK/sv_ui.o" \
     "$ROOT/native/ui/SVOverlayHost.swift" \
+    "$ROOT/native/ui/SVVirtualGamepadLayout.swift" \
     "$ROOT/native/ui/SVTouchOverlay.swift" \
     "$ROOT/native/ui/SVLCModHubBridge.swift" \
     "$ROOT/native/ui/SVModManagerView.swift" \

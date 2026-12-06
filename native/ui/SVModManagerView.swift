@@ -463,6 +463,7 @@ final class SVModStore: ObservableObject {
 
 struct SVModManagerView: View {
     @ObservedObject var state: SVOverlayState
+    @ObservedObject private var layoutStore = SVTouchLayoutStore.shared
     @StateObject private var store = SVModStore()
     @State private var selectedTab = 0
     @State private var searchQuery = ""
@@ -520,8 +521,17 @@ struct SVModManagerView: View {
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("返回游戏") { dismiss() }
-                        .fontWeight(.semibold)
+                    HStack(spacing: 12) {
+                        Button {
+                            SVOverlayHost.shared.openLayoutEditor()
+                        } label: {
+                            Label("手柄排版", systemImage: "gamecontroller.fill")
+                        }
+                        .tint(.orange)
+
+                        Button("返回游戏") { dismiss() }
+                            .fontWeight(.semibold)
+                    }
                 }
             }
         }
@@ -755,23 +765,75 @@ struct SVModManagerView: View {
 
     private var diagnosticsAndTouchTab: some View {
         List {
-            Section("触控操作设置") {
+            Section("星露谷简约虚拟手柄与自定义排版") {
+                Button {
+                    SVOverlayHost.shared.openLayoutEditor()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "gamecontroller.fill")
+                            .font(.title3)
+                            .foregroundColor(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("进入可视化自定义按键排版")
+                                .font(.body.weight(.semibold))
+                                .foregroundColor(.primary)
+                            Text("自由拖拽位置 · 单独调大小/透明 · 自定义添加或删除任意按键（当前 \(layoutStore.controls.count) 个）")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Picker("按键星露谷风格", selection: $layoutStore.theme) {
+                    ForEach(SVHudTheme.allCases) { t in
+                        Text(t.displayName).tag(t)
+                    }
+                }
+
+                Menu {
+                    ForEach(SVLayoutPreset.allCases) { preset in
+                        Button {
+                            layoutStore.applyPreset(preset)
+                            state.showToast("已应用预设：\(preset.displayName)", duration: 2.0)
+                        } label: {
+                            Text("\(preset.displayName) — \(preset.subtitle)")
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Text("一键切换手柄预设")
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Text("4 套方案")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
                 Picker("操控模式", selection: $state.controlMode) {
-                    Text("混合（点触 + 摇杆）").tag(0)
+                    Text("混合（点触 + 虚拟手柄）").tag(0)
                     Text("纯虚拟手柄").tag(1)
-                    Text("点触寻路优先").tag(2)
+                    Text("点触寻路优先（隐藏摇杆/十字键）").tag(2)
                 }
                 Toggle("矿洞自动攻击附近怪物", isOn: $state.autoAttackEnabled)
-                Toggle("显示左下角 PC 模组快捷键栏 (F1/F2/Tab)", isOn: $state.showModHotkeys)
+                Toggle("虚拟按键轻震动反馈", isOn: $layoutStore.hapticsEnabled)
+                Toggle("排版时启用网格对齐", isOn: $layoutStore.snapToGrid)
                 VStack(alignment: .leading) {
-                    Text("按键透明度: \(Int(state.hudOpacity * 100))%").font(.caption)
+                    Text("全局按键透明度: \(Int(state.hudOpacity * 100))%").font(.caption)
                     Slider(value: $state.hudOpacity, in: 0.25...1.0)
                 }
                 VStack(alignment: .leading) {
-                    Text("按键缩放: \(Int(state.hudScale * 100))%").font(.caption)
+                    Text("全局按键缩放: \(Int(state.hudScale * 100))%").font(.caption)
                     Slider(value: $state.hudScale, in: 0.7...1.35)
                 }
-                Button("恢复默认触控布局") { state.resetDefaults() }
+                Button("恢复默认星露谷简约手柄布局") { state.resetDefaults() }
             }
 
             Section("实时性能、内存释放与渲染优化") {

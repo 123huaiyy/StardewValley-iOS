@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private struct SVHudHitRectsKey: PreferenceKey {
     static var defaultValue: [String: CGRect] = [:]
@@ -17,186 +18,1377 @@ private extension View {
     }
 }
 
+// ---- Root Overlay (Live Minimalist Stardew Gamepad + Live Layout Editor) ---
+
 struct SVRootOverlayView: View {
     @ObservedObject var state: SVOverlayState
+    @ObservedObject var layoutStore: SVTouchLayoutStore = .shared
     @State private var gearOffsetY: CGFloat = 0
 
-    private var shouldShowTouchControls: Bool {
-        !state.isHudHidden && !state.controllerConnected && state.controlMode != 2
+    private var visibleControls: [SVVirtualControlItem] {
+        guard !state.isHudHidden && !state.controllerConnected else { return [] }
+        if state.controlMode == 2 {
+            // Tap-to-move mode hides movement controls while keeping user's utility/action buttons available
+            return layoutStore.controls.filter { !$0.isMovementControl }
+        }
+        return layoutStore.controls
     }
 
     var body: some View {
-        ZStack {
-            // Left virtual joystick + right action buttons + bottom-left Mod hotkey bar
-            if shouldShowTouchControls {
-                VStack {
-                    Spacer()
-                    HStack(alignment: .bottom) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            if state.showModHotkeys {
-                                SVModHotkeyStrip()
-                                    .svHudHitRegion("hotkeys")
-                            }
-                            SVVirtualJoystick(diameter: 118 * state.hudScale)
-                                .svHudHitRegion("joystick")
-                        }
-                        .padding(.leading, 18)
-                        .padding(.bottom, 14)
-
-                        Spacer()
-
-                        SVActionCluster(scale: state.hudScale)
-                            .svHudHitRegion("actions")
-                            .padding(.trailing, 18)
-                            .padding(.bottom, 14)
-                    }
-                }
-                .opacity(state.hudOpacity)
-            } else if !state.isHudHidden && state.showModHotkeys && !state.controllerConnected {
-                // TapToMove mode still keeps compact Mod Hotkey Bar accessible
-                VStack {
-                    Spacer()
-                    HStack {
-                        SVModHotkeyStrip()
-                            .svHudHitRegion("hotkeys")
-                            .padding(.leading, 18)
-                            .padding(.bottom, 14)
-                        Spacer()
-                    }
-                }
-                .opacity(state.hudOpacity)
-            }
-
-            // Right-edge floating collapse button + Stardew-themed gear button
-            HStack {
-                Spacer()
-                VStack(spacing: 8) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            state.isHudHidden.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: state.isHudHidden ? "chevron.left" : "eye.slash")
-                                .font(.system(size: 11, weight: .bold))
-                            Text(state.isHudHidden ? "展开" : "隐藏")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            Capsule()
-                                .fill(Color(red: 0.25, green: 0.16, blue: 0.08).opacity(state.isHudHidden ? 0.50 : 0.82))
-                                .overlay(Capsule().stroke(Color(red: 0.85, green: 0.65, blue: 0.30).opacity(0.75), lineWidth: 1))
-                        )
-                    }
-
-                    Button {
-                        SVOverlayHost.shared.openModManager()
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color(red: 0.38, green: 0.23, blue: 0.10), Color(red: 0.22, green: 0.13, blue: 0.06)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-                                .frame(width: 44, height: 44)
-                                .overlay(Circle().stroke(Color(red: 0.94, green: 0.74, blue: 0.32), lineWidth: 1.8))
-                                .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 2)
-
-                            Image(systemName: "gearshape.fill")
-                                .font(.system(size: 20, weight: .semibold))
-                                .foregroundColor(Color(red: 1.0, green: 0.92, blue: 0.68))
-                        }
-                    }
-                    .opacity(state.isHudHidden ? 0.45 : 0.92)
-
-                    Button {
-                        state.requestMemoryPurge()
-                    } label: {
-                        let memColor: Color = state.liveMemoryRatio >= 0.85
-                            ? Color(red: 1.0, green: 0.42, blue: 0.38)
-                            : (state.liveMemoryRatio >= 0.72
-                                ? Color(red: 1.0, green: 0.80, blue: 0.36)
-                                : Color(red: 0.65, green: 0.94, blue: 0.68))
-                        let pillText: String = {
-                            let ram = state.liveMemoryShortText.isEmpty ? "释放" : state.liveMemoryShortText
-                            if state.liveFps > 0 {
-                                return "\(state.liveFps)f·\(ram)"
-                            }
-                            return ram
-                        }()
-                        HStack(spacing: 3) {
-                            Image(systemName: state.isJitEnabled ? "bolt.fill" : "sparkles")
-                                .font(.system(size: 10, weight: .bold))
-                            Text(pillText)
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .monospacedDigit()
-                        }
-                        .foregroundColor(memColor)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 5)
-                        .background(
-                            Capsule()
-                                .fill(Color(red: 0.20, green: 0.12, blue: 0.06).opacity(state.isHudHidden ? 0.50 : 0.84))
-                                .overlay(Capsule().stroke(memColor.opacity(0.75), lineWidth: 1))
-                        )
-                    }
-                    .opacity(state.isHudHidden ? 0.48 : 0.92)
-                }
-                .offset(y: gearOffsetY)
-                .svHudHitRegion("gear")
-                .gesture(
-                    DragGesture(minimumDistance: 6)
-                        .onChanged { val in
-                            gearOffsetY = max(-140, min(140, val.translation.height))
-                        }
-                )
-                .padding(.trailing, 10)
-            }
-
-            // Live startup & mod-loading progress banner (non-blocking)
-            if !state.loadingStatus.isEmpty {
-                VStack {
-                    SVLoadingStatusBanner(
-                        status: state.loadingStatus,
-                        progress: state.loadingProgress,
-                        elapsedSeconds: state.loadingElapsedSeconds,
-                        memoryText: state.loadingMemoryText,
-                        memoryRatio: state.loadingMemoryRatio
+        GeometryReader { geo in
+            ZStack {
+                if state.isEditingLayout {
+                    SVLayoutEditorOverlayView(
+                        state: state,
+                        layoutStore: layoutStore,
+                        canvasSize: geo.size
                     )
-                    .padding(.top, 14)
-                    Spacer()
-                }
-                .transition(.opacity)
-                .allowsHitTesting(false)
-            }
+                } else {
+                    // Live customizable Stardew Valley minimalist virtual gamepad controls
+                    ForEach(visibleControls) { item in
+                        let px = CGFloat(item.normX) * geo.size.width
+                        let py = CGFloat(item.normY) * geo.size.height
+                        SVLiveControlNode(
+                            item: item,
+                            theme: layoutStore.theme,
+                            globalScale: CGFloat(state.hudScale),
+                            layoutStore: layoutStore
+                        )
+                        .opacity(max(0.15, min(1.0, state.hudOpacity * item.opacityScale)))
+                        .svHudHitRegion("ctrl_\(item.id)")
+                        .position(x: px, y: py)
+                    }
 
-            // Toast notification banner
-            if let toast = state.toastMessage {
-                VStack {
-                    Text(toast)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(Color.black.opacity(0.78)))
-                        .padding(.top, state.loadingStatus.isEmpty ? 14 : 74)
-                    Spacer()
+                    // Right-edge floating Stardew wood utility bar (Hide / Gear / FPS·RAM)
+                    HStack {
+                        Spacer()
+                        VStack(spacing: 8) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    state.isHudHidden.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: state.isHudHidden ? "chevron.left" : "eye.slash")
+                                        .font(.system(size: 11, weight: .bold))
+                                    Text(state.isHudHidden ? "展开" : "隐藏")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(red: 0.25, green: 0.16, blue: 0.08).opacity(state.isHudHidden ? 0.50 : 0.82))
+                                        .overlay(Capsule().stroke(Color(red: 0.85, green: 0.65, blue: 0.30).opacity(0.75), lineWidth: 1))
+                                )
+                            }
+
+                            Button {
+                                SVOverlayHost.shared.openModManager()
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [Color(red: 0.38, green: 0.23, blue: 0.10), Color(red: 0.22, green: 0.13, blue: 0.06)],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                        .frame(width: 44, height: 44)
+                                        .overlay(Circle().stroke(Color(red: 0.94, green: 0.74, blue: 0.32), lineWidth: 1.8))
+                                        .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 2)
+
+                                    Image(systemName: "gearshape.fill")
+                                        .font(.system(size: 20, weight: .semibold))
+                                        .foregroundColor(Color(red: 1.0, green: 0.92, blue: 0.68))
+                                }
+                            }
+                            .opacity(state.isHudHidden ? 0.45 : 0.92)
+
+                            Button {
+                                state.requestMemoryPurge()
+                            } label: {
+                                let memColor: Color = state.liveMemoryRatio >= 0.85
+                                    ? Color(red: 1.0, green: 0.42, blue: 0.38)
+                                    : (state.liveMemoryRatio >= 0.72
+                                        ? Color(red: 1.0, green: 0.80, blue: 0.36)
+                                        : Color(red: 0.65, green: 0.94, blue: 0.68))
+                                let pillText: String = {
+                                    let ram = state.liveMemoryShortText.isEmpty ? "释放" : state.liveMemoryShortText
+                                    if state.liveFps > 0 {
+                                        return "\(state.liveFps)f·\(ram)"
+                                    }
+                                    return ram
+                                }()
+                                HStack(spacing: 3) {
+                                    Image(systemName: state.isJitEnabled ? "bolt.fill" : "sparkles")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text(pillText)
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .monospacedDigit()
+                                }
+                                .foregroundColor(memColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(red: 0.20, green: 0.12, blue: 0.06).opacity(state.isHudHidden ? 0.50 : 0.84))
+                                        .overlay(Capsule().stroke(memColor.opacity(0.75), lineWidth: 1))
+                                )
+                            }
+                            .opacity(state.isHudHidden ? 0.48 : 0.92)
+                        }
+                        .offset(y: gearOffsetY)
+                        .svHudHitRegion("gear")
+                        .gesture(
+                            DragGesture(minimumDistance: 6)
+                                .onChanged { val in
+                                    gearOffsetY = max(-140, min(140, val.translation.height))
+                                }
+                        )
+                        .padding(.trailing, 10)
+                    }
                 }
-                .transition(.opacity)
-                .allowsHitTesting(false)
+
+                // Live startup & mod-loading progress banner (non-blocking)
+                if !state.loadingStatus.isEmpty {
+                    VStack {
+                        SVLoadingStatusBanner(
+                            status: state.loadingStatus,
+                            progress: state.loadingProgress,
+                            elapsedSeconds: state.loadingElapsedSeconds,
+                            memoryText: state.loadingMemoryText,
+                            memoryRatio: state.loadingMemoryRatio
+                        )
+                        .padding(.top, 14)
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
+
+                // Toast notification banner
+                if let toast = state.toastMessage {
+                    VStack {
+                        Text(toast)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(Color(red: 1.0, green: 0.96, blue: 0.86))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(
+                                Capsule()
+                                    .fill(Color(red: 0.20, green: 0.12, blue: 0.06).opacity(0.92))
+                                    .overlay(Capsule().stroke(Color(red: 0.92, green: 0.74, blue: 0.36).opacity(0.8), lineWidth: 1))
+                            )
+                            .padding(.top, state.loadingStatus.isEmpty ? (state.isEditingLayout ? 60 : 14) : 74)
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
+        .ignoresSafeArea()
         .onPreferenceChange(SVHudHitRectsKey.self) { rects in
             SVOverlayHost.shared.updateHudHitRects(rects)
         }
     }
 }
+
+// ---- Live Control Node Dispatcher ------------------------------------------
+
+private struct SVLiveControlNode: View {
+    let item: SVVirtualControlItem
+    let theme: SVHudTheme
+    let globalScale: CGFloat
+    let layoutStore: SVTouchLayoutStore
+
+    var body: some View {
+        let effScale = globalScale * CGFloat(item.sizeScale)
+        switch item.kind {
+        case .joystick:
+            SVStardewJoystickView(diameter: item.kind.baseSize.width * effScale, theme: theme, isInteractive: true)
+        case .dpad:
+            SVStardewDPadView(size: item.kind.baseSize.width * effScale, theme: theme, isInteractive: true)
+        case .faceButton, .shoulderButton, .miniButton:
+            SVStardewButtonView(item: item, theme: theme, scale: effScale, isInteractive: true, layoutStore: layoutStore)
+        }
+    }
+}
+
+// ---- Minimalist Stardew Valley Styled Controls -----------------------------
+
+/// Minimalist Stardew wood-compass analog stick (maps smoothly to WASD)
+private struct SVStardewJoystickView: View {
+    let diameter: CGFloat
+    let theme: SVHudTheme
+    let isInteractive: Bool
+    @State private var knobOffset: CGSize = .zero
+    @State private var isActive = false
+
+    var body: some View {
+        let radius = diameter * 0.5
+        let maxTravel = radius * 0.58
+        let knobDia = diameter * 0.40
+
+        ZStack {
+            // Subtle outer wooden track ring
+            Circle()
+                .fill(theme.joystickTrackFill)
+                .frame(width: diameter, height: diameter)
+                .overlay(
+                    Circle()
+                        .stroke(theme.outerBorder, lineWidth: 2.0)
+                )
+                .overlay(
+                    Circle()
+                        .inset(by: 2.0)
+                        .stroke(theme.innerRim, lineWidth: 1.0)
+                )
+
+            // Minimalist 4-way compass ticks
+            ForEach(0..<4, id: \.self) { idx in
+                Capsule()
+                    .fill(theme.innerRim.opacity(0.75))
+                    .frame(width: 2.2, height: max(4, diameter * 0.065))
+                    .offset(y: -(radius - max(7, diameter * 0.085)))
+                    .rotationEffect(.degrees(Double(idx) * 90))
+            }
+
+            // Minimalist wood-gold thumb cap
+            Circle()
+                .fill(
+                    LinearGradient(
+                        colors: [theme.joystickKnobTop, theme.joystickKnobBottom],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: knobDia, height: knobDia)
+                .overlay(
+                    Circle()
+                        .stroke(theme.outerBorder, lineWidth: 1.6)
+                )
+                .overlay(
+                    Circle()
+                        .inset(by: 3)
+                        .stroke(theme.innerRim.opacity(isActive ? 0.95 : 0.65), lineWidth: 1.0)
+                )
+                .shadow(color: .black.opacity(0.32), radius: 3, x: 0, y: 1.5)
+                .scaleEffect(isActive ? 1.06 : 1.0)
+                .offset(knobOffset)
+        }
+        .frame(width: diameter, height: diameter)
+        .contentShape(Circle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard isInteractive else { return }
+                    isActive = true
+                    let dx = value.location.x - radius
+                    let dy = value.location.y - radius
+                    let dist = hypot(dx, dy)
+                    let clamped = min(dist, maxTravel)
+                    let angle = atan2(dy, dx)
+                    let ox = cos(angle) * clamped
+                    let oy = sin(angle) * clamped
+                    knobOffset = CGSize(width: ox, height: oy)
+                    sv_input_set_joystick(Float(ox / maxTravel), Float(oy / maxTravel))
+                }
+                .onEnded { _ in
+                    guard isInteractive else { return }
+                    withAnimation(.spring(response: 0.16, dampingFraction: 0.72)) {
+                        knobOffset = .zero
+                        isActive = false
+                    }
+                    sv_input_set_joystick(0, 0)
+                }
+        )
+        .onDisappear {
+            if isInteractive {
+                sv_input_set_joystick(0, 0)
+            }
+        }
+    }
+}
+
+/// Unified wooden cross silhouette for Stardew D-Pad
+private struct SVWoodCrossShape: Shape {
+    var armRatio: CGFloat = 0.35
+    var corner: CGFloat = 7
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let armW = w * armRatio
+        let armH = h * armRatio
+        let x0 = (w - armW) * 0.5
+        let y0 = (h - armH) * 0.5
+        let c = min(corner, armW * 0.32)
+
+        var p = Path()
+        // Horizontal bar
+        p.addRoundedRect(in: CGRect(x: 0, y: y0, width: w, height: armH), cornerSize: CGSize(width: c, height: c))
+        // Vertical bar
+        p.addRoundedRect(in: CGRect(x: x0, y: 0, width: armW, height: h), cornerSize: CGSize(width: c, height: c))
+        return p
+    }
+}
+
+/// Smooth 8-way slide Stardew wooden D-Pad (maps cleanly to W/A/S/D)
+private struct SVStardewDPadView: View {
+    let size: CGFloat
+    let theme: SVHudTheme
+    let isInteractive: Bool
+
+    @State private var upHeld = false
+    @State private var downHeld = false
+    @State private var leftHeld = false
+    @State private var rightHeld = false
+
+    private func applyDirections(u: Bool, d: Bool, l: Bool, r: Bool) {
+        if u != upHeld { upHeld = u; sv_input_push_key(26, 119, u ? 1 : 0) }
+        if d != downHeld { downHeld = d; sv_input_push_key(22, 115, d ? 1 : 0) }
+        if l != leftHeld { leftHeld = l; sv_input_push_key(4, 97, l ? 1 : 0) }
+        if r != rightHeld { rightHeld = r; sv_input_push_key(7, 100, r ? 1 : 0) }
+    }
+
+    var body: some View {
+        let center = size * 0.5
+        let arm = size * 0.34
+        let chevronOffset = size * 0.33
+        let chevronSize = max(9, size * 0.115)
+
+        ZStack {
+            SVWoodCrossShape(armRatio: 0.35, corner: max(5, size * 0.065))
+                .fill(
+                    LinearGradient(
+                        colors: [theme.fillTop, theme.fillBottom],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .overlay(
+                    SVWoodCrossShape(armRatio: 0.35, corner: max(5, size * 0.065))
+                        .stroke(theme.outerBorder, lineWidth: 1.8)
+                )
+                .shadow(color: .black.opacity(0.32), radius: 3, x: 0, y: 1.5)
+
+            // Center subtle wooden pivot dot
+            Circle()
+                .fill(theme.outerBorder.opacity(0.45))
+                .frame(width: arm * 0.36, height: arm * 0.36)
+                .overlay(Circle().stroke(theme.innerRim.opacity(0.5), lineWidth: 0.8))
+
+            // Cardinal minimalist directional indicators
+            Image(systemName: "arrowtriangle.up.fill")
+                .font(.system(size: chevronSize))
+                .foregroundColor(upHeld ? SVButtonAccent.gold.tintColor : theme.primaryText.opacity(0.75))
+                .offset(y: -chevronOffset)
+
+            Image(systemName: "arrowtriangle.down.fill")
+                .font(.system(size: chevronSize))
+                .foregroundColor(downHeld ? SVButtonAccent.gold.tintColor : theme.primaryText.opacity(0.75))
+                .offset(y: chevronOffset)
+
+            Image(systemName: "arrowtriangle.left.fill")
+                .font(.system(size: chevronSize))
+                .foregroundColor(leftHeld ? SVButtonAccent.gold.tintColor : theme.primaryText.opacity(0.75))
+                .offset(x: -chevronOffset)
+
+            Image(systemName: "arrowtriangle.right.fill")
+                .font(.system(size: chevronSize))
+                .foregroundColor(rightHeld ? SVButtonAccent.gold.tintColor : theme.primaryText.opacity(0.75))
+                .offset(x: chevronOffset)
+        }
+        .frame(width: size, height: size)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard isInteractive else { return }
+                    let dx = value.location.x - center
+                    let dy = value.location.y - center
+                    let dead = size * 0.10
+                    let u = dy < -dead && abs(dy) > abs(dx) * 0.42
+                    let d = dy > dead && abs(dy) > abs(dx) * 0.42
+                    let l = dx < -dead && abs(dx) > abs(dy) * 0.42
+                    let r = dx > dead && abs(dx) > abs(dy) * 0.42
+                    applyDirections(u: u, d: d, l: l, r: r)
+                }
+                .onEnded { _ in
+                    guard isInteractive else { return }
+                    applyDirections(u: false, d: false, l: false, r: false)
+                }
+        )
+        .onDisappear {
+            if isInteractive {
+                applyDirections(u: false, d: false, l: false, r: false)
+            }
+        }
+    }
+}
+
+/// Minimalist Stardew Valley wood-styled Face / Shoulder / Mini button
+private struct SVStardewButtonView: View {
+    let item: SVVirtualControlItem
+    let theme: SVHudTheme
+    let scale: CGFloat
+    let isInteractive: Bool
+    let layoutStore: SVTouchLayoutStore
+    @State private var isPressed = false
+
+    private var accentColor: Color {
+        item.accent.tintColor
+    }
+
+    var body: some View {
+        let base = item.kind.baseSize
+        let w = base.width * scale
+        let h = base.height * scale
+
+        Group {
+            switch item.kind {
+            case .faceButton:
+                ZStack {
+                    Circle()
+                        .fill(
+                            isPressed
+                            ? LinearGradient(colors: [theme.pressedFill, theme.pressedFill], startPoint: .top, endPoint: .bottom)
+                            : LinearGradient(colors: [theme.fillTop, theme.fillBottom], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        )
+                        .overlay(
+                            Circle().stroke(theme.outerBorder, lineWidth: 2.0)
+                        )
+                        .overlay(
+                            Circle()
+                                .inset(by: 2.2)
+                                .stroke(
+                                    (item.accent == .wood ? theme.innerRim : accentColor.opacity(theme == .parchmentLight ? 0.72 : 0.68)),
+                                    lineWidth: 1.35
+                                )
+                        )
+                        .shadow(color: .black.opacity(0.30), radius: 3, x: 0, y: 1.5)
+
+                    VStack(spacing: 0) {
+                        if let sym = item.symbolName, !sym.isEmpty {
+                            Image(systemName: sym)
+                                .font(.system(size: max(13, h * 0.34), weight: .bold))
+                                .foregroundColor(theme.primaryText)
+                        } else {
+                            Text(item.label)
+                                .font(.system(size: max(13, h * (item.sublabel.isEmpty ? 0.34 : 0.31)), weight: .heavy, design: .rounded))
+                                .foregroundColor(item.accent == .wood || theme == .parchmentLight ? theme.primaryText : accentColor.opacity(0.96))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.65)
+                        }
+                        if !item.sublabel.isEmpty {
+                            Text(item.sublabel)
+                                .font(.system(size: max(8.5, h * 0.165), weight: .semibold))
+                                .foregroundColor(theme.secondaryText)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .frame(width: w, height: h)
+                .contentShape(Circle())
+
+            case .shoulderButton:
+                let corner = max(7, h * 0.32)
+                ZStack {
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .fill(
+                            isPressed
+                            ? LinearGradient(colors: [theme.pressedFill, theme.pressedFill], startPoint: .top, endPoint: .bottom)
+                            : LinearGradient(colors: [theme.fillTop, theme.fillBottom], startPoint: .top, endPoint: .bottom)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                                .stroke(theme.outerBorder, lineWidth: 1.8)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: max(5, corner - 1.8), style: .continuous)
+                                .inset(by: 1.8)
+                                .stroke(
+                                    (item.accent == .wood ? theme.innerRim : accentColor.opacity(0.62)),
+                                    lineWidth: 1.0
+                                )
+                        )
+                        .shadow(color: .black.opacity(0.28), radius: 2.5, x: 0, y: 1.2)
+
+                    HStack(spacing: 4) {
+                        if let sym = item.symbolName, !sym.isEmpty {
+                            Image(systemName: sym)
+                                .font(.system(size: max(11, h * 0.38), weight: .bold))
+                                .foregroundColor(theme.primaryText)
+                        }
+                        Text(item.label)
+                            .font(.system(size: max(11, h * 0.38), weight: .heavy, design: .rounded))
+                            .foregroundColor(theme.primaryText)
+                            .lineLimit(1)
+                        if !item.sublabel.isEmpty {
+                            Text(item.sublabel)
+                                .font(.system(size: max(9, h * 0.28), weight: .medium))
+                                .foregroundColor(theme.secondaryText)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+                .frame(minWidth: w, height: h)
+                .fixedSize(horizontal: true, vertical: false)
+                .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+
+            case .miniButton, .joystick, .dpad:
+                let corner = max(6, h * 0.28)
+                ZStack {
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .fill(
+                            isPressed
+                            ? LinearGradient(colors: [theme.pressedFill, theme.pressedFill], startPoint: .top, endPoint: .bottom)
+                            : LinearGradient(colors: [theme.fillTop, theme.fillBottom], startPoint: .top, endPoint: .bottom)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                                .stroke(theme.outerBorder, lineWidth: 1.5)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: max(4, corner - 1.5), style: .continuous)
+                                .inset(by: 1.5)
+                                .stroke(
+                                    (item.accent == .wood ? theme.innerRim : accentColor.opacity(0.58)),
+                                    lineWidth: 0.9
+                                )
+                        )
+                        .shadow(color: .black.opacity(0.26), radius: 2, x: 0, y: 1)
+
+                    if let sym = item.symbolName, !sym.isEmpty {
+                        Image(systemName: sym)
+                            .font(.system(size: max(11, h * 0.42), weight: .bold))
+                            .foregroundColor(theme.primaryText)
+                            .padding(.horizontal, 8)
+                    } else {
+                        Text(item.label)
+                            .font(.system(size: max(10.5, h * 0.38), weight: .bold, design: .rounded))
+                            .foregroundColor(theme.primaryText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                    }
+                }
+                .frame(minWidth: w, height: h)
+                .fixedSize(horizontal: true, vertical: false)
+                .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            }
+        }
+        .scaleEffect(isPressed ? 0.91 : 1.0)
+        .animation(.easeOut(duration: 0.08), value: isPressed)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    guard isInteractive else { return }
+                    if !isPressed {
+                        isPressed = true
+                        layoutStore.fireLightHaptic()
+                        item.action.trigger(pressed: true)
+                    }
+                }
+                .onEnded { _ in
+                    guard isInteractive else { return }
+                    if isPressed {
+                        isPressed = false
+                        item.action.trigger(pressed: false)
+                    }
+                }
+        )
+        .onDisappear {
+            if isInteractive && isPressed {
+                isPressed = false
+                item.action.trigger(pressed: false)
+            }
+        }
+    }
+}
+
+// ---- Live On-Screen Visual Custom Layout Editor ----------------------------
+
+private struct SVLayoutEditorOverlayView: View {
+    @ObservedObject var state: SVOverlayState
+    @ObservedObject var layoutStore: SVTouchLayoutStore
+    let canvasSize: CGSize
+
+    @State private var selectedId: String? = nil
+
+    private var selectedControl: SVVirtualControlItem? {
+        guard let id = selectedId else { return nil }
+        return layoutStore.controls.first(where: { $0.id == id })
+    }
+
+    var body: some View {
+        ZStack {
+            // Subtle dim backdrop (tap empty area to deselect)
+            Color.black.opacity(0.24)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    selectedId = nil
+                }
+
+            // Optional crisp alignment grid
+            if layoutStore.snapToGrid {
+                Canvas { ctx, size in
+                    let stepX = size.width * 0.05
+                    let stepY = size.height * 0.05
+                    var path = Path()
+                    var x: CGFloat = stepX
+                    while x < size.width {
+                        path.move(to: CGPoint(x: x, y: 0))
+                        path.addLine(to: CGPoint(x: x, y: size.height))
+                        x += stepX
+                    }
+                    var y: CGFloat = stepY
+                    while y < size.height {
+                        path.move(to: CGPoint(x: 0, y: y))
+                        path.addLine(to: CGPoint(x: size.width, y: y))
+                        y += stepY
+                    }
+                    ctx.stroke(path, with: .color(Color(red: 1.0, green: 0.88, blue: 0.56).opacity(0.16)), lineWidth: 0.6)
+                }
+                .allowsHitTesting(false)
+            }
+
+            // Draggable, selectable, deletable virtual controls
+            ForEach(layoutStore.controls) { item in
+                SVEditableControlNode(
+                    item: item,
+                    isSelected: selectedId == item.id,
+                    theme: layoutStore.theme,
+                    globalScale: CGFloat(state.hudScale),
+                    globalOpacity: state.hudOpacity,
+                    canvasSize: canvasSize,
+                    snapToGrid: layoutStore.snapToGrid,
+                    layoutStore: layoutStore,
+                    onSelect: {
+                        selectedId = item.id
+                    },
+                    onDelete: {
+                        layoutStore.deleteControl(id: item.id)
+                        if selectedId == item.id { selectedId = nil }
+                    }
+                )
+            }
+
+            // Top Stardew wood floating editor bar + auto-flipping inspector bar
+            VStack(spacing: 8) {
+                editorTopBar
+                    .padding(.top, 10)
+                    .padding(.horizontal, 14)
+
+                if let sel = selectedControl, sel.normY > 0.64 {
+                    inspectorBar(for: sel)
+                        .padding(.horizontal, 14)
+                }
+
+                Spacer()
+
+                if let sel = selectedControl, sel.normY <= 0.64 {
+                    inspectorBar(for: sel)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
+                } else if selectedControl == nil {
+                    Text("拖拽任意按键排版 · 点选按键调大小 / 改键 / 删除 · 点「+ 添加」自由新增")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(Color(red: 1.0, green: 0.95, blue: 0.84))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(Color(red: 0.22, green: 0.13, blue: 0.06).opacity(0.88))
+                                .overlay(Capsule().stroke(Color(red: 0.92, green: 0.74, blue: 0.36).opacity(0.65), lineWidth: 1))
+                        )
+                        .padding(.bottom, 12)
+                }
+            }
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+    }
+
+    private var editorTopBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                SVOverlayHost.shared.presentEditorSheet(
+                    SVAddControlSheet(layoutStore: layoutStore) { added in
+                        selectedId = added.id
+                    }
+                )
+            } label: {
+                Label("添加按键", systemImage: "plus.circle.fill")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(Color(red: 0.18, green: 0.10, blue: 0.03))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color(red: 0.96, green: 0.78, blue: 0.34)))
+            }
+
+            Menu {
+                ForEach(SVHudTheme.allCases) { t in
+                    Button {
+                        layoutStore.theme = t
+                    } label: {
+                        Label(t.displayName, systemImage: layoutStore.theme == t ? "checkmark" : "paintpalette")
+                    }
+                }
+            } label: {
+                Label(layoutStore.theme.displayName, systemImage: "paintpalette.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(Color(red: 0.30, green: 0.18, blue: 0.09).opacity(0.9))
+                            .overlay(Capsule().stroke(Color(red: 0.88, green: 0.69, blue: 0.34).opacity(0.6), lineWidth: 1))
+                    )
+            }
+
+            Menu {
+                ForEach(SVLayoutPreset.allCases) { p in
+                    Button {
+                        layoutStore.applyPreset(p)
+                        selectedId = nil
+                        state.showToast("已切换预设：\(p.displayName)", duration: 1.8)
+                    } label: {
+                        Text(p.displayName)
+                    }
+                }
+            } label: {
+                Label("预设", systemImage: "square.grid.2x2")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(Color(red: 0.30, green: 0.18, blue: 0.09).opacity(0.9))
+                            .overlay(Capsule().stroke(Color(red: 0.88, green: 0.69, blue: 0.34).opacity(0.6), lineWidth: 1))
+                    )
+            }
+
+            Button {
+                layoutStore.snapToGrid.toggle()
+            } label: {
+                Label("网格", systemImage: "grid")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(layoutStore.snapToGrid ? Color(red: 0.20, green: 0.12, blue: 0.04) : Color(red: 1.0, green: 0.94, blue: 0.80))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(layoutStore.snapToGrid ? Color(red: 0.94, green: 0.78, blue: 0.42) : Color(red: 0.30, green: 0.18, blue: 0.09).opacity(0.9))
+                            .overlay(Capsule().stroke(Color(red: 0.88, green: 0.69, blue: 0.34).opacity(0.6), lineWidth: 1))
+                    )
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                layoutStore.persist()
+                state.isEditingLayout = false
+                sv_sdl_reset_touches()
+                state.showToast("✅ 已保存自定义手柄排版", duration: 2.0)
+            } label: {
+                Label("完成", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color(red: 0.25, green: 0.66, blue: 0.32)))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(red: 0.18, green: 0.11, blue: 0.05).opacity(0.92))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color(red: 0.90, green: 0.72, blue: 0.34).opacity(0.75), lineWidth: 1.2)
+                )
+                .shadow(color: .black.opacity(0.42), radius: 6, x: 0, y: 2)
+        )
+    }
+
+    private func inspectorBar(for item: SVVirtualControlItem) -> some View {
+        let sizeBinding = Binding<Double>(
+            get: { layoutStore.controls.first(where: { $0.id == item.id })?.sizeScale ?? item.sizeScale },
+            set: { newVal in
+                guard var cur = layoutStore.controls.first(where: { $0.id == item.id }) else { return }
+                cur.sizeScale = newVal
+                layoutStore.updateControl(cur)
+            }
+        )
+        let opacityBinding = Binding<Double>(
+            get: { layoutStore.controls.first(where: { $0.id == item.id })?.opacityScale ?? item.opacityScale },
+            set: { newVal in
+                guard var cur = layoutStore.controls.first(where: { $0.id == item.id }) else { return }
+                cur.opacityScale = newVal
+                layoutStore.updateControl(cur)
+            }
+        )
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.sublabel.isEmpty ? item.label : "\(item.label) · \(item.sublabel)")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
+                        .lineLimit(1)
+                    Text(item.action.shortDescription)
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(red: 0.92, green: 0.78, blue: 0.46))
+                        .lineLimit(1)
+                }
+                .frame(minWidth: 68, alignment: .leading)
+
+                HStack(spacing: 4) {
+                    Text("大小")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
+                    Slider(value: sizeBinding, in: 0.65...1.60, step: 0.05)
+                        .tint(Color(red: 0.94, green: 0.76, blue: 0.34))
+                        .frame(width: 82)
+                    Text("\(Int(sizeBinding.wrappedValue * 100))%")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(Color(red: 0.96, green: 0.86, blue: 0.62))
+                        .frame(width: 34)
+                }
+
+                HStack(spacing: 4) {
+                    Text("透明")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
+                    Slider(value: opacityBinding, in: 0.35...1.0, step: 0.05)
+                        .tint(Color(red: 0.52, green: 0.82, blue: 0.56))
+                        .frame(width: 72)
+                }
+
+                Button {
+                    if let latest = layoutStore.controls.first(where: { $0.id == item.id }) {
+                        SVOverlayHost.shared.presentEditorSheet(
+                            SVEditControlSheet(item: latest, layoutStore: layoutStore) {
+                                selectedId = nil
+                            }
+                        )
+                    }
+                } label: {
+                    Label("改键", systemImage: "slider.horizontal.3")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(Color(red: 1.0, green: 0.95, blue: 0.84))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color(red: 0.36, green: 0.24, blue: 0.12)))
+                }
+
+                Button {
+                    layoutStore.deleteControl(id: item.id)
+                    selectedId = nil
+                } label: {
+                    Label("删除", systemImage: "trash.fill")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.red.opacity(0.84)))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(red: 0.18, green: 0.11, blue: 0.05).opacity(0.94))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color(red: 0.95, green: 0.78, blue: 0.38).opacity(0.85), lineWidth: 1.2)
+                )
+                .shadow(color: .black.opacity(0.45), radius: 6, x: 0, y: 2)
+        )
+    }
+}
+
+private struct SVEditableControlNode: View {
+    let item: SVVirtualControlItem
+    let isSelected: Bool
+    let theme: SVHudTheme
+    let globalScale: CGFloat
+    let globalOpacity: Double
+    let canvasSize: CGSize
+    let snapToGrid: Bool
+    let layoutStore: SVTouchLayoutStore
+    let onSelect: () -> Void
+    let onDelete: () -> Void
+
+    @State private var dragDelta: CGSize = .zero
+
+    var body: some View {
+        let effScale = globalScale * CGFloat(item.sizeScale)
+        let baseX = CGFloat(item.normX) * canvasSize.width
+        let baseY = CGFloat(item.normY) * canvasSize.height
+        let clampedX = min(canvasSize.width * 0.96, max(canvasSize.width * 0.04, baseX + dragDelta.width))
+        let clampedY = min(canvasSize.height * 0.93, max(canvasSize.height * 0.08, baseY + dragDelta.height))
+
+        ZStack(alignment: .topTrailing) {
+            Group {
+                switch item.kind {
+                case .joystick:
+                    SVStardewJoystickView(diameter: item.kind.baseSize.width * effScale, theme: theme, isInteractive: false)
+                case .dpad:
+                    SVStardewDPadView(size: item.kind.baseSize.width * effScale, theme: theme, isInteractive: false)
+                case .faceButton, .shoulderButton, .miniButton:
+                    SVStardewButtonView(item: item, theme: theme, scale: effScale, isInteractive: false, layoutStore: layoutStore)
+                }
+            }
+            .opacity(max(0.25, min(1.0, globalOpacity * item.opacityScale)))
+            .allowsHitTesting(false)
+            .padding(5)
+            .overlay(
+                RoundedRectangle(cornerRadius: item.kind == .faceButton || item.kind == .joystick ? 999 : 12)
+                    .stroke(
+                        isSelected ? Color(red: 1.0, green: 0.84, blue: 0.34) : Color.white.opacity(0.35),
+                        style: StrokeStyle(lineWidth: isSelected ? 2.2 : 1.0, dash: [5, 3])
+                    )
+            )
+
+            if isSelected {
+                Button(action: onDelete) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundColor(.red)
+                        .background(Circle().fill(Color.white).frame(width: 15, height: 15))
+                }
+                .offset(x: 6, y: -6)
+            }
+        }
+        .position(x: clampedX, y: clampedY)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { val in
+                    onSelect()
+                    dragDelta = val.translation
+                }
+                .onEnded { val in
+                    var nx = Double((baseX + val.translation.width) / max(1, canvasSize.width))
+                    var ny = Double((baseY + val.translation.height) / max(1, canvasSize.height))
+                    nx = min(0.96, max(0.04, nx))
+                    ny = min(0.93, max(0.08, ny))
+                    if snapToGrid {
+                        nx = (nx / 0.02).rounded() * 0.02
+                        ny = (ny / 0.02).rounded() * 0.02
+                    }
+                    var updated = item
+                    updated.normX = nx
+                    updated.normY = ny
+                    dragDelta = .zero
+                    layoutStore.updateControl(updated)
+                }
+        )
+    }
+}
+
+// ---- Add Button & Custom Key Creator Sheet ---------------------------------
+
+struct SVAddControlSheet: View {
+    @ObservedObject var layoutStore: SVTouchLayoutStore
+    var onAdded: (SVVirtualControlItem) -> Void
+
+    @State private var tab = 0 // 0=快捷添加, 1=完全自定义, 2=已添加管理
+    @State private var customLabel = "F3"
+    @State private var customSublabel = ""
+    @State private var customKind: SVControlKind = .miniButton
+    @State private var customAccent: SVButtonAccent = .wood
+    @State private var selectedKeyIndex = 28 // F3
+    @State private var selectedModIndex = 0  // None
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 8) {
+                Picker("模式", selection: $tab) {
+                    Text("快捷添加").tag(0)
+                    Text("完全自定义按键").tag(1)
+                    Text("已添加 (\(layoutStore.controls.count))").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+
+                if tab == 0 {
+                    quickCatalogList
+                } else if tab == 1 {
+                    customKeyBuilderForm
+                } else {
+                    activeControlsList
+                }
+            }
+            .navigationTitle("添加 / 管理手柄按键")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var quickCatalogList: some View {
+        List {
+            Section("手柄核心按键（Gamepad）") {
+                ForEach(SVKeyCatalog.gamepadTemplates) { tpl in
+                    templateRow(tpl)
+                }
+            }
+            Section("星露谷快捷功能") {
+                ForEach(SVKeyCatalog.stardewTemplates) { tpl in
+                    templateRow(tpl)
+                }
+            }
+            Section("常用 PC 模组快捷键") {
+                ForEach(SVKeyCatalog.modHotkeyTemplates) { tpl in
+                    templateRow(tpl)
+                }
+            }
+        }
+    }
+
+    private func templateRow(_ tpl: SVControlTemplate) -> some View {
+        Button {
+            let added = layoutStore.addControl(tpl.makeItem())
+            onAdded(added)
+            dismiss()
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(tpl.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                    Text(tpl.detail)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Image(systemName: "plus.circle.fill")
+                    .foregroundColor(.green)
+                    .font(.title3)
+            }
+        }
+    }
+
+    private var customKeyBuilderForm: some View {
+        let keys = SVKeyCatalog.allKeyboardKeys
+        let mods = SVKeyCatalog.modifiers
+        let chosenKey = keys[min(max(0, selectedKeyIndex), keys.count - 1)]
+        let chosenMod = mods[min(max(0, selectedModIndex), mods.count - 1)]
+        let action: SVControlAction = chosenMod.scancode > 0
+            ? .keyCombo(modScancode: chosenMod.scancode, modKeycode: chosenMod.keycode, scancode: chosenKey.scancode, keycode: chosenKey.keycode)
+            : .key(scancode: chosenKey.scancode, keycode: chosenKey.keycode)
+        let previewItem = SVVirtualControlItem(
+            kind: customKind,
+            label: customLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? chosenKey.name : customLabel,
+            sublabel: customSublabel.trimmingCharacters(in: .whitespacesAndNewlines),
+            accent: customAccent,
+            action: action,
+            normX: 0.5,
+            normY: 0.45
+        )
+
+        return Form {
+            Section("实时星露谷样式预览") {
+                HStack {
+                    Spacer()
+                    SVStardewButtonView(
+                        item: previewItem,
+                        theme: layoutStore.theme,
+                        scale: 1.15,
+                        isInteractive: false,
+                        layoutStore: layoutStore
+                    )
+                    .padding(.vertical, 8)
+                    Spacer()
+                }
+                .listRowBackground(Color(red: 0.24, green: 0.42, blue: 0.22).opacity(0.35))
+            }
+
+            Section("按键外观") {
+                TextField("主文字（如 F3 / 刷物 / 瞬移）", text: $customLabel)
+                TextField("小副标题（可选，如 查物 / 菜单）", text: $customSublabel)
+                Picker("外观形状", selection: $customKind) {
+                    Text("简约小键").tag(SVControlKind.miniButton)
+                    Text("手柄圆键").tag(SVControlKind.faceButton)
+                    Text("肩键条").tag(SVControlKind.shoulderButton)
+                }
+                .pickerStyle(.segmented)
+                Picker("星露谷配色点缀", selection: $customAccent) {
+                    ForEach(SVButtonAccent.allCases) { a in
+                        Text(a.displayName).tag(a)
+                    }
+                }
+            }
+
+            Section("绑定键盘按键（支持 SMAPI 任意模组热键）") {
+                Picker("主按键", selection: $selectedKeyIndex) {
+                    ForEach(0..<keys.count, id: \.self) { idx in
+                        Text(keys[idx].name).tag(idx)
+                    }
+                }
+                .onChange(of: selectedKeyIndex) { newIdx in
+                    let newKeyName = keys[min(max(0, newIdx), keys.count - 1)].name
+                    if customLabel.isEmpty || keys.contains(where: { $0.name == customLabel }) {
+                        customLabel = newKeyName
+                    }
+                }
+                Picker("修饰组合键", selection: $selectedModIndex) {
+                    ForEach(0..<mods.count, id: \.self) { idx in
+                        Text(mods[idx].name).tag(idx)
+                    }
+                }
+            }
+
+            Section {
+                Button {
+                    let added = layoutStore.addControl(previewItem)
+                    onAdded(added)
+                    dismiss()
+                } label: {
+                    HStack {
+                        Spacer()
+                        Label("添加到画面", systemImage: "plus.circle.fill")
+                            .font(.headline)
+                        Spacer()
+                    }
+                }
+                .foregroundColor(.green)
+            }
+        }
+    }
+
+    private var activeControlsList: some View {
+        List {
+            if layoutStore.controls.isEmpty {
+                Text("当前画面暂无按键，请切换到「快捷添加」或选择一套预设。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(layoutStore.controls) { item in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.sublabel.isEmpty ? item.label : "\(item.label) · \(item.sublabel)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("\(item.kind.displayName) · \(item.action.shortDescription)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            layoutStore.deleteControl(id: item.id)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Edit Existing Control Sheet (Rename / Restyle / Rebind / Delete) ------
+
+struct SVEditControlSheet: View {
+    @ObservedObject var layoutStore: SVTouchLayoutStore
+    var onDeleted: () -> Void
+
+    @State private var draft: SVVirtualControlItem
+    @State private var actionMode: Int // 0=键盘单键/组合键, 1=上一格(LB), 2=下一格(RB), 3=鼠标左键, 4=鼠标右键, 5=放大, 6=缩小, 7=软键盘
+    @State private var selectedKeyIndex: Int
+    @State private var selectedModIndex: Int
+    @Environment(\.dismiss) private var dismiss
+
+    init(item: SVVirtualControlItem, layoutStore: SVTouchLayoutStore, onDeleted: @escaping () -> Void) {
+        self.layoutStore = layoutStore
+        self.onDeleted = onDeleted
+        _draft = State(initialValue: item)
+
+        let keys = SVKeyCatalog.allKeyboardKeys
+        let mods = SVKeyCatalog.modifiers
+        var initMode = 0
+        var initKeyIdx = 0
+        var initModIdx = 0
+
+        switch item.action {
+        case .key(let sc, _):
+            initMode = 0
+            initKeyIdx = keys.firstIndex(where: { $0.scancode == sc }) ?? 0
+        case .keyCombo(let msc, _, let sc, _):
+            initMode = 0
+            initKeyIdx = keys.firstIndex(where: { $0.scancode == sc }) ?? 0
+            initModIdx = mods.firstIndex(where: { $0.scancode == msc }) ?? 0
+        case .hotbarPrev: initMode = 1
+        case .hotbarNext: initMode = 2
+        case .mouseLeft: initMode = 3
+        case .mouseRight: initMode = 4
+        case .zoomIn: initMode = 5
+        case .zoomOut: initMode = 6
+        case .keyboardPrompt: initMode = 7
+        case .joystick, .dpad: initMode = 0
+        }
+
+        _actionMode = State(initialValue: initMode)
+        _selectedKeyIndex = State(initialValue: initKeyIdx)
+        _selectedModIndex = State(initialValue: initModIdx)
+    }
+
+    private func resolvedAction() -> SVControlAction {
+        if draft.isMovementControl {
+            return draft.kind == .dpad ? .dpad : .joystick
+        }
+        switch actionMode {
+        case 1: return .hotbarPrev
+        case 2: return .hotbarNext
+        case 3: return .mouseLeft
+        case 4: return .mouseRight
+        case 5: return .zoomIn
+        case 6: return .zoomOut
+        case 7: return .keyboardPrompt
+        default:
+            let keys = SVKeyCatalog.allKeyboardKeys
+            let mods = SVKeyCatalog.modifiers
+            let k = keys[min(max(0, selectedKeyIndex), keys.count - 1)]
+            let m = mods[min(max(0, selectedModIndex), mods.count - 1)]
+            if m.scancode > 0 {
+                return .keyCombo(modScancode: m.scancode, modKeycode: m.keycode, scancode: k.scancode, keycode: k.keycode)
+            }
+            return .key(scancode: k.scancode, keycode: k.keycode)
+        }
+    }
+
+    var body: some View {
+        let keys = SVKeyCatalog.allKeyboardKeys
+        let mods = SVKeyCatalog.modifiers
+
+        NavigationStack {
+            Form {
+                if !draft.isMovementControl {
+                    Section("外观与文字") {
+                        TextField("主文字", text: $draft.label)
+                        TextField("小副标题（可选）", text: $draft.sublabel)
+                        Picker("按键形状", selection: $draft.kind) {
+                            Text("手柄圆键").tag(SVControlKind.faceButton)
+                            Text("肩键条").tag(SVControlKind.shoulderButton)
+                            Text("简约小键").tag(SVControlKind.miniButton)
+                        }
+                        .pickerStyle(.segmented)
+                        Picker("配色点缀", selection: $draft.accent) {
+                            ForEach(SVButtonAccent.allCases) { a in
+                                Text(a.displayName).tag(a)
+                            }
+                        }
+                    }
+
+                    Section("按键功能绑定") {
+                        Picker("功能类型", selection: $actionMode) {
+                            Text("键盘按键 / 组合键").tag(0)
+                            Text("上一格物品 (LB)").tag(1)
+                            Text("下一格物品 (RB)").tag(2)
+                            Text("鼠标左键").tag(3)
+                            Text("鼠标右键").tag(4)
+                            Text("画面放大 (+)").tag(5)
+                            Text("画面缩小 (−)").tag(6)
+                            Text("弹出软键盘").tag(7)
+                        }
+                        if actionMode == 0 {
+                            Picker("主按键", selection: $selectedKeyIndex) {
+                                ForEach(0..<keys.count, id: \.self) { idx in
+                                    Text(keys[idx].name).tag(idx)
+                                }
+                            }
+                            Picker("修饰组合键", selection: $selectedModIndex) {
+                                ForEach(0..<mods.count, id: \.self) { idx in
+                                    Text(mods[idx].name).tag(idx)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Section("方向控制类型") {
+                        Picker("方向形态", selection: $draft.kind) {
+                            Text("360° 摇杆").tag(SVControlKind.joystick)
+                            Text("木纹十字键 (D-Pad)").tag(SVControlKind.dpad)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                }
+
+                Section("尺寸与透明度") {
+                    VStack(alignment: .leading) {
+                        Text("单独缩放：\(Int(draft.sizeScale * 100))%").font(.caption)
+                        Slider(value: $draft.sizeScale, in: 0.65...1.60, step: 0.05)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("单独透明度：\(Int(draft.opacityScale * 100))%").font(.caption)
+                        Slider(value: $draft.opacityScale, in: 0.35...1.0, step: 0.05)
+                    }
+                }
+
+                Section {
+                    Button(role: .destructive) {
+                        layoutStore.deleteControl(id: draft.id)
+                        onDeleted()
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("删除此按键", systemImage: "trash.fill")
+                            Spacer()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("编辑按键")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("保存") {
+                        var finalItem = draft
+                        if finalItem.isMovementControl {
+                            finalItem.label = finalItem.kind == .dpad ? "十字键" : "摇杆"
+                            finalItem.action = finalItem.kind == .dpad ? .dpad : .joystick
+                        } else {
+                            finalItem.action = resolvedAction()
+                            if finalItem.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                finalItem.label = finalItem.action.shortDescription
+                            }
+                            if actionMode == 5 { finalItem.symbolName = "plus" }
+                            else if actionMode == 6 { finalItem.symbolName = "minus" }
+                            else if actionMode == 7 { finalItem.symbolName = "keyboard" }
+                            else { finalItem.symbolName = nil }
+                        }
+                        layoutStore.updateControl(finalItem)
+                        dismiss()
+                    }
+                    .font(.body.bold())
+                }
+            }
+        }
+    }
+}
+
+// ---- Startup & Mod Loading Progress Banner (Stardew Wood Style) ------------
 
 private struct SVLoadingStatusBanner: View {
     let status: String
@@ -306,182 +1498,5 @@ private struct SVLoadingStatusBanner: View {
                 )
                 .shadow(color: .black.opacity(0.50), radius: 8, x: 0, y: 3)
         )
-    }
-}
-
-/// Smooth virtual WASD thumbstick
-private struct SVVirtualJoystick: View {
-    let diameter: CGFloat
-    @State private var knobOffset: CGSize = .zero
-
-    var body: some View {
-        let radius = diameter * 0.5
-        let maxTravel = radius * 0.62
-
-        ZStack {
-            Circle()
-                .fill(Color.black.opacity(0.32))
-                .frame(width: diameter, height: diameter)
-                .overlay(Circle().stroke(Color(red: 0.92, green: 0.75, blue: 0.40).opacity(0.6), lineWidth: 1.5))
-
-            Circle()
-                .fill(Color(red: 0.95, green: 0.80, blue: 0.48).opacity(0.75))
-                .frame(width: diameter * 0.38, height: diameter * 0.38)
-                .offset(knobOffset)
-        }
-        .contentShape(Circle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    let dx = value.location.x - radius
-                    let dy = value.location.y - radius
-                    let dist = hypot(dx, dy)
-                    let clamped = min(dist, maxTravel)
-                    let angle = atan2(dy, dx)
-                    let ox = cos(angle) * clamped
-                    let oy = sin(angle) * clamped
-                    knobOffset = CGSize(width: ox, height: oy)
-                    sv_input_set_joystick(Float(ox / maxTravel), Float(oy / maxTravel))
-                }
-                .onEnded { _ in
-                    knobOffset = .zero
-                    sv_input_set_joystick(0, 0)
-                }
-        )
-    }
-}
-
-/// Right-hand Stardew Valley action buttons (Tool, Interact, Inventory, Menu, Map, Journal)
-private struct SVActionCluster: View {
-    let scale: CGFloat
-
-    var body: some View {
-        VStack(alignment: .trailing, spacing: 10 * scale) {
-            HStack(spacing: 8 * scale) {
-                SVKeyHoldButton(label: "地图", scancode: 16, keycode: 109, size: 40 * scale, accent: .blue)      // M
-                SVKeyHoldButton(label: "日志", scancode: 9, keycode: 102, size: 40 * scale, accent: .orange)     // F
-                SVKeyHoldButton(label: "背包", scancode: 8, keycode: 101, size: 40 * scale, accent: .purple)     // E
-                SVKeyHoldButton(label: "Esc", scancode: 41, keycode: 27, size: 40 * scale, accent: .red)         // ESC
-            }
-            HStack(spacing: 12 * scale) {
-                // Interact / Place / Right-click (X key + right mouse fallback)
-                SVKeyHoldButton(label: "交互", scancode: 27, keycode: 120, size: 58 * scale, accent: .green)     // X
-                // Use Tool / Swing Weapon (C key)
-                SVKeyHoldButton(label: "工具", scancode: 6, keycode: 99, size: 64 * scale, accent: .yellow)      // C
-            }
-        }
-    }
-}
-
-/// Bottom-left PC Mod Hotkey Bar (F1 / F2 / Tab / P / R / K + Zoom + Keyboard)
-private struct SVModHotkeyStrip: View {
-    var body: some View {
-        HStack(spacing: 6) {
-            SVMiniKeyButton(label: "F1", scancode: 58, keycode: 1073741882)
-            SVMiniKeyButton(label: "F2", scancode: 59, keycode: 1073741883)
-            SVMiniKeyButton(label: "Tab", scancode: 43, keycode: 9)
-            SVMiniKeyButton(label: "P", scancode: 19, keycode: 112)
-            SVMiniKeyButton(label: "K", scancode: 14, keycode: 107)
-
-            Button {
-                sv_input_add_zoom_delta(-0.15)
-            } label: {
-                Text("−")
-                    .font(.system(size: 13, weight: .bold))
-                    .frame(width: 28, height: 28)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.55)))
-                    .foregroundColor(.white)
-            }
-            Button {
-                sv_input_add_zoom_delta(0.15)
-            } label: {
-                Text("+")
-                    .font(.system(size: 13, weight: .bold))
-                    .frame(width: 28, height: 28)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.55)))
-                    .foregroundColor(.white)
-            }
-            Button {
-                SVOverlayHost.shared.promptTextInput(title: "发送键盘文本", initialText: "")
-            } label: {
-                Image(systemName: "keyboard")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 30, height: 28)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.55)))
-                    .foregroundColor(.white)
-            }
-        }
-    }
-}
-
-private struct SVKeyHoldButton: View {
-    let label: String
-    let scancode: Int32
-    let keycode: Int32
-    let size: CGFloat
-    let accent: Color
-    @State private var isPressed = false
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(isPressed ? accent.opacity(0.82) : Color(red: 0.16, green: 0.12, blue: 0.08).opacity(0.74))
-                .frame(width: size, height: size)
-                .overlay(Circle().stroke(accent.opacity(0.85), lineWidth: 1.8))
-            Text(label)
-                .font(.system(size: max(11, size * 0.24), weight: .bold))
-                .foregroundColor(.white)
-        }
-        .scaleEffect(isPressed ? 0.92 : 1.0)
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    if !isPressed {
-                        isPressed = true
-                        sv_input_push_key(scancode, keycode, 1)
-                    }
-                }
-                .onEnded { _ in
-                    if isPressed {
-                        isPressed = false
-                        sv_input_push_key(scancode, keycode, 0)
-                    }
-                }
-        )
-    }
-}
-
-private struct SVMiniKeyButton: View {
-    let label: String
-    let scancode: Int32
-    let keycode: Int32
-    @State private var isPressed = false
-
-    var body: some View {
-        Text(label)
-            .font(.system(size: 11, weight: .bold, design: .monospaced))
-            .foregroundColor(.white)
-            .padding(.horizontal, 8)
-            .frame(height: 28)
-            .background(
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(isPressed ? Color.orange.opacity(0.85) : Color.black.opacity(0.55))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.28), lineWidth: 1))
-            )
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        if !isPressed {
-                            isPressed = true
-                            sv_input_push_key(scancode, keycode, 1)
-                        }
-                    }
-                    .onEnded { _ in
-                        if isPressed {
-                            isPressed = false
-                            sv_input_push_key(scancode, keycode, 0)
-                        }
-                    }
-            )
     }
 }
