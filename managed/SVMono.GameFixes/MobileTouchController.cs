@@ -40,6 +40,7 @@ public static class MobileTouchController
     private static bool reflectionInitialized;
     private static int lastAppliedViewVersion = -1;
     private static int lastSeenGameMode = -1;
+    private static object? lastAppliedOptionsObj;
     private static int lastSyncedDrawableGen = -1;
     private static bool isSyncingBackBuffer;
     private static Type? game1Type;
@@ -47,7 +48,11 @@ public static class MobileTouchController
     private static FieldInfo? graphicsField;
     private static MethodInfo? refreshWindowSettingsMethod;
     private static MethodInfo? setWindowSizeMethod;
+    private static PropertyInfo? optionsProp;
     private static FieldInfo? optionsField;
+    private static FieldInfo? forceSnapViewportField;
+    private static FieldInfo? onScreenMenusField;
+    private static MethodInfo? isWithinBoundsMethod;
     private static FieldInfo? windowedBorderlessField;
     private static FieldInfo? fullscreenField;
     private static FieldInfo? takingMapScreenshotField;
@@ -64,6 +69,7 @@ public static class MobileTouchController
     private static PropertyInfo? playerProp;
     private static PropertyInfo? currentLocationProp;
     private static FieldInfo? viewportField;
+    private static PropertyInfo? keyboardDispatcherProp;
     private static FieldInfo? keyboardDispatcherField;
     private static PropertyInfo? kbSubscriberProp;
     private static PropertyInfo? isSavingProp;
@@ -77,6 +83,7 @@ public static class MobileTouchController
     private static PropertyInfo? uiScaleProp;
     private static FieldInfo? uiScaleField;
     private static FieldInfo? spUiScaleField;
+    private static PropertyInfo? effectiveUiScaleProp;
     private static FieldInfo? locationCharsField;
     private static PropertyInfo? charsCountProp;
     private static PropertyInfo? characterPosProp;
@@ -165,21 +172,22 @@ public static class MobileTouchController
                 EnsureBackBufferMatchesDrawable(drawableGen);
             }
 
-            if (drawableChanged || (frameTickCounter & 15) == 0)
+            // Poll cheap native view-scale config version EVERY frame so preset/slider changes apply on the very next frame!
+            if (NativeGetViewScaleConfig(out int preset, out float customZoom, out float customUi, out int ver) != 0)
             {
-                int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
-                bool enteredGameplay = (curMode == 3 && lastSeenGameMode != 3);
-                lastSeenGameMode = curMode;
-                if (NativeGetViewScaleConfig(out int preset, out float customZoom, out float customUi, out int ver) != 0)
+                bool periodicCheck = drawableChanged || (frameTickCounter & 15) == 0;
+                if (ver != lastAppliedViewVersion || periodicCheck)
                 {
-                    if (ver != lastAppliedViewVersion || enteredGameplay)
+                    int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
+                    bool enteredGameplay = (curMode == 3 && lastSeenGameMode != 3);
+                    lastSeenGameMode = curMode;
+                    object? options = GetGameOptions();
+                    bool optionsReplaced = options != null && !ReferenceEquals(options, lastAppliedOptionsObj);
+                    if (options != null && (ver != lastAppliedViewVersion || enteredGameplay || optionsReplaced))
                     {
-                        object? options = optionsField?.GetValue(null);
-                        if (options != null)
-                        {
-                            lastAppliedViewVersion = ver;
-                            ApplyViewScalePreset(options, preset, customZoom, customUi, curMode);
-                        }
+                        lastAppliedViewVersion = ver;
+                        lastAppliedOptionsObj = options;
+                        ApplyViewScalePreset(options, preset, customZoom, customUi, curMode);
                     }
                 }
             }
@@ -190,7 +198,7 @@ public static class MobileTouchController
                 float zoomDelta = NativeConsumeZoomDelta();
                 if (MathF.Abs(zoomDelta) > 0.001f)
                 {
-                    object? options = optionsField?.GetValue(null);
+                    object? options = GetGameOptions();
                     if (options != null)
                         AdjustZoom(options, zoomDelta);
                 }
@@ -251,8 +259,14 @@ public static class MobileTouchController
         graphicsField = game1Type.GetField("graphics", BindingFlags.Public | BindingFlags.Static);
         refreshWindowSettingsMethod = game1Type.GetMethod("refreshWindowSettings", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
         setWindowSizeMethod = game1Type.GetMethod("SetWindowSize", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
+        // Stardew Valley 1.6+: Game1.options & Game1.keyboardDispatcher are static PROPERTIES (not fields!).
+        optionsProp = game1Type.GetProperty("options", BindingFlags.Public | BindingFlags.Static);
         optionsField = game1Type.GetField("options", BindingFlags.Public | BindingFlags.Static);
+        forceSnapViewportField = game1Type.GetField("forceSnapOnNextViewportUpdate", BindingFlags.Public | BindingFlags.Static);
+        onScreenMenusField = game1Type.GetField("onScreenMenus", BindingFlags.Public | BindingFlags.Static);
         takingMapScreenshotField = game1Type.GetField("takingMapScreenshot", BindingFlags.Public | BindingFlags.Instance);
+        Type? clickableMenuType = svAsm.GetType("StardewValley.Menus.IClickableMenu");
+        isWithinBoundsMethod = clickableMenuType?.GetMethod("isWithinBounds", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
 
         Type? gdmType = graphicsField?.FieldType;
         if (gdmType != null)
@@ -279,6 +293,7 @@ public static class MobileTouchController
         playerProp = game1Type.GetProperty("player", BindingFlags.Public | BindingFlags.Static);
         currentLocationProp = game1Type.GetProperty("currentLocation", BindingFlags.Public | BindingFlags.Static);
         viewportField = game1Type.GetField("viewport", BindingFlags.Public | BindingFlags.Static);
+        keyboardDispatcherProp = game1Type.GetProperty("keyboardDispatcher", BindingFlags.Public | BindingFlags.Static);
         keyboardDispatcherField = game1Type.GetField("keyboardDispatcher", BindingFlags.Public | BindingFlags.Static);
         isSavingProp = game1Type.GetProperty("IsSaving", BindingFlags.Public | BindingFlags.Static);
         gameModeProp = game1Type.GetProperty("gameMode", BindingFlags.Public | BindingFlags.Static);
@@ -295,6 +310,7 @@ public static class MobileTouchController
             uiScaleProp = optsType.GetProperty("desiredUIScale", BindingFlags.Public | BindingFlags.Instance);
             spUiScaleField = optsType.GetField("singlePlayerDesiredUIScale", BindingFlags.Public | BindingFlags.Instance);
             uiScaleField = optsType.GetField("baseUIScale", BindingFlags.Public | BindingFlags.Instance);
+            effectiveUiScaleProp = optsType.GetProperty("uiScale", BindingFlags.Public | BindingFlags.Instance);
             windowedBorderlessField = optsType.GetField("windowedBorderlessFullscreen", BindingFlags.Public | BindingFlags.Instance);
             fullscreenField = optsType.GetField("fullscreen", BindingFlags.Public | BindingFlags.Instance);
         }
@@ -419,7 +435,7 @@ public static class MobileTouchController
 
             object? graphics = graphicsField?.GetValue(null);
             object? g1 = game1InstanceField?.GetValue(null);
-            object? options = optionsField?.GetValue(null);
+            object? options = GetGameOptions();
             if (graphics == null || g1 == null || options == null)
                 return;
 
@@ -489,20 +505,20 @@ public static class MobileTouchController
             switch (preset)
             {
                 case 1: // 近景大界面（角色与按钮最大）
-                    targetZoom = 1.30f * ratio;
-                    targetUi = 1.10f * ratio;
+                    targetZoom = 1.35f * ratio;
+                    targetUi = 1.15f * ratio;
                     break;
                 case 2: // 标准掌机比例（均衡清晰，匹配 UI=Zoom 免 uiScreen 离屏渲染）
-                    targetZoom = 1.05f * ratio;
+                    targetZoom = 1.15f * ratio;
                     targetUi = targetZoom;
                     break;
                 case 3: // 宽广视野 / 适中界面
-                    targetZoom = 0.88f * ratio;
-                    targetUi = 0.88f * ratio;
+                    targetZoom = 0.85f * ratio;
+                    targetUi = 0.85f * ratio;
                     break;
                 case 4: // 极广全景 / PC 小界面
                     targetZoom = 0.75f * ratio;
-                    targetUi = 0.80f * ratio;
+                    targetUi = 0.75f * ratio;
                     break;
                 case 5: // 自定义滑块
                     targetZoom = customZoom;
@@ -536,22 +552,35 @@ public static class MobileTouchController
             targetZoom = Math.Clamp(MathF.Round(targetZoom * 20f) / 20f, 0.75f, 2.00f);
             targetUi = Math.Clamp(MathF.Round(targetUi * 20f) / 20f, 0.75f, 1.50f);
 
-            // Write both singlePlayer* fields and desired* properties so Stardew applies cleanly on Title & Gameplay.
+            // Write singlePlayer*, desired*, AND base* fields so Stardew applies instantaneously on the very next frame!
+            // Note: Stardew's Options.get_desiredUIScale() forces 1.0f when gameMode != 3 (Title Screen),
+            // so baseUIScale is synced to targetUi in Gameplay (mode 3) and 1.0f on Title Screen.
             spZoomField?.SetValue(options, targetZoom);
             SetFloat(options, zoomLevelProp, zoomLevelField, targetZoom);
+            zoomLevelField?.SetValue(options, targetZoom);
+
             spUiScaleField?.SetValue(options, targetUi);
             if (uiScaleProp != null && uiScaleProp.CanWrite)
                 uiScaleProp.SetValue(options, targetUi);
-            if (gameMode != 3 && uiScaleField != null)
-                uiScaleField.SetValue(options, targetUi);
+            uiScaleField?.SetValue(options, gameMode == 3 ? targetUi : 1.0f);
 
-            // Trigger immediate viewport & menu layout refresh (Game1._update also tracks desired* automatically).
+            forceSnapViewportField?.SetValue(null, true);
+
+            // Trigger immediate viewport & menu layout refresh right now.
             object? g1 = game1InstanceField?.GetValue(null);
             if (g1 != null)
                 refreshWindowSettingsMethod?.Invoke(g1, null);
+
+            Console.WriteLine($"[SVMono.ViewScale] Applied preset={preset} zoom={targetZoom:F2} ui={targetUi:F2} (dh={dh}, mode={gameMode})");
         }
         catch { }
     }
+
+    private static object? GetGameOptions()
+        => optionsProp?.GetValue(null) ?? optionsField?.GetValue(null);
+
+    private static object? GetKeyboardDispatcher()
+        => keyboardDispatcherProp?.GetValue(null) ?? keyboardDispatcherField?.GetValue(null);
 
     private static void AdjustZoom(object options, float delta)
     {
@@ -563,9 +592,9 @@ public static class MobileTouchController
 
     private static void CheckTextInputSubscriber()
     {
-        if (keyboardDispatcherField == null || kbSubscriberProp == null)
+        if (kbSubscriberProp == null)
             return;
-        object? dispatcher = keyboardDispatcherField.GetValue(null);
+        object? dispatcher = GetKeyboardDispatcher();
         if (dispatcher == null)
             return;
         object? sub = kbSubscriberProp.GetValue(dispatcher);
@@ -589,12 +618,33 @@ public static class MobileTouchController
 
     private static void TryHandleTapToMove(float screenX, float screenY)
     {
+        int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
+        if (curMode != 3)
+            return;
+        if (currentEventProp?.GetValue(null) != null || currentMinigameProp?.GetValue(null) != null)
+            return;
+
         object? player = playerProp?.GetValue(null);
         object? location = currentLocationProp?.GetValue(null);
         object? viewport = viewportField?.GetValue(null);
-        object? options = optionsField?.GetValue(null);
+        object? options = GetGameOptions();
         if (player == null || location == null || viewport == null || options == null)
             return;
+
+        // Ignore taps inside on-screen HUD menus (bottom Hotbar / top-right Clock / Journal / Energy)
+        // so tapping items or HUD icons never triggers unintended pathfinding.
+        if (onScreenMenusField?.GetValue(null) is System.Collections.IEnumerable hudMenus && isWithinBoundsMethod != null)
+        {
+            float uiScale = GetFloat(options, effectiveUiScaleProp, uiScaleField, 1.0f);
+            if (uiScale <= 0.1f) uiScale = 1.0f;
+            int uiX = (int)(screenX / uiScale);
+            int uiY = (int)(screenY / uiScale);
+            foreach (object? menu in hudMenus)
+            {
+                if (menu != null && isWithinBoundsMethod.Invoke(menu, new object[] { uiX, uiY }) is true)
+                    return;
+            }
+        }
 
         // Convert screen pixel coordinates to world tile via Game1.viewport + zoomLevel.
         float zoom = GetFloat(options, zoomLevelProp, zoomLevelField, 1.0f);

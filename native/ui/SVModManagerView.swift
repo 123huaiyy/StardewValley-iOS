@@ -873,6 +873,9 @@ struct SVModManagerView: View {
                         Slider(value: $state.customUiScale, in: 0.75...1.5, step: 0.05)
                     }
                 }
+                Text("切换后点右上角「返回游戏」立即生效（注：标题界面仅生效缩放，进入存档后视野与 UI 大小均实时生效）。")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
                 Picker("渲染分辨率（重启生效）", selection: $state.renderResolutionMode) {
                     Text("流畅高清 2x（推荐：1:1 点对点直出，室外帧率最高）").tag(0)
                     Text("极限省电 ~760p（超大整合包室外提帧）").tag(1)
