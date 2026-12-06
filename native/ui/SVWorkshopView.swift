@@ -10,6 +10,8 @@ struct SVWorkshopModItem: Identifiable, Hashable {
     let gameId: Int
     let name: String
     let summary: String
+    let fullDescription: String
+    let descriptionHints: [String]
     let author: String
     let category: String
     let pictureUrl: String?
@@ -20,9 +22,199 @@ struct SVWorkshopModItem: Identifiable, Hashable {
 }
 
 struct SVWorkshopRequirement: Identifiable, Hashable {
-    var id: String { "\(modId)-\(modName)" }
+    var id: String { "\(fromDescription ? "d" : "o")-\(modId)-\(modName)" }
     let modId: Int
     let modName: String
+    let notes: String
+    let externalRequirement: Bool
+    let url: String
+    let fromDescription: Bool
+}
+
+enum SVWorkshopDescriptionParser {
+    private static func regexReplace(_ text: String, pattern: String, template: String, options: NSRegularExpression.Options = []) -> String {
+        guard let rx = try? NSRegularExpression(pattern: pattern, options: options) else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        return rx.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
+
+    private static func decodeHTMLEntities(_ input: String) -> String {
+        var s = input
+            .replacingOccurrences(of: "&nbsp;", with: " ", options: .caseInsensitive)
+            .replacingOccurrences(of: "&quot;", with: "\"", options: .caseInsensitive)
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'", options: .caseInsensitive)
+            .replacingOccurrences(of: "&lt;", with: "<", options: .caseInsensitive)
+            .replacingOccurrences(of: "&gt;", with: ">", options: .caseInsensitive)
+            .replacingOccurrences(of: "&amp;", with: "&", options: .caseInsensitive)
+
+        if let rx = try? NSRegularExpression(pattern: #"&#(x[0-9a-fA-F]+|[0-9]+);"#, options: []) {
+            let matches = rx.matches(in: s, range: NSRange(s.startIndex..., in: s))
+            for m in matches.reversed() {
+                guard let fullRange = Range(m.range, in: s),
+                      let codeRange = Range(m.range(at: 1), in: s) else { continue }
+                let codeStr = String(s[codeRange])
+                let cp: UInt32?
+                if codeStr.lowercased().hasPrefix("x") {
+                    cp = UInt32(codeStr.dropFirst(), radix: 16)
+                } else {
+                    cp = UInt32(codeStr, radix: 10)
+                }
+                if let cp, cp >= 32, let scalar = UnicodeScalar(cp) {
+                    s.replaceSubrange(fullRange, with: String(scalar))
+                }
+            }
+        }
+        return s
+    }
+
+    static func format(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        var s = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+
+        s = regexReplace(s, pattern: #"<br\s*/?>"#, template: "\n", options: [.caseInsensitive])
+        s = regexReplace(s, pattern: #"</(p|div|h[1-6]|tr|blockquote)>"#, template: "\n", options: [.caseInsensitive])
+        s = regexReplace(s, pattern: #"<li[^>]*>"#, template: "\n• ", options: [.caseInsensitive])
+        s = regexReplace(s, pattern: #"<hr\s*/?>"#, template: "\n──────────\n", options: [.caseInsensitive])
+        s = regexReplace(s, pattern: #"<a\s+[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>"#, template: "$2", options: [.caseInsensitive, .dotMatchesLineSeparators])
+
+        s = regexReplace(s, pattern: #"\[img[^\]]*\].*?\[/img\]"#, template: "", options: [.caseInsensitive, .dotMatchesLineSeparators])
+        s = regexReplace(s, pattern: #"\[youtube[^\]]*\].*?\[/youtube\]"#, template: "[视频链接]", options: [.caseInsensitive, .dotMatchesLineSeparators])
+        s = regexReplace(s, pattern: #"\[url=([^\]]+)\](.*?)\[/url\]"#, template: "$2", options: [.caseInsensitive, .dotMatchesLineSeparators])
+        s = regexReplace(s, pattern: #"\[url\](.*?)\[/url\]"#, template: "$1", options: [.caseInsensitive, .dotMatchesLineSeparators])
+
+        s = regexReplace(s, pattern: #"\[\*\]"#, template: "\n• ")
+        s = regexReplace(s, pattern: #"\[line\]"#, template: "\n──────────\n", options: [.caseInsensitive])
+        s = regexReplace(s, pattern: #"\[heading\](.*?)\[/heading\]"#, template: "\n【$1】\n", options: [.caseInsensitive, .dotMatchesLineSeparators])
+        s = regexReplace(s, pattern: #"\[spoiler\]"#, template: "\n[折叠内容]\n", options: [.caseInsensitive])
+        s = regexReplace(s, pattern: #"\[/spoiler\]"#, template: "\n", options: [.caseInsensitive])
+
+        let bbPattern = #"\[/?(b|i|u|s|center|left|right|color|size|font|list|quote|code|indent|table|tr|td|th|heading|img|url)[^\]]*\]"#
+        s = regexReplace(s, pattern: bbPattern, template: "", options: [.caseInsensitive])
+        s = regexReplace(s, pattern: bbPattern, template: "", options: [.caseInsensitive])
+        s = regexReplace(s, pattern: #"<[^>]+>"#, template: "")
+        s = decodeHTMLEntities(s)
+
+        var lines: [String] = []
+        var blanks = 0
+        for rawLine in s.components(separatedBy: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                blanks += 1
+                if blanks <= 1 && !lines.isEmpty {
+                    lines.append("")
+                }
+            } else {
+                blanks = 0
+                lines.append(trimmed)
+            }
+        }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        return lines.joined(separator: "\n")
+    }
+
+    static func extractLinkedRequirements(from raw: String, excludeModId: Int) -> [SVWorkshopRequirement] {
+        guard !raw.isEmpty else { return [] }
+        var out: [SVWorkshopRequirement] = []
+        var seen = Set<Int>()
+
+        func addMatch(modId: Int, label: String) {
+            guard modId > 0, modId != excludeModId, !seen.contains(modId) else { return }
+            seen.insert(modId)
+            let cleaned = format(label)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalName = (!cleaned.isEmpty && !cleaned.lowercased().hasPrefix("http") && cleaned.count <= 80)
+                ? cleaned
+                : "Nexus Mod #\(modId)"
+            out.append(SVWorkshopRequirement(
+                modId: modId,
+                modName: finalName,
+                notes: "简介正文提及的关联 / 前置 Mod",
+                externalRequirement: false,
+                url: "https://www.nexusmods.com/stardewvalley/mods/\(modId)",
+                fromDescription: true
+            ))
+        }
+
+        let patterns: [(String, Bool)] = [
+            (#"\[url=https?://(?:www\.)?nexusmods\.com/stardewvalley/mods/(\d+)[^\]]*\](.*?)\[/url\]"#, true),
+            (#"<a\s+[^>]*href=["']https?://(?:www\.)?nexusmods\.com/stardewvalley/mods/(\d+)[^"']*["'][^>]*>(.*?)</a>"#, true),
+            (#"https?://(?:www\.)?nexusmods\.com/stardewvalley/mods/(\d+)"#, false)
+        ]
+
+        for (pat, hasLabel) in patterns {
+            let opts: NSRegularExpression.Options = hasLabel ? [.caseInsensitive, .dotMatchesLineSeparators] : [.caseInsensitive]
+            guard let rx = try? NSRegularExpression(pattern: pat, options: opts) else { continue }
+            for m in rx.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)) {
+                guard let idRange = Range(m.range(at: 1), in: raw),
+                      let mid = Int(raw[idRange]) else { continue }
+                let lbl: String
+                if hasLabel, let lRange = Range(m.range(at: 2), in: raw) {
+                    lbl = String(raw[lRange])
+                } else {
+                    lbl = ""
+                }
+                addMatch(modId: mid, label: lbl)
+            }
+        }
+        return Array(out.prefix(12))
+    }
+
+    static func extractRequirementHints(from formatted: String) -> [String] {
+        guard !formatted.isEmpty else { return [] }
+        let headers = [
+            "requirements", "requirement", "dependencies", "dependency", "prerequisites", "prerequisite",
+            "required mods", "needed mods", "install requirements",
+            "前置", "前置需求", "前置模组", "前置mod", "依赖", "依赖模组", "安装要求", "使用要求", "必装"
+        ]
+        let cues = [
+            "requires ", "required:", "requirements:", "dependency", "dependencies", "prerequisite",
+            "you must install", "must have ", "you will need ", "you need ", "depends on ", "needs ",
+            "前置", "依赖", "必须安装", "需要先装", "需要安装", "需要前置", "需装", "必装"
+        ]
+        let headerTrimChars = CharacterSet(charactersIn: ":：[]【】()•-*# ")
+
+        var hints: [String] = []
+        var seen = Set<String>()
+        var captureRemaining = 0
+
+        for rawLine in formatted.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("────") {
+                if captureRemaining > 0 && line.isEmpty { captureRemaining -= 1 }
+                continue
+            }
+            let low = line.lowercased()
+            let stripped = low.trimmingCharacters(in: headerTrimChars).trimmingCharacters(in: .whitespaces)
+            if line.count <= 42 && headers.contains(where: { stripped == $0 || stripped.hasPrefix($0 + " ") || stripped.hasSuffix($0) }) {
+                captureRemaining = 5
+                continue
+            }
+
+            let matched: Bool
+            if captureRemaining > 0 {
+                matched = true
+                captureRemaining -= 1
+            } else {
+                matched = cues.contains(where: { low.contains($0) })
+            }
+
+            if matched {
+                let clipped = line.count > 200 ? String(line.prefix(197)) + "…" : line
+                let key = clipped.lowercased()
+                if !seen.contains(key) {
+                    seen.insert(key)
+                    hints.append(clipped)
+                    if hints.count >= 8 { break }
+                }
+            }
+        }
+        return hints
+    }
 }
 
 struct SVWorkshopModFile: Identifiable {
@@ -138,7 +330,7 @@ final class SVWorkshopClient: ObservableObject {
             nodes {
               modId gameId name summary author pictureUrl endorsements downloads updatedAt
               modCategory { name }
-              modRequirements { nexusRequirements { nodes { modId modName } } }
+              modRequirements { nexusRequirements { nodes { modId modName notes externalRequirement url } } }
             }
           }
         }
@@ -166,11 +358,11 @@ final class SVWorkshopClient: ObservableObject {
 
     func fetchModById(_ modId: Int, completion: @escaping (SVWorkshopModItem?, String?) -> Void) {
         let q = """
-        { mods(filter: { gameDomainName: [{ value: "\(Self.gameDomain)", op: EQUALS }], modId: [{ value: "\(modId)", op: EQUALS }] }, count: 1) {
+        { mods(filter: { gameId: [{ value: "\(Self.gameId)", op: EQUALS }], modId: [{ value: "\(modId)", op: EQUALS }] }, count: 1) {
             nodes {
-              modId gameId name summary author pictureUrl endorsements downloads updatedAt
+              modId gameId name summary description author pictureUrl endorsements downloads updatedAt
               modCategory { name }
-              modRequirements { nexusRequirements { nodes { modId modName } } }
+              modRequirements { nexusRequirements { nodes { modId modName notes externalRequirement url } } }
             }
           }
         }
@@ -254,20 +446,57 @@ final class SVWorkshopClient: ObservableObject {
         let modId = (obj["modId"] as? Int) ?? 0
         guard modId > 0 else { return nil }
         let reqNodes = (((obj["modRequirements"] as? [String: Any])?["nexusRequirements"] as? [String: Any])?["nodes"] as? [[String: Any]]) ?? []
-        let reqs: [SVWorkshopRequirement] = reqNodes.compactMap { rn in
-            let name = (rn["modName"] as? String) ?? ""
-            guard !name.isEmpty else { return nil }
+        var reqs: [SVWorkshopRequirement] = []
+        var seenReqKeys = Set<String>()
+
+        for rn in reqNodes {
+            let name = ((rn["modName"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { continue }
             let rid: Int
             if let i = rn["modId"] as? Int { rid = i }
             else if let s = rn["modId"] as? String, let i = Int(s) { rid = i }
             else { rid = 0 }
-            return SVWorkshopRequirement(modId: rid, modName: name)
+            let notes = ((rn["notes"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isExt = (rn["externalRequirement"] as? Bool) ?? false
+            var urlStr = ((rn["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if urlStr.isEmpty && !isExt && rid > 0 {
+                urlStr = "https://www.nexusmods.com/stardewvalley/mods/\(rid)"
+            }
+            let key = (!isExt && rid > 0) ? "id:\(rid)" : "name:\(name.lowercased())"
+            if !seenReqKeys.contains(key) {
+                seenReqKeys.insert(key)
+                reqs.append(SVWorkshopRequirement(
+                    modId: rid,
+                    modName: name,
+                    notes: notes,
+                    externalRequirement: isExt,
+                    url: urlStr,
+                    fromDescription: false
+                ))
+            }
         }
+
+        let rawDesc = (obj["description"] as? String) ?? ""
+        let formattedDesc = SVWorkshopDescriptionParser.format(rawDesc)
+        let hints = SVWorkshopDescriptionParser.extractRequirementHints(from: formattedDesc)
+        if !rawDesc.isEmpty {
+            let descLinks = SVWorkshopDescriptionParser.extractLinkedRequirements(from: rawDesc, excludeModId: modId)
+            for dl in descLinks {
+                let key = "id:\(dl.modId)"
+                if !seenReqKeys.contains(key) {
+                    seenReqKeys.insert(key)
+                    reqs.append(dl)
+                }
+            }
+        }
+
         return SVWorkshopModItem(
             modId: modId,
             gameId: (obj["gameId"] as? Int) ?? Self.gameId,
             name: (obj["name"] as? String) ?? "Mod #\(modId)",
             summary: (obj["summary"] as? String) ?? "",
+            fullDescription: formattedDesc,
+            descriptionHints: hints,
             author: (obj["author"] as? String) ?? "未知作者",
             category: ((obj["modCategory"] as? [String: Any])?["name"] as? String) ?? "",
             pictureUrl: (obj["pictureUrl"] as? String).flatMap { $0.isEmpty ? nil : $0 },
@@ -419,11 +648,7 @@ struct SVWorkshopTabView: View {
             if client.mods.isEmpty { reloadMods() }
         }
         .sheet(item: $selectedMod) { mod in
-            SVWorkshopDetailSheet(mod: mod, client: client, store: store) { jumpModId in
-                client.fetchModById(jumpModId) { target, _ in
-                    if let target { selectedMod = target }
-                }
-            }
+            SVWorkshopDetailSheet(initialMod: mod, client: client, store: store)
         }
         .sheet(isPresented: $showWebFallback) {
             NavigationStack {
@@ -575,13 +800,87 @@ private struct SVWorkshopModCard: View {
     }
 }
 
-// ---- Mod Detail + Requirements Guide + Multi-Stream Direct/Web Installer ----
+// ---- Selectable UITextView Wrapper (Enables Native iOS Translate / Copy / Links) --
+
+private struct SVSelectableDescriptionTextView: UIViewRepresentable {
+    let text: String
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.dataDetectorTypes = [.link]
+        tv.alwaysBounceVertical = true
+        tv.backgroundColor = .systemBackground
+        tv.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 28, right: 16)
+        return tv
+    }
+
+    func updateUIView(_ tv: UITextView, context: Context) {
+        let ps = NSMutableParagraphStyle()
+        ps.lineSpacing = 5
+        ps.paragraphSpacing = 8
+        tv.attributedText = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 14.5),
+                .foregroundColor: UIColor.label,
+                .paragraphStyle: ps
+            ]
+        )
+    }
+}
+
+private struct SVWorkshopDescriptionReaderSheet: View {
+    let title: String
+    let bodyText: String
+    @State private var copied = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if copied {
+                    Text("✅ 已复制全文到剪贴板（长按任意英文段落可直接调用系统「翻译」）")
+                        .font(.caption)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.green.opacity(0.9))
+                }
+                SVSelectableDescriptionTextView(text: bodyText)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("复制全文") {
+                        UIPasteboard.general.string = bodyText
+                        copied = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Mod Detail + Full Description + Requirements Guide + Multi-Stream Installer ----
 
 private struct SVWorkshopDetailSheet: View {
-    let mod: SVWorkshopModItem
     @ObservedObject var client: SVWorkshopClient
     @ObservedObject var store: SVModStore
-    var onJumpToRequirement: (Int) -> Void
+
+    @State private var mod: SVWorkshopModItem
+    @State private var historyStack: [SVWorkshopModItem] = []
+    @State private var loadingDetails = false
+    @State private var jumpingRequirementId: Int?
+    @State private var descriptionExpanded = false
+    @State private var showFullDescriptionReader = false
+    @State private var copiedDescription = false
 
     @State private var files: [SVWorkshopModFile] = []
     @State private var loadingFiles = true
@@ -593,12 +892,24 @@ private struct SVWorkshopDetailSheet: View {
     @State private var directDownloadFileMeta: SVWorkshopModFile?
     @Environment(\.dismiss) private var dismiss
 
+    init(initialMod: SVWorkshopModItem, client: SVWorkshopClient, store: SVModStore) {
+        self.client = client
+        self.store = store
+        _mod = State(initialValue: initialMod)
+    }
+
     private var isAlreadyInstalled: Bool {
         store.installedNexusModIds.contains(mod.modId)
     }
 
     private var isFromLCModHub: Bool {
         store.lcModHubInstalledNexusIds.contains(mod.modId)
+    }
+
+    private var displayDescription: String {
+        if !mod.fullDescription.isEmpty { return mod.fullDescription }
+        if !mod.summary.isEmpty { return SVWorkshopDescriptionParser.format(mod.summary) }
+        return ""
     }
 
     var body: some View {
@@ -631,7 +942,9 @@ private struct SVWorkshopDetailSheet: View {
                             Text("ID: \(mod.modId)")
                         }
                         .font(.caption).foregroundColor(.secondary)
-                        Text(mod.summary).font(.footnote)
+                        if !mod.summary.isEmpty {
+                            Text(mod.summary).font(.footnote).foregroundColor(.secondary)
+                        }
                     }
                 }
 
@@ -641,33 +954,142 @@ private struct SVWorkshopDetailSheet: View {
                     }
                 }
 
-                // Prerequisite Dependencies Guide (exact Nexus ID + LCModHub + name matching)
-                if !mod.requirements.isEmpty {
-                    Section("前置依赖检测（联动 LCModHub 与本机已装模组）") {
+                // Prerequisite Dependencies Guide (Official Nexus Requirements + Description-Parsed Links & Hints)
+                if !mod.requirements.isEmpty || !mod.descriptionHints.isEmpty {
+                    Section("前置依赖检测与简介提及（联动 LCModHub 与本机已装模组）") {
                         ForEach(mod.requirements) { req in
                             let isSmapi = req.modName.localizedCaseInsensitiveContains("SMAPI")
                             let matchState = requirementMatchState(req)
                             let installed = isSmapi || matchState != nil
-                            HStack {
-                                Image(systemName: installed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundColor(installed ? .green : .orange)
-                                VStack(alignment: .leading) {
-                                    Text(req.modName).font(.subheadline)
+                            HStack(alignment: .center, spacing: 10) {
+                                Image(systemName: installed
+                                      ? "checkmark.circle.fill"
+                                      : ((req.fromDescription || req.externalRequirement) ? "link.circle.fill" : "exclamationmark.triangle.fill"))
+                                    .foregroundColor(installed ? .green : ((req.fromDescription || req.externalRequirement) ? .teal : .orange))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 5) {
+                                        if req.fromDescription {
+                                            Text("简介提及")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                                .foregroundColor(.white)
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.teal))
+                                        } else if req.externalRequirement {
+                                            Text("站外前置")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                                .foregroundColor(.white)
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.indigo))
+                                        }
+                                        Text(req.modName).font(.subheadline.weight(.medium))
+                                    }
                                     Text(isSmapi
                                          ? "已内置 SMAPI 4.5.2（无需重复安装）"
-                                         : (matchState ?? "建议先安装此前置依赖"))
-                                        .font(.caption2).foregroundColor(.secondary)
+                                         : (matchState ?? (req.fromDescription ? "简介正文中提到的关联 / 前置模组" : (req.externalRequirement ? "站外依赖，可点右侧打开链接" : "建议先安装此前置依赖"))))
+                                        .font(.caption2)
+                                        .foregroundColor(installed ? .green : .secondary)
+                                    if !req.notes.isEmpty && !req.fromDescription {
+                                        Text("作者说明：\(req.notes)")
+                                            .font(.caption2)
+                                            .foregroundColor(.orange)
+                                            .lineLimit(3)
+                                    }
                                 }
                                 Spacer()
-                                if !installed && req.modId > 0 {
-                                    Button("去安装") {
-                                        onJumpToRequirement(req.modId)
+                                if !installed && !req.externalRequirement && req.modId > 0 {
+                                    if jumpingRequirementId == req.modId {
+                                        ProgressView().scaleEffect(0.8)
+                                    } else {
+                                        Button(req.fromDescription ? "查看" : "去安装") {
+                                            jumpToRequirement(req.modId)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(req.fromDescription ? .teal : .orange)
+                                        .font(.caption)
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.orange)
+                                } else if !installed && !req.url.isEmpty, let extURL = URL(string: req.url) {
+                                    Button("打开") {
+                                        webDownloadFileMeta = nil
+                                        webDownloadURL = extURL
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.indigo)
                                     .font(.caption)
                                 }
                             }
+                        }
+
+                        if !mod.descriptionHints.isEmpty {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Label("📝 简介正文中的前置 / 安装提示", systemImage: "doc.text.magnifyingglass")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.orange)
+                                ForEach(mod.descriptionHints, id: \.self) { hint in
+                                    Text("• \(hint)")
+                                        .font(.caption2)
+                                        .foregroundColor(.primary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Button("阅读完整简介确认详情 →") {
+                                    showFullDescriptionReader = true
+                                }
+                                .font(.caption2.bold())
+                                .foregroundColor(.teal)
+                                .padding(.top, 2)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
+                // Full Mod Description Section (BBCode/HTML Cleaned + Expand + Fullscreen Translate Reader)
+                Section("Mod 完整简介（可展开 / 全屏长按系统翻译）") {
+                    if loadingDetails && mod.fullDescription.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在拉取完整简介与前置说明...")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    } else if displayDescription.isEmpty {
+                        Text("作者未填写详细简介，可点右上角「网页」查看原页面。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text(displayDescription)
+                            .font(.footnote)
+                            .foregroundColor(.primary)
+                            .lineLimit(descriptionExpanded ? nil : 10)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, 2)
+
+                        Button {
+                            showFullDescriptionReader = true
+                        } label: {
+                            Label("全屏阅读完整简介（长按可系统翻译 / 复制）", systemImage: "book.pages.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.teal)
+                        }
+
+                        if displayDescription.count > 260 {
+                            Button {
+                                descriptionExpanded.toggle()
+                            } label: {
+                                Label(descriptionExpanded ? "收起简介" : "在此展开全部简介",
+                                      systemImage: descriptionExpanded ? "chevron.up.circle" : "chevron.down.circle")
+                                    .font(.subheadline)
+                                    .foregroundColor(.blue)
+                            }
+                        }
+
+                        Button {
+                            UIPasteboard.general.string = displayDescription
+                            copiedDescription = true
+                        } label: {
+                            Label(copiedDescription ? "已复制简介全文" : "复制简介全文",
+                                  systemImage: copiedDescription ? "checkmark.circle.fill" : "doc.on.doc")
+                                .font(.subheadline)
+                                .foregroundColor(copiedDescription ? .green : .secondary)
                         }
                     }
                 }
@@ -713,17 +1135,32 @@ private struct SVWorkshopDetailSheet: View {
             .navigationTitle("模组详情 #\(mod.modId)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if let prev = historyStack.last {
+                        Button("← \(String(prev.name.prefix(10)))") {
+                            if let popped = historyStack.popLast() {
+                                switchToMod(popped)
+                            }
+                        }
+                        .font(.caption.bold())
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("关闭") { dismiss() }
+                    HStack(spacing: 10) {
+                        Button("网页") {
+                            webDownloadFileMeta = nil
+                            webDownloadURL = URL(string: "https://www.nexusmods.com/stardewvalley/mods/\(mod.modId)")
+                        }
+                        Button("关闭") { dismiss() }
+                    }
                 }
             }
         }
         .onAppear {
-            client.fetchFiles(modId: mod.modId) { list, err in
-                loadingFiles = false
-                files = list
-                fileError = err
-            }
+            loadCurrentModContent()
+        }
+        .sheet(isPresented: $showFullDescriptionReader) {
+            SVWorkshopDescriptionReaderSheet(title: mod.name, bodyText: displayDescription)
         }
         // Multi-stream direct download sheet (Premium API key path)
         .sheet(isPresented: Binding(get: { directDownloadRequest != nil }, set: { if !$0 { directDownloadRequest = nil } })) {
@@ -768,6 +1205,53 @@ private struct SVWorkshopDetailSheet: View {
                     }
                 }
             }
+        }
+    }
+
+    private func switchToMod(_ target: SVWorkshopModItem) {
+        mod = target
+        descriptionExpanded = false
+        copiedDescription = false
+        installBanner = nil
+        loadCurrentModContent()
+    }
+
+    private func jumpToRequirement(_ reqModId: Int) {
+        jumpingRequirementId = reqModId
+        client.fetchModById(reqModId) { target, err in
+            jumpingRequirementId = nil
+            if let target {
+                historyStack.append(mod)
+                switchToMod(target)
+            } else {
+                installBanner = err ?? "无法加载前置模组 #\(reqModId)，可尝试点「网页」打开查看。"
+            }
+        }
+    }
+
+    private func loadCurrentModContent() {
+        let targetId = mod.modId
+        loadingFiles = true
+        fileError = nil
+        files = []
+        client.fetchFiles(modId: targetId) { list, err in
+            guard mod.modId == targetId else { return }
+            loadingFiles = false
+            files = list
+            fileError = err
+        }
+
+        if mod.fullDescription.isEmpty {
+            loadingDetails = true
+            client.fetchModById(targetId) { detailed, _ in
+                guard mod.modId == targetId else { return }
+                loadingDetails = false
+                if let detailed {
+                    mod = detailed
+                }
+            }
+        } else {
+            loadingDetails = false
         }
     }
 
