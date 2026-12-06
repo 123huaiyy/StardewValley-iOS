@@ -562,6 +562,34 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             throw new InvalidOperationException($"Expected 1 RenderApi.GL constant in LoadPlatformEntryPoints, got {esPatched}");
         Console.WriteLine("  MonoGame.Framework.dll: BoundApi = RenderApi.ES (12448)");
 
+        // Unlock OpenGL ES 3.0 core HalfFloat (GL_RGBA16F) & Float textures/render targets on Apple GPUs
+        // (fixes SDV-Radiance HalfVector4 Radiance Cascades & any shader mod using HalfVector4/Vector4 RTs).
+        TypeDefinition? capsType = mg.MainModule.GetType("Microsoft.Xna.Framework.Graphics.GraphicsCapabilities");
+        MethodDefinition? capsInit = capsType?.Methods.FirstOrDefault(m => m.Name == "PlatformInitialize" && m.HasBody);
+        if (capsInit != null)
+        {
+            int floatCapsPatched = 0;
+            var instrs = capsInit.Body.Instructions;
+            for (int i = 0; i < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Call && instrs[i].Operand is MethodReference mr
+                    && (mr.Name == "set_SupportsFloatTextures" || mr.Name == "set_SupportsHalfFloatTextures"))
+                {
+                    for (int back = i - 1; back >= Math.Max(0, i - 16); back--)
+                    {
+                        if (instrs[back].OpCode == OpCodes.Ldc_I4 && instrs[back].Operand is int v && v == 12450)
+                        {
+                            instrs[back].Operand = 12448; // RenderApi.ES
+                            floatCapsPatched++;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (floatCapsPatched > 0)
+                Console.WriteLine($"  MonoGame.Framework.dll: GraphicsCapabilities Float/HalfFloat enabled for GLES 3.0 ({floatCapsPatched} sites)");
+        }
+
         MethodDefinition? setIcon = mg.MainModule.GetType("Microsoft.Xna.Framework.SdlGameWindow")?.Methods.FirstOrDefault(m => m.Name == "SetIcon");
         if (setIcon != null && setIcon.HasBody)
         {

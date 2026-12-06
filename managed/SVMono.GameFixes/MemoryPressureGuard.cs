@@ -44,6 +44,7 @@ public static class MemoryPressureGuard
     private static PropertyInfo? gdmGraphicsDeviceProp;
     private static MethodInfo? gdDisposeContextsMethod;
     private static MethodInfo? mgIsOnUiThreadMethod;
+    private static MethodInfo? mgThreadingRunMethod;
     private static FieldInfo? sloImageCacheInstanceField;
     private static MethodInfo? sloImageCacheClearMethod;
 
@@ -299,7 +300,7 @@ public static class MemoryPressureGuard
             Volatile.Write(ref lastGcTickMs, Environment.TickCount64);
 
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            GC.WaitForPendingFinalizers();
+            DrainFinalizersSafely();
             TryFlushPendingGlDisposals();
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
 
@@ -369,6 +370,7 @@ public static class MemoryPressureGuard
                 Assembly? mgAsm = asms.FirstOrDefault(a => string.Equals(a.GetName().Name, "MonoGame.Framework", StringComparison.OrdinalIgnoreCase));
                 Type? thrType = mgAsm?.GetType("Microsoft.Xna.Framework.Threading");
                 mgIsOnUiThreadMethod = thrType?.GetMethod("IsOnUIThread", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, Type.EmptyTypes, null);
+                mgThreadingRunMethod = thrType?.GetMethod("Run", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, Type.EmptyTypes, null);
                 Type? gdType = mgAsm?.GetType("Microsoft.Xna.Framework.Graphics.GraphicsDevice");
                 gdDisposeContextsMethod = gdType?.GetMethod("DisposeContexts", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
             }
@@ -385,6 +387,47 @@ public static class MemoryPressureGuard
                 if (SmapiRuntimeHooks.StartupCompleted)
                     sloCheckedAfterStartup = true;
             }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Drains pending finalizers WITHOUT deadlocking MonoGame's RenderTarget2D.Dispose(false) -> Threading.BlockOnUIThread().
+    /// On the Main UI/GL thread, runs GC.WaitForPendingFinalizers() on a ThreadPool worker while pumping
+    /// Microsoft.Xna.Framework.Threading.Run() every 2ms so any finalizer queued for GL disposal completes immediately.
+    /// </summary>
+    private static void DrainFinalizersSafely()
+    {
+        try
+        {
+            ResolveExternalCacheHandles();
+            bool onUi = (mgIsOnUiThreadMethod != null && mgIsOnUiThreadMethod.Invoke(null, null) is true);
+            if (!onUi)
+            {
+                GC.WaitForPendingFinalizers();
+                return;
+            }
+
+            using var done = new ManualResetEventSlim(false);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { GC.WaitForPendingFinalizers(); }
+                catch { }
+                finally
+                {
+                    try { done.Set(); } catch { }
+                }
+            });
+
+            long deadline = Environment.TickCount64 + 2500L;
+            while (!done.IsSet && Environment.TickCount64 < deadline)
+            {
+                try { mgThreadingRunMethod?.Invoke(null, null); } catch { }
+                if (done.IsSet)
+                    break;
+                try { done.Wait(2); } catch { }
+            }
+            try { mgThreadingRunMethod?.Invoke(null, null); } catch { }
         }
         catch { }
     }
@@ -492,7 +535,7 @@ public static class MemoryPressureGuard
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             if (deepPass)
             {
-                GC.WaitForPendingFinalizers();
+                DrainFinalizersSafely();
                 TryFlushPendingGlDisposals();
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             }

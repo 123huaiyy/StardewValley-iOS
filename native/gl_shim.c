@@ -2017,6 +2017,9 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
     if (sv_sdl_is_resigning_active())
         sv_sdl_wait_until_active();
 
+    if (type == 0x8D61u) // GL_HALF_FLOAT_OES -> GLES 3.0 core GL_HALF_FLOAT
+        type = GL_HALF_FLOAT;
+
     uint8_t *swizzled = NULL;
     const void *upload_ptr = pixels;
     int orig_is_bgra = (format == GL_DESKTOP_BGRA);
@@ -2205,6 +2208,9 @@ static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
                                GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels) {
     if (sv_sdl_is_resigning_active())
         sv_sdl_wait_until_active();
+
+    if (type == 0x8D61u) // GL_HALF_FLOAT_OES -> GLES 3.0 core GL_HALF_FLOAT
+        type = GL_HALF_FLOAT;
 
     uint8_t *swizzled = NULL;
     const void *upload_ptr = pixels;
@@ -2529,9 +2535,11 @@ static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum t
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texId, level);
     int direct_ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
     if (direct_ok) {
+        if (type == 0x8D61u) // GL_HALF_FLOAT_OES -> GLES 3.0 core GL_HALF_FLOAT
+            type = GL_HALF_FLOAT;
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        if (format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
-            glReadPixels(0, 0, lw, lh, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        if (format == GL_RGBA && (type == GL_UNSIGNED_BYTE || type == GL_HALF_FLOAT || type == GL_FLOAT)) {
+            glReadPixels(0, 0, lw, lh, GL_RGBA, type, pixels);
         } else {
             size_t count = (size_t)lw * (size_t)lh;
             uint8_t *tmp = (uint8_t *)malloc(count * 4);
@@ -2616,6 +2624,7 @@ static const GLubyte *sv_glGetString(GLenum name) {
         if (!g_cached_extensions) {
             const char *real_ext = (const char *)glGetString(GL_EXTENSIONS);
             const char *extra = " GL_ARB_framebuffer_object GL_EXT_framebuffer_object"
+                                " GL_ARB_texture_float GL_ARB_half_float_pixel"
                                 " GL_EXT_texture_compression_s3tc GL_OES_texture_compression_S3TC"
                                 " GL_EXT_texture_compression_dxt1 GL_EXT_texture_compression_dxt3"
                                 " GL_EXT_texture_compression_dxt5";
