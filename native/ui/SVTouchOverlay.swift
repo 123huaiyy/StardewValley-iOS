@@ -567,7 +567,7 @@ private struct SVStardewButtonView: View {
             }
             .padding(.horizontal, 8)
         }
-        .frame(minWidth: w, height: h)
+        .frame(minWidth: w, minHeight: h, maxHeight: h)
         .fixedSize(horizontal: true, vertical: false)
         .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
     }
@@ -605,7 +605,7 @@ private struct SVStardewButtonView: View {
                     .padding(.horizontal, 8)
             }
         }
-        .frame(minWidth: w, height: h)
+        .frame(minWidth: w, minHeight: h, maxHeight: h)
         .fixedSize(horizontal: true, vertical: false)
         .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
     }
