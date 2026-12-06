@@ -48,6 +48,23 @@ final class SVPassthroughView: UIView {
     }
 }
 
+/// Isolated live telemetry store so 3-second FPS/RAM updates NEVER rebuild SVRootOverlayView or interrupt virtual controls.
+final class SVTelemetryState: ObservableObject {
+    static let shared = SVTelemetryState()
+
+    @Published var liveMemoryShortText: String = ""
+    @Published var liveMemoryFullText: String = ""
+    @Published var liveMemoryRatio: Double = 0.0
+    @Published var liveVramText: String = ""
+    @Published var liveFps: Int = 0
+    @Published var liveFrameMs: Int = 0
+    @Published var isJitEnabled: Bool = false
+    @Published var jitStatusText: String = "解释器模式（未开启 JIT）"
+    @Published var maxDisplayFps: Int = 60
+
+    private init() {}
+}
+
 final class SVOverlayState: ObservableObject {
     static let shared = SVOverlayState()
 
@@ -76,14 +93,13 @@ final class SVOverlayState: ObservableObject {
     @Published var loadingElapsedSeconds: Int = 0
     @Published var loadingMemoryText: String = ""
     @Published var loadingMemoryRatio: Double = 0.0
-    @Published var liveMemoryShortText: String = ""
-    @Published var liveMemoryFullText: String = ""
-    @Published var liveMemoryRatio: Double = 0.0
-    @Published var liveVramText: String = ""
-    @Published var liveFps: Int = 0
-    @Published var liveFrameMs: Int = 0
-    @Published var isJitEnabled: Bool = false
-    @Published var jitStatusText: String = "解释器模式（未开启 JIT）"
+    // 0 = 60 FPS standard (recommended), 1 = 120 FPS ProMotion smooth (60Hz logic + 120Hz interpolated draw/touch)
+    @Published var targetFpsMode: Int = 0 {
+        didSet {
+            sv_touch_set_target_fps_mode(Int32(targetFpsMode))
+            saveConfig()
+        }
+    }
     @Published var renderResolutionMode: Int = 0 {
         didSet { saveConfig() }
     }
@@ -122,6 +138,7 @@ final class SVOverlayState: ObservableObject {
         loadConfig()
         sv_touch_set_control_mode(Int32(controlMode))
         sv_touch_set_auto_attack(autoAttackEnabled ? 1 : 0)
+        sv_touch_set_target_fps_mode(Int32(targetFpsMode))
         sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
         DispatchQueue.main.async {
             if !self.loadingStatus.isEmpty {
@@ -174,6 +191,7 @@ final class SVOverlayState: ObservableObject {
     }
 
     private func refreshLoadingMemoryLocked() {
+        let tel = SVTelemetryState.shared
         var fp: Int32 = 0
         var total: Int32 = 0
         sv_bridge_get_memory_snapshot(&fp, &total)
@@ -181,25 +199,37 @@ final class SVOverlayState: ObservableObject {
             let fpGb = Double(fp) / 1024.0
             let totalGb = Double(total) / 1024.0
             let ratio = min(1.0, max(0.0, Double(fp) / Double(total)))
-            loadingMemoryText = String(format: "%.1f/%.1fG", fpGb, totalGb)
-            loadingMemoryRatio = ratio
-            liveMemoryShortText = String(format: "%.1fG", fpGb)
-            liveMemoryFullText = String(format: "%.2f / %.1f GB（剩余 %d MB）", fpGb, totalGb, max(0, Int(total - fp)))
-            liveMemoryRatio = ratio
+            if !loadingStatus.isEmpty {
+                let loadText = String(format: "%.1f/%.1fG", fpGb, totalGb)
+                if loadingMemoryText != loadText { loadingMemoryText = loadText }
+                if abs(loadingMemoryRatio - ratio) >= 0.005 { loadingMemoryRatio = ratio }
+            }
+            let shortText = String(format: "%.1fG", fpGb)
+            let fullText = String(format: "%.2f / %.1f GB（剩余 %d MB）", fpGb, totalGb, max(0, Int(total - fp)))
+            if tel.liveMemoryShortText != shortText { tel.liveMemoryShortText = shortText }
+            if tel.liveMemoryFullText != fullText { tel.liveMemoryFullText = fullText }
+            if abs(tel.liveMemoryRatio - ratio) >= 0.005 { tel.liveMemoryRatio = ratio }
         }
         var etc2Mb: Int32 = 0
         var rawMb: Int32 = 0
         sv_bridge_get_vram_snapshot(&etc2Mb, &rawMb)
-        liveVramText = "ETC2 \(etc2Mb) MB + 无损 \(rawMb) MB"
+        let vram = "ETC2 \(etc2Mb) MB + 无损 \(rawMb) MB"
+        if tel.liveVramText != vram { tel.liveVramText = vram }
         var fps: Int32 = 0
         var frameMs: Int32 = 0
         sv_bridge_get_fps_snapshot(&fps, &frameMs)
-        liveFps = Int(fps)
-        liveFrameMs = Int(frameMs)
-        isJitEnabled = sv_bridge_is_jit_enabled() != 0
+        let newFps = Int(fps)
+        let newMs = Int(frameMs)
+        if tel.liveFps != newFps { tel.liveFps = newFps }
+        if tel.liveFrameMs != newMs { tel.liveFrameMs = newMs }
+        let jit = sv_bridge_is_jit_enabled() != 0
+        if tel.isJitEnabled != jit { tel.isJitEnabled = jit }
         if let cstr = sv_bridge_get_jit_status_text() {
-            jitStatusText = String(cString: cstr)
+            let jitText = String(cString: cstr)
+            if tel.jitStatusText != jitText { tel.jitStatusText = jitText }
         }
+        let maxFps = max(60, Int(sv_sdl_get_max_display_fps()))
+        if tel.maxDisplayFps != maxFps { tel.maxDisplayFps = maxFps }
     }
 
     private func startMemoryHudTimerLocked() {
@@ -265,6 +295,7 @@ final class SVOverlayState: ObservableObject {
         var viewScalePreset: Int?
         var customZoomLevel: Double?
         var customUiScale: Double?
+        var targetFpsMode: Int?
     }
 
     func loadConfig() {
@@ -290,6 +321,9 @@ final class SVOverlayState: ObservableObject {
         if let u = dto.customUiScale {
             customUiScale = max(0.75, min(1.5, u))
         }
+        if let fpsMode = dto.targetFpsMode, (0...1).contains(fpsMode) {
+            targetFpsMode = fpsMode
+        }
     }
 
     func saveConfig() {
@@ -303,7 +337,8 @@ final class SVOverlayState: ObservableObject {
             textureQualityMode: textureQualityMode,
             viewScalePreset: viewScalePreset,
             customZoomLevel: customZoomLevel,
-            customUiScale: customUiScale
+            customUiScale: customUiScale,
+            targetFpsMode: targetFpsMode
         )
         if let data = try? JSONEncoder().encode(dto) {
             try? data.write(to: configURL, options: .atomic)
@@ -316,6 +351,7 @@ final class SVOverlayState: ObservableObject {
         showModHotkeys = true
         hudOpacity = 0.78
         hudScale = 1.0
+        targetFpsMode = 0
         viewScalePreset = 0
         customZoomLevel = 1.15
         customUiScale = 1.00
@@ -381,7 +417,7 @@ final class SVOverlayHost {
             return true
         }
         for rect in hudHitRects.values {
-            if !rect.isEmpty && rect.insetBy(dx: -6, dy: -6).contains(windowPoint) {
+            if !rect.isEmpty && rect.insetBy(dx: -2, dy: -2).contains(windowPoint) {
                 return true
             }
         }
@@ -437,11 +473,14 @@ final class SVOverlayHost {
             container.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             container.backgroundColor = .clear
             container.isMultipleTouchEnabled = true
+            container.isExclusiveTouch = false
             container.layer.zPosition = 10000
 
             let rootView = SVRootOverlayView(state: SVOverlayState.shared)
             let hc = UIHostingController(rootView: rootView)
             hc.view.backgroundColor = .clear
+            hc.view.isMultipleTouchEnabled = true
+            hc.view.isExclusiveTouch = false
             hc.view.frame = container.bounds
             hc.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
 

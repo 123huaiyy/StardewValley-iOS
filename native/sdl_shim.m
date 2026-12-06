@@ -43,10 +43,19 @@ static int g_fps_frames = 0;
 static int g_mouse_x = 640;
 static int g_mouse_y = 360;
 static uint32_t g_mouse_buttons = 0;
+// 1-frame mouse press latch: guarantees fast taps and 2-finger right-clicks are NEVER
+// swallowed before Game1.Update() polls SDL_GetGlobalMouseState() (even at 25fps or 120fps).
+static uint32_t g_mouse_latch_mask = 0;
+static int g_mouse_latch_x = 640;
+static int g_mouse_latch_y = 360;
+static int g_mouse_latch_swaps = 0;
+static uint32_t g_logic_frame_counter = 1;
 static volatile int g_has_controller = 0;
 static volatile int g_resigning_active = 0;
 static volatile int g_control_mode = 0; // 0=Hybrid, 1=VirtualPad, 2=TapToMove
 static volatile int g_auto_attack = 1;
+static _Atomic int g_target_fps_mode = 0; // 0=60 FPS, 1=120 FPS (60Hz logic + 120Hz interpolated draw)
+static int g_max_display_fps = 60;
 static int g_view_scale_preset = 0;     // 0=Auto, 1=Large, 2=Handheld, 3=Wide, 4=UltraWide, 5=Custom
 static float g_custom_zoom_level = 1.15f;
 static float g_custom_ui_scale = 1.00f;
@@ -94,8 +103,14 @@ static _Atomic int g_tap_count = 0;
 static float g_pending_zoom_delta = 0.0f;
 static _Atomic int g_has_zoom_delta = 0;
 
-// Virtual joystick WASD state
+// Virtual joystick & D-Pad WASD state + 1-frame keyboard press latch
 static int g_joy_w = 0, g_joy_a = 0, g_joy_s = 0, g_joy_d = 0;
+static _Atomic int g_wasd_key_mask = 0;
+static uint32_t g_key_down_frame[SDL_NUM_SCANCODES];
+static uint8_t g_key_is_held[SDL_NUM_SCANCODES];
+#define DEFERRED_KEYUP_CAP 32
+static SDL_Event g_deferred_keyups[DEFERRED_KEYUP_CAP];
+static int g_deferred_keyup_count = 0;
 
 static void synth_push_locked(const SDL_Event *ev) {
     int next = (g_synth_tail + 1) % SYNTH_QUEUE_CAP;
@@ -141,7 +156,23 @@ static uint32_t main_window_id(void) {
 
 // ---- Public Virtual Input API (called from SwiftUI) -------------------------
 
+static void update_wasd_mask(int sdl_scancode, int pressed) {
+    int bit = 0;
+    if (sdl_scancode == SDL_SCANCODE_W) bit = 1;
+    else if (sdl_scancode == SDL_SCANCODE_A) bit = 2;
+    else if (sdl_scancode == SDL_SCANCODE_S) bit = 4;
+    else if (sdl_scancode == SDL_SCANCODE_D) bit = 8;
+    if (bit != 0) {
+        if (pressed)
+            atomic_fetch_or_explicit(&g_wasd_key_mask, bit, memory_order_release);
+        else
+            atomic_fetch_and_explicit(&g_wasd_key_mask, ~bit, memory_order_release);
+    }
+}
+
 void sv_input_push_key(int sdl_scancode, int sdl_keycode, int pressed) {
+    update_wasd_mask(sdl_scancode, pressed);
+
     SDL_Event ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = pressed ? SDL_KEYDOWN : SDL_KEYUP;
@@ -152,12 +183,38 @@ void sv_input_push_key(int sdl_scancode, int sdl_keycode, int pressed) {
     ev.key.keysym.scancode = (SDL_Scancode)sdl_scancode;
     ev.key.keysym.sym = (SDL_Keycode)sdl_keycode;
     ev.key.keysym.mod = KMOD_NONE;
+
     pthread_mutex_lock(&g_input_lock);
-    synth_push_locked(&ev);
+    if (sdl_scancode >= 0 && sdl_scancode < SDL_NUM_SCANCODES) {
+        if (pressed) {
+            // Remove any stale deferred keyup for this scancode so rapid re-taps stay crisp.
+            for (int i = 0; i < g_deferred_keyup_count; ) {
+                if ((int)g_deferred_keyups[i].key.keysym.scancode == sdl_scancode) {
+                    g_deferred_keyups[i] = g_deferred_keyups[--g_deferred_keyup_count];
+                } else {
+                    i++;
+                }
+            }
+            g_key_down_frame[sdl_scancode] = g_logic_frame_counter;
+            g_key_is_held[sdl_scancode] = 1;
+            synth_push_locked(&ev);
+        } else {
+            int same_frame = g_key_is_held[sdl_scancode] && (g_key_down_frame[sdl_scancode] == g_logic_frame_counter);
+            g_key_is_held[sdl_scancode] = 0;
+            if (same_frame && g_deferred_keyup_count < DEFERRED_KEYUP_CAP) {
+                // Defer same-frame KEYUP until after Game1.Update() sees KEYDOWN so fast virtual taps NEVER drop!
+                g_deferred_keyups[g_deferred_keyup_count++] = ev;
+            } else {
+                synth_push_locked(&ev);
+            }
+        }
+    } else {
+        synth_push_locked(&ev);
+    }
     pthread_mutex_unlock(&g_input_lock);
 }
 
-void sv_input_push_mouse_move(float norm_x, float norm_y) {
+static void update_mouse_pos_locked(float norm_x, float norm_y) {
     if (norm_x < 0.0f) norm_x = 0.0f;
     if (norm_y < 0.0f) norm_y = 0.0f;
     if (norm_x > 1.0f) norm_x = 1.0f;
@@ -169,53 +226,45 @@ void sv_input_push_mouse_move(float norm_x, float norm_y) {
     if (py < 0) py = 0;
     if (px >= g_drawable_w) px = g_drawable_w - 1;
     if (py >= g_drawable_h) py = g_drawable_h - 1;
-
-    int dx = px - g_mouse_x;
-    int dy = py - g_mouse_y;
     g_mouse_x = px;
     g_mouse_y = py;
+}
 
-    SDL_Event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = SDL_MOUSEMOTION;
-    ev.motion.timestamp = SDL_GetTicks();
-    ev.motion.windowID = main_window_id();
-    ev.motion.which = 0;
-    ev.motion.state = g_mouse_buttons;
-    ev.motion.x = px;
-    ev.motion.y = py;
-    ev.motion.xrel = dx;
-    ev.motion.yrel = dy;
-
+void sv_input_push_mouse_move(float norm_x, float norm_y) {
+    // MonoGame DesktopGL polls SDL_GetGlobalMouseState() directly and ignores SDL_MOUSEMOTION
+    // in SDL_PollEvent; updating g_mouse_x/y directly eliminates 120Hz/240Hz queue flooding!
     pthread_mutex_lock(&g_input_lock);
-    synth_push_locked(&ev);
+    update_mouse_pos_locked(norm_x, norm_y);
     pthread_mutex_unlock(&g_input_lock);
 }
 
 void sv_input_push_mouse_button(int button, int pressed, int use_current_pos, float norm_x, float norm_y) {
-    if (!use_current_pos) {
-        sv_input_push_mouse_move(norm_x, norm_y);
-    }
     uint32_t mask = SDL_BUTTON(button);
-    if (pressed)
-        g_mouse_buttons |= mask;
-    else
-        g_mouse_buttons &= ~mask;
-
-    SDL_Event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = pressed ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
-    ev.button.timestamp = SDL_GetTicks();
-    ev.button.windowID = main_window_id();
-    ev.button.which = 0;
-    ev.button.button = (Uint8)button;
-    ev.button.state = pressed ? SDL_PRESSED : SDL_RELEASED;
-    ev.button.clicks = 1;
-    ev.button.x = g_mouse_x;
-    ev.button.y = g_mouse_y;
-
     pthread_mutex_lock(&g_input_lock);
-    synth_push_locked(&ev);
+    if (!use_current_pos) {
+        update_mouse_pos_locked(norm_x, norm_y);
+    }
+    if (pressed) {
+        g_mouse_buttons |= mask;
+        g_mouse_latch_mask |= mask;
+        g_mouse_latch_x = g_mouse_x;
+        g_mouse_latch_y = g_mouse_y;
+        g_mouse_latch_swaps = 0;
+    } else {
+        g_mouse_buttons &= ~mask;
+    }
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+void sv_input_consume_frame_latches(void) {
+    pthread_mutex_lock(&g_input_lock);
+    g_logic_frame_counter++;
+    g_mouse_latch_mask = 0;
+    g_mouse_latch_swaps = 0;
+    for (int i = 0; i < g_deferred_keyup_count; i++) {
+        synth_push_locked(&g_deferred_keyups[i]);
+    }
+    g_deferred_keyup_count = 0;
     pthread_mutex_unlock(&g_input_lock);
 }
 
@@ -320,10 +369,22 @@ int sv_touch_get_drawable_generation(void) {
 }
 
 int sv_touch_has_controller(void) { return g_has_controller; }
+int sv_touch_is_movement_active(void) {
+    return (g_joy_w || g_joy_a || g_joy_s || g_joy_d || atomic_load_explicit(&g_wasd_key_mask, memory_order_acquire) != 0) ? 1 : 0;
+}
 int sv_touch_get_control_mode(void) { return g_control_mode; }
 void sv_touch_set_control_mode(int mode) { g_control_mode = mode; }
 int sv_touch_get_auto_attack(void) { return g_auto_attack; }
 void sv_touch_set_auto_attack(int enabled) { g_auto_attack = enabled ? 1 : 0; }
+void sv_touch_set_target_fps_mode(int mode) {
+    atomic_store_explicit(&g_target_fps_mode, (mode == 1) ? 1 : 0, memory_order_release);
+}
+int sv_touch_get_target_fps_mode(void) {
+    return atomic_load_explicit(&g_target_fps_mode, memory_order_acquire);
+}
+int sv_sdl_get_max_display_fps(void) {
+    return g_max_display_fps > 0 ? g_max_display_fps : 60;
+}
 
 void sv_touch_set_view_scale_preset(int preset, float custom_zoom, float custom_ui) {
     pthread_mutex_lock(&g_input_lock);
@@ -852,12 +913,11 @@ static void sv_reset_touch_state(void) {
     memset(g_fingers, 0, sizeof(g_fingers));
     g_pinch_active = 0;
     g_two_finger_tap_candidate = 0;
-    if (g_mouse_buttons & SDL_BUTTON_LMASK) {
-        sv_input_push_mouse_button(SDL_BUTTON_LEFT, 0, 1, 0, 0);
-    }
-    if (g_mouse_buttons & SDL_BUTTON_RMASK) {
-        sv_input_push_mouse_button(SDL_BUTTON_RIGHT, 0, 1, 0, 0);
-    }
+    pthread_mutex_lock(&g_input_lock);
+    g_mouse_buttons = 0;
+    g_mouse_latch_mask = 0;
+    g_mouse_latch_swaps = 0;
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 static int count_active_fingers(void) {
@@ -867,10 +927,30 @@ static int count_active_fingers(void) {
     return n;
 }
 
-static void prune_stale_fingers(uint32_t now_ticks) {
+static void prune_stale_fingers(SDL_TouchID touch_id, SDL_FingerID ignore_id, uint32_t now_ticks) {
+    int live_count = (touch_id != 0) ? SDL_GetNumTouchFingers(touch_id) : -1;
     int pruned = 0;
     for (int i = 0; i < MAX_FINGERS; i++) {
-        if (g_fingers[i].active && (uint32_t)(now_ticks - g_fingers[i].last_ticks) > 4000u) {
+        if (!g_fingers[i].active)
+            continue;
+        if (g_fingers[i].id == ignore_id)
+            continue;
+        int still_live = 0;
+        if (live_count >= 0) {
+            for (int j = 0; j < live_count; j++) {
+                SDL_Finger *f = SDL_GetTouchFinger(touch_id, j);
+                if (f && f->id == g_fingers[i].id) {
+                    still_live = 1;
+                    break;
+                }
+            }
+            if (!still_live) {
+                g_fingers[i].active = 0;
+                pruned = 1;
+                continue;
+            }
+        }
+        if ((uint32_t)(now_ticks - g_fingers[i].last_ticks) > 1500u) {
             g_fingers[i].active = 0;
             pruned = 1;
         }
@@ -913,7 +993,7 @@ static float two_finger_dist(void) {
 static void handle_finger_event(const SDL_Event *ev) {
     uint32_t now = SDL_GetTicks();
     if (ev->type == SDL_FINGERDOWN) {
-        prune_stale_fingers(now);
+        prune_stale_fingers(ev->tfinger.touchId, ev->tfinger.fingerId, now);
         int slot = find_finger(ev->tfinger.fingerId);
         if (slot < 0) slot = alloc_finger(ev->tfinger.fingerId);
         if (slot < 0) return;
@@ -1022,6 +1102,8 @@ static int sv_SDL_Init(Uint32 flags) {
         [UIApplication sharedApplication].idleTimerDisabled = YES;
         sv_install_landscape_delegate_hook();
         sv_install_orientation_observers();
+        NSInteger maxFps = [UIScreen mainScreen].maximumFramesPerSecond;
+        g_max_display_fps = (maxFps >= 90) ? (int)maxFps : 60;
         g_render_res_mode = sv_load_render_res_mode();
         g_target_scale = sv_compute_target_scale();
         CGRect pts = [UIScreen mainScreen].bounds;
@@ -1123,6 +1205,10 @@ static SDL_GLContext sv_SDL_GL_CreateContext(SDL_Window *window) {
             // so virtual controls & floating gear stay visually and interactively above the GL view!
             UIWindow *uiWin = wm.info.uikit.window;
             UIView *glView = uiWin ? (sv_find_eagl_view(uiWin.rootViewController.view) ?: sv_find_eagl_view(uiWin)) : nil;
+            if (glView) {
+                glView.multipleTouchEnabled = YES;
+                glView.exclusiveTouch = NO;
+            }
             if (uiWin) {
                 sv_overlay_attach_to_window((__bridge void *)uiWin);
                 sv_overlay_bring_to_front((__bridge void *)uiWin);
@@ -1150,6 +1236,14 @@ static void sv_SDL_GL_SwapWindow(SDL_Window *window) {
     SDL_GL_SwapWindow(window);
     // Keep GL state-dedup shadows synchronized after SDL2's internal EAGL presentRenderbuffer.
     sv_gl_invalidate_state_cache();
+
+    // Safety fallback: if OnAfterGameUpdate hasn't run for 3 consecutive swaps (loading/title edge cases),
+    // drain any latched mouse/keyboard press so an input can never appear stuck.
+    if (g_mouse_latch_mask != 0 || g_deferred_keyup_count > 0) {
+        if (++g_mouse_latch_swaps >= 3) {
+            sv_input_consume_frame_latches();
+        }
+    }
 
     // Fast 1-instruction atomic check: re-sync EAGL view & drawable size on rotation / resize.
     if (atomic_load_explicit(&g_bounds_dirty, memory_order_acquire)) {
@@ -1279,15 +1373,18 @@ static int sv_SDL_GetDisplayMode(int displayIndex, int modeIndex, SDL_DisplayMod
 }
 
 static Uint32 sv_SDL_GetMouseState(int *x, int *y) {
-    if (x) *x = g_mouse_x;
-    if (y) *y = g_mouse_y;
-    return g_mouse_buttons;
+    pthread_mutex_lock(&g_input_lock);
+    uint32_t eff = g_mouse_buttons | g_mouse_latch_mask;
+    int rx = (g_mouse_latch_mask != 0 && g_mouse_buttons == 0) ? g_mouse_latch_x : g_mouse_x;
+    int ry = (g_mouse_latch_mask != 0 && g_mouse_buttons == 0) ? g_mouse_latch_y : g_mouse_y;
+    pthread_mutex_unlock(&g_input_lock);
+    if (x) *x = rx;
+    if (y) *y = ry;
+    return eff;
 }
 
 static Uint32 sv_SDL_GetGlobalMouseState(int *x, int *y) {
-    if (x) *x = g_mouse_x;
-    if (y) *y = g_mouse_y;
-    return g_mouse_buttons;
+    return sv_SDL_GetMouseState(x, y);
 }
 
 static int sv_SDL_ShowCursor(int toggle) {

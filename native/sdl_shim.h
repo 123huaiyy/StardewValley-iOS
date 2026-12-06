@@ -18,6 +18,7 @@ void sv_input_push_mouse_wheel(int wheel_y);
 void sv_input_push_text(const char *utf8_text);
 void sv_input_set_joystick(float dx, float dy);
 void sv_input_add_zoom_delta(float delta);
+void sv_input_consume_frame_latches(void);
 
 // Touch / gesture state queried by managed SVMono.GameFixes.MobileTouchController.
 int sv_touch_pop_tap(float *out_x, float *out_y, int *out_fingers);
@@ -25,10 +26,16 @@ float sv_touch_consume_zoom_delta(void);
 void sv_touch_get_drawable_size(int *out_w, int *out_h);
 int sv_touch_get_drawable_generation(void);
 int sv_touch_has_controller(void);
+int sv_touch_is_movement_active(void);
 int sv_touch_get_control_mode(void); // 0=Hybrid, 1=VirtualPad, 2=TapToMove
 void sv_touch_set_control_mode(int mode);
 int sv_touch_get_auto_attack(void);
 void sv_touch_set_auto_attack(int enabled);
+
+// Live target FPS mode: 0 = 60 FPS standard, 1 = 120 FPS ProMotion smooth (60Hz logic + 120Hz draw/input).
+void sv_touch_set_target_fps_mode(int mode);
+int sv_touch_get_target_fps_mode(void);
+int sv_sdl_get_max_display_fps(void);
 
 // Live view-zoom & UI-scale presets (applied immediately without restarting).
 // preset: 0=Auto, 1=Large/Close, 2=Handheld, 3=Wide, 4=UltraWide/PC, 5=Custom sliders

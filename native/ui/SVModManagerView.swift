@@ -464,6 +464,7 @@ final class SVModStore: ObservableObject {
 struct SVModManagerView: View {
     @ObservedObject var state: SVOverlayState
     @ObservedObject private var layoutStore = SVTouchLayoutStore.shared
+    @ObservedObject private var telemetry = SVTelemetryState.shared
     @StateObject private var store = SVModStore()
     @State private var selectedTab = 0
     @State private var searchQuery = ""
@@ -840,20 +841,31 @@ struct SVModManagerView: View {
                 HStack {
                     Text("运行引擎")
                     Spacer()
-                    Text(state.jitStatusText)
+                    Text(telemetry.jitStatusText)
                         .font(.caption.weight(.semibold))
-                        .foregroundColor(state.isJitEnabled ? .green : .orange)
+                        .foregroundColor(telemetry.isJitEnabled ? .green : .orange)
                         .multilineTextAlignment(.trailing)
                 }
-                if state.liveFps > 0 {
+                if telemetry.liveFps > 0 {
                     HStack {
                         Text("实时帧率")
                         Spacer()
-                        Text("\(state.liveFps) FPS（约 \(state.liveFrameMs) ms/帧）")
+                        Text("\(telemetry.liveFps) FPS（约 \(telemetry.liveFrameMs) ms/帧 · 屏幕 \(telemetry.maxDisplayFps)Hz）")
                             .font(.caption)
-                            .foregroundColor(state.liveFps >= 45 ? .green : (state.liveFps >= 25 ? .orange : .red))
+                            .foregroundColor(telemetry.liveFps >= 45 ? .green : (telemetry.liveFps >= 25 ? .orange : .red))
                             .monospacedDigit()
                     }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("帧率上限模式（实时生效）").font(.caption).foregroundColor(.secondary)
+                    Picker("帧率上限模式（实时生效）", selection: $state.targetFpsMode) {
+                        Text("60 帧标准（推荐）").tag(0)
+                        Text("120 帧丝滑高刷").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    Text("当前屏幕最高 \(telemetry.maxDisplayFps)Hz；120 帧采用 60Hz 原速逻辑 + 120Hz 镜头/角色插值与 120Hz 触控采样（不加速、兼容全部模组；室外高负载自动回落 1:1）。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
                 Picker("画面视野与界面预设（实时生效）", selection: $state.viewScalePreset) {
                     Text("自动适配（推荐，不裁切角色）").tag(0)
@@ -886,25 +898,25 @@ struct SVModManagerView: View {
                     Text("极清无损（≤8MB 全无损，大内存 12G+ 专用）").tag(1)
                     Text("省内存模式（500+ 超大整合包防闪退）").tag(2)
                 }
-                if !state.liveMemoryFullText.isEmpty {
+                if !telemetry.liveMemoryFullText.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("物理内存占用")
                             Spacer()
-                            Text(state.liveMemoryFullText)
+                            Text(telemetry.liveMemoryFullText)
                                 .font(.caption)
-                                .foregroundColor(state.liveMemoryRatio >= 0.85 ? .red : .secondary)
+                                .foregroundColor(telemetry.liveMemoryRatio >= 0.85 ? .red : .secondary)
                                 .monospacedDigit()
                         }
-                        ProgressView(value: state.liveMemoryRatio)
-                            .tint(state.liveMemoryRatio >= 0.85 ? .red : (state.liveMemoryRatio >= 0.72 ? .orange : .green))
+                        ProgressView(value: telemetry.liveMemoryRatio)
+                            .tint(telemetry.liveMemoryRatio >= 0.85 ? .red : (telemetry.liveMemoryRatio >= 0.72 ? .orange : .green))
                     }
                 }
-                if !state.liveVramText.isEmpty {
+                if !telemetry.liveVramText.isEmpty {
                     HStack {
                         Text("GPU 纹理显存")
                         Spacer()
-                        Text(state.liveVramText)
+                        Text(telemetry.liveVramText)
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .monospacedDigit()

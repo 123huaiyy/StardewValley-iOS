@@ -682,15 +682,58 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             Console.WriteLine("  Stardew Valley.dll: KeyboardInput.Initialize -> no-op");
         }
 
-        // GameRunner.Update -> MobileTouchController.OnGameTick() (covers both SMAPI and vanilla DISABLE_SMAPI modes)
+        // GameRunner.Update & GameRunner.Draw -> MobileTouchController 120 FPS (60Hz logic + 120Hz interpolated draw)
+        // + 1-frame press latch consumption + touch/HUD tick (covers both SMAPI and vanilla DISABLE_SMAPI modes).
         TypeDefinition? gr = mod.GetType("StardewValley.GameRunner");
+        TypeDefinition touchCtrlType = fixes.MainModule.GetType("SVMono.GameFixes.MobileTouchController")!;
         MethodDefinition? grUpdate = gr?.Methods.FirstOrDefault(m => m.Name == "Update" && m.Parameters.Count == 1);
         if (grUpdate != null && grUpdate.HasBody)
         {
-            MethodReference onTick = mod.ImportReference(RequireMethod(fixes.MainModule.GetType("SVMono.GameFixes.MobileTouchController")!, "OnGameTick", 0));
+            MethodReference onBeforeUpdate = mod.ImportReference(RequireMethod(touchCtrlType, "OnBeforeGameUpdate", 2));
+            MethodReference onAfterUpdate = mod.ImportReference(RequireMethod(touchCtrlType, "OnAfterGameUpdate", 0));
+            grUpdate.Body.SimplifyMacros();
             ILProcessor il = grUpdate.Body.GetILProcessor();
-            il.InsertBefore(grUpdate.Body.Instructions[0], il.Create(OpCodes.Call, onTick));
-            Console.WriteLine("  Stardew Valley.dll: GameRunner.Update -> MobileTouchController.OnGameTick()");
+
+            // Rewrite existing returns in-place first so branch targets & EH HandlerEnd stay 100% valid.
+            foreach (Instruction retIns in grUpdate.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+            {
+                retIns.OpCode = OpCodes.Call;
+                retIns.Operand = onAfterUpdate;
+                il.InsertAfter(retIns, il.Create(OpCodes.Ret));
+            }
+
+            // Insert entry guard: if (!MobileTouchController.OnBeforeGameUpdate(this, gameTime)) return;
+            Instruction origFirst = grUpdate.Body.Instructions[0];
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_1));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Call, onBeforeUpdate));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Brtrue, origFirst));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
+
+            grUpdate.Body.OptimizeMacros();
+            Console.WriteLine("  Stardew Valley.dll: GameRunner.Update -> MobileTouchController.OnBeforeGameUpdate/OnAfterGameUpdate");
+        }
+
+        MethodDefinition? grDraw = gr?.Methods.FirstOrDefault(m => m.Name == "Draw" && m.Parameters.Count == 1);
+        if (grDraw != null && grDraw.HasBody)
+        {
+            MethodReference onBeforeDraw = mod.ImportReference(RequireMethod(touchCtrlType, "OnBeforeGameDraw", 0));
+            MethodReference onAfterDraw = mod.ImportReference(RequireMethod(touchCtrlType, "OnAfterGameDraw", 0));
+            grDraw.Body.SimplifyMacros();
+            ILProcessor il = grDraw.Body.GetILProcessor();
+
+            foreach (Instruction retIns in grDraw.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList())
+            {
+                retIns.OpCode = OpCodes.Call;
+                retIns.Operand = onAfterDraw;
+                il.InsertAfter(retIns, il.Create(OpCodes.Ret));
+            }
+
+            Instruction origFirst = grDraw.Body.Instructions[0];
+            il.InsertBefore(origFirst, il.Create(OpCodes.Call, onBeforeDraw));
+
+            grDraw.Body.OptimizeMacros();
+            Console.WriteLine("  Stardew Valley.dll: GameRunner.Draw -> MobileTouchController.OnBeforeGameDraw/OnAfterGameDraw");
         }
 
         // DesktopClipboard.GetText/SetText -> native iOS UIPasteboard (eliminates TextCopy AppKit / pbpaste crashes)

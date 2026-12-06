@@ -107,38 +107,9 @@ struct SVRootOverlayView: View {
                             }
                             .opacity(state.isHudHidden ? 0.45 : 0.92)
 
-                            Button {
+                            SVTelemetryPillView(isHudHidden: state.isHudHidden) {
                                 state.requestMemoryPurge()
-                            } label: {
-                                let memColor: Color = state.liveMemoryRatio >= 0.85
-                                    ? Color(red: 1.0, green: 0.42, blue: 0.38)
-                                    : (state.liveMemoryRatio >= 0.72
-                                        ? Color(red: 1.0, green: 0.80, blue: 0.36)
-                                        : Color(red: 0.65, green: 0.94, blue: 0.68))
-                                let pillText: String = {
-                                    let ram = state.liveMemoryShortText.isEmpty ? "释放" : state.liveMemoryShortText
-                                    if state.liveFps > 0 {
-                                        return "\(state.liveFps)f·\(ram)"
-                                    }
-                                    return ram
-                                }()
-                                HStack(spacing: 3) {
-                                    Image(systemName: state.isJitEnabled ? "bolt.fill" : "sparkles")
-                                        .font(.system(size: 10, weight: .bold))
-                                    Text(pillText)
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .monospacedDigit()
-                                }
-                                .foregroundColor(memColor)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 5)
-                                .background(
-                                    Capsule()
-                                        .fill(Color(red: 0.20, green: 0.12, blue: 0.06).opacity(state.isHudHidden ? 0.50 : 0.84))
-                                        .overlay(Capsule().stroke(memColor.opacity(0.75), lineWidth: 1))
-                                )
                             }
-                            .opacity(state.isHudHidden ? 0.48 : 0.92)
                         }
                         .offset(y: gearOffsetY)
                         .svHudHitRegion("gear")
@@ -195,6 +166,47 @@ struct SVRootOverlayView: View {
         .onPreferenceChange(SVHudHitRectsKey.self) { rects in
             SVOverlayHost.shared.updateHudHitRects(rects)
         }
+    }
+}
+
+// ---- Isolated Live FPS & RAM Pill (avoids rebuilding SVRootOverlayView every 3s) ---
+
+private struct SVTelemetryPillView: View {
+    @ObservedObject var telemetry: SVTelemetryState = .shared
+    let isHudHidden: Bool
+    let onTap: () -> Void
+
+    var body: some View {
+        let memColor: Color = telemetry.liveMemoryRatio >= 0.85
+            ? Color(red: 1.0, green: 0.42, blue: 0.38)
+            : (telemetry.liveMemoryRatio >= 0.72
+                ? Color(red: 1.0, green: 0.80, blue: 0.36)
+                : Color(red: 0.65, green: 0.94, blue: 0.68))
+        let pillText: String = {
+            let ram = telemetry.liveMemoryShortText.isEmpty ? "释放" : telemetry.liveMemoryShortText
+            if telemetry.liveFps > 0 {
+                return "\(telemetry.liveFps)f·\(ram)"
+            }
+            return ram
+        }()
+        Button(action: onTap) {
+            HStack(spacing: 3) {
+                Image(systemName: telemetry.isJitEnabled ? "bolt.fill" : "sparkles")
+                    .font(.system(size: 10, weight: .bold))
+                Text(pillText)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+            }
+            .foregroundColor(memColor)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(Color(red: 0.20, green: 0.12, blue: 0.06).opacity(isHudHidden ? 0.50 : 0.84))
+                    .overlay(Capsule().stroke(memColor.opacity(0.75), lineWidth: 1))
+            )
+        }
+        .opacity(isHudHidden ? 0.48 : 0.92)
     }
 }
 

@@ -37,12 +37,37 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "sv_touch_get_view_scale_config")]
     private static extern int NativeGetViewScaleConfig(out int preset, out float customZoom, out float customUi, out int version);
 
+    [DllImport("__Internal", EntryPoint = "sv_input_consume_frame_latches")]
+    private static extern void NativeConsumeFrameLatches();
+
+    [DllImport("__Internal", EntryPoint = "sv_touch_is_movement_active")]
+    private static extern int NativeIsMovementActive();
+
+    [DllImport("__Internal", EntryPoint = "sv_touch_get_target_fps_mode")]
+    private static extern int NativeGetTargetFpsMode();
+
+    private const long Ticks60Hz = 166_667L;
+    private const long Ticks120Hz = 83_333L;
+
     private static bool reflectionInitialized;
     private static int lastAppliedViewVersion = -1;
     private static int lastSeenGameMode = -1;
     private static object? lastAppliedOptionsObj;
     private static int lastSyncedDrawableGen = -1;
     private static bool isSyncingBackBuffer;
+    private static int appliedTargetFpsMode = -1;
+    private static long logicAccumTicks;
+    private static int sawHalfFrameRecently;
+    private static int drawPhase;
+    private static bool pendingPostUpdateCapture;
+    private static bool hasPrevSnapshot;
+    private static bool hasInterpPair;
+    private static bool isDrawInterpolated;
+    private static object? prevLocationObj;
+    private static object? curLocationObj;
+    private static int prevVpX, prevVpY, curVpX, curVpY;
+    private static float prevPlayerX, prevPlayerY, curPlayerX, curPlayerY;
+    private static object? savedPlayerObj;
     private static Type? game1Type;
     private static FieldInfo? game1InstanceField;
     private static FieldInfo? graphicsField;
@@ -55,9 +80,11 @@ public static class MobileTouchController
     private static MethodInfo? isWithinBoundsMethod;
     private static FieldInfo? windowedBorderlessField;
     private static FieldInfo? fullscreenField;
+    private static FieldInfo? optionsVsyncField;
     private static FieldInfo? takingMapScreenshotField;
     private static PropertyInfo? gdmIsFullScreenProp;
     private static PropertyInfo? gdmHardwareModeSwitchProp;
+    private static PropertyInfo? gdmVsyncProp;
     private static PropertyInfo? gdmPrefWidthProp;
     private static PropertyInfo? gdmPrefHeightProp;
     private static MethodInfo? gdmApplyChangesMethod;
@@ -65,6 +92,13 @@ public static class MobileTouchController
     private static PropertyInfo? gdPresentationParamsProp;
     private static PropertyInfo? ppBackBufferWidthProp;
     private static PropertyInfo? ppBackBufferHeightProp;
+    private static PropertyInfo? gameTargetElapsedProp;
+    private static PropertyInfo? gameFixedTimeStepProp;
+    private static PropertyInfo? gameTimeElapsedProp;
+    private static PropertyInfo? vpXProp;
+    private static PropertyInfo? vpYProp;
+    private static ConstructorInfo? vec2Ctor;
+    private static PropertyInfo? farmerUsingToolProp;
     private static PropertyInfo? activeMenuProp;
     private static PropertyInfo? playerProp;
     private static PropertyInfo? currentLocationProp;
@@ -104,6 +138,282 @@ public static class MobileTouchController
     private static int startupTickCount;
     private static bool startupHudDismissed;
 
+    /// <summary>
+    /// Patched at the entry of GameRunner.Update(GameTime).
+    /// Manages live 60 FPS vs 120 FPS (60Hz exact-speed logic + 120Hz smooth interpolated draw/input)
+    /// and executes per-frame touch/HUD/display ticks. Returns false to skip simulation on intermediate 120Hz half-frames.
+    /// </summary>
+    public static bool OnBeforeGameUpdate(object? gameRunner, object? gameTime)
+    {
+        if (!OperatingSystem.IsIOS())
+            return true;
+
+        try
+        {
+            if (isDrawInterpolated)
+                OnAfterGameDraw();
+            if (!reflectionInitialized)
+                InitializeReflection();
+
+            int desiredFpsMode = NativeGetTargetFpsMode();
+            if (desiredFpsMode != appliedTargetFpsMode && gameRunner != null)
+            {
+                ApplyTargetFpsMode(gameRunner, desiredFpsMode);
+            }
+
+            if (appliedTargetFpsMode == 1)
+            {
+                long elapsedTicks = Ticks120Hz;
+                if (gameTime != null && gameTimeElapsedProp?.GetValue(gameTime) is TimeSpan ts)
+                {
+                    elapsedTicks = Math.Clamp(ts.Ticks, 40_000L, 333_334L);
+                }
+
+                logicAccumTicks += elapsedTicks;
+                if (logicAccumTicks < Ticks60Hz)
+                {
+                    // Intermediate 120Hz render/input frame: keep movement cancel instant, skip 60Hz game logic!
+                    if (sawHalfFrameRecently < 12)
+                        sawHalfFrameRecently = 12;
+                    CancelTapToMoveIfJoystickActive();
+                    return false;
+                }
+
+                logicAccumTicks -= Ticks60Hz;
+                if (logicAccumTicks > Ticks60Hz - 1L)
+                    logicAccumTicks = Ticks60Hz - 1L;
+
+                // Normalize GameTime.ElapsedGameTime to exact 1/60s so clock, buffs, and SMAPI mods stay 1.000x speed!
+                if (gameTime != null && gameTimeElapsedProp != null && gameTimeElapsedProp.CanWrite)
+                {
+                    gameTimeElapsedProp.SetValue(gameTime, TimeSpan.FromTicks(Ticks60Hz));
+                }
+
+                CapturePreUpdateSnapshot();
+                pendingPostUpdateCapture = true;
+            }
+            else
+            {
+                logicAccumTicks = 0;
+                sawHalfFrameRecently = 0;
+                hasPrevSnapshot = false;
+                hasInterpPair = false;
+                pendingPostUpdateCapture = false;
+            }
+
+            OnGameTick();
+        }
+        catch
+        {
+            // Never disrupt game loop.
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Patched right before GameRunner.Update(GameTime) returns (runs ONLY after a real 60Hz logic tick).
+    /// Releases 1-frame mouse/keyboard press latches and records post-update camera/player positions for 120Hz interpolation.
+    /// </summary>
+    public static void OnAfterGameUpdate()
+    {
+        if (!OperatingSystem.IsIOS())
+            return;
+
+        try
+        {
+            NativeConsumeFrameLatches();
+
+            if (pendingPostUpdateCapture)
+            {
+                pendingPostUpdateCapture = false;
+                CapturePostUpdateSnapshot();
+                drawPhase = 0;
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Patched at the entry of GameRunner.Draw(GameTime).
+    /// In 120 FPS mode (when actual frame rate exceeds ~70 FPS), smoothly interpolates camera &amp; player
+    /// at the 0.5 midpoint on draw phase 0, then draws exact cur on draw phase 1 (8.33ms later).
+    /// </summary>
+    public static void OnBeforeGameDraw()
+    {
+        if (!OperatingSystem.IsIOS())
+            return;
+
+        try
+        {
+            if (appliedTargetFpsMode == 1 && sawHalfFrameRecently > 0 && drawPhase == 0 && hasInterpPair)
+            {
+                int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
+                if (curMode == 3
+                    && activeMenuProp?.GetValue(null) == null
+                    && currentEventProp?.GetValue(null) == null
+                    && currentMinigameProp?.GetValue(null) == null)
+                {
+                    object? loc = currentLocationProp?.GetValue(null);
+                    object? player = playerProp?.GetValue(null);
+                    if (loc != null && player != null
+                        && ReferenceEquals(loc, prevLocationObj)
+                        && ReferenceEquals(loc, curLocationObj))
+                    {
+                        int dvx = curVpX - prevVpX;
+                        int dvy = curVpY - prevVpY;
+                        float dpx = curPlayerX - prevPlayerX;
+                        float dpy = curPlayerY - prevPlayerY;
+                        bool moving = (dvx != 0 || dvy != 0 || MathF.Abs(dpx) > 0.01f || MathF.Abs(dpy) > 0.01f);
+                        bool smooth = Math.Abs(dvx) <= 24 && Math.Abs(dvy) <= 24
+                            && MathF.Abs(dpx) <= 24f && MathF.Abs(dpy) <= 24f;
+                        if (moving && smooth)
+                        {
+                            ApplyInterpolatedTransform(
+                                player,
+                                (prevVpX + curVpX) / 2,
+                                (prevVpY + curVpY) / 2,
+                                (prevPlayerX + curPlayerX) * 0.5f,
+                                (prevPlayerY + curPlayerY) * 0.5f);
+                            savedPlayerObj = player;
+                            isDrawInterpolated = true;
+                        }
+                    }
+                }
+            }
+            drawPhase = 1;
+            if (sawHalfFrameRecently > 0)
+                sawHalfFrameRecently--;
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Patched right before GameRunner.Draw(GameTime) returns.
+    /// Restores exact post-logic camera &amp; player coordinates so Stardew &amp; SMAPI state stays 100% identical to 60 FPS.
+    /// </summary>
+    public static void OnAfterGameDraw()
+    {
+        if (!isDrawInterpolated)
+            return;
+
+        try
+        {
+            if (savedPlayerObj != null)
+            {
+                ApplyInterpolatedTransform(savedPlayerObj, curVpX, curVpY, curPlayerX, curPlayerY);
+            }
+        }
+        catch { }
+        finally
+        {
+            savedPlayerObj = null;
+            isDrawInterpolated = false;
+        }
+    }
+
+    private static void ApplyTargetFpsMode(object gameRunner, int mode)
+    {
+        try
+        {
+            Type grType = gameRunner.GetType();
+            gameTargetElapsedProp ??= grType.GetProperty("TargetElapsedTime", BindingFlags.Public | BindingFlags.Instance);
+            gameFixedTimeStepProp ??= grType.GetProperty("IsFixedTimeStep", BindingFlags.Public | BindingFlags.Instance);
+            if (gameTargetElapsedProp == null)
+                return;
+
+            bool enable120 = (mode == 1);
+            gameFixedTimeStepProp?.SetValue(gameRunner, true);
+            gameTargetElapsedProp.SetValue(gameRunner, TimeSpan.FromTicks(enable120 ? Ticks120Hz : Ticks60Hz));
+
+            object? options = GetGameOptions();
+            if (options != null && optionsVsyncField != null)
+                optionsVsyncField.SetValue(options, !enable120);
+            object? graphics = graphicsField?.GetValue(null);
+            if (graphics != null && gdmVsyncProp != null && gdmVsyncProp.CanWrite)
+                gdmVsyncProp.SetValue(graphics, !enable120);
+
+            appliedTargetFpsMode = enable120 ? 1 : 0;
+            logicAccumTicks = 0;
+            sawHalfFrameRecently = 0;
+            hasPrevSnapshot = false;
+            hasInterpPair = false;
+            Console.WriteLine($"[SVMono.FPS] Applied target FPS mode -> {(enable120 ? "120 FPS (60Hz logic + 120Hz interpolated render)" : "60 FPS standard")}");
+        }
+        catch { }
+    }
+
+    private static void CapturePreUpdateSnapshot()
+    {
+        hasPrevSnapshot = false;
+        if (gameModeProp?.GetValue(null) is not byte gm || gm != 3)
+            return;
+        if (activeMenuProp?.GetValue(null) != null)
+            return;
+        object? loc = currentLocationProp?.GetValue(null);
+        object? player = playerProp?.GetValue(null);
+        object? vp = viewportField?.GetValue(null);
+        if (loc == null || player == null || vp == null || vpXProp == null || vpYProp == null || characterPosProp == null || vec2XField == null || vec2YField == null)
+            return;
+        object? pPos = characterPosProp.GetValue(player);
+        if (pPos == null)
+            return;
+        prevLocationObj = loc;
+        prevVpX = vpXProp.GetValue(vp) is int vx ? vx : 0;
+        prevVpY = vpYProp.GetValue(vp) is int vy ? vy : 0;
+        prevPlayerX = vec2XField.GetValue(pPos) is float fx ? fx : 0f;
+        prevPlayerY = vec2YField.GetValue(pPos) is float fy ? fy : 0f;
+        hasPrevSnapshot = true;
+    }
+
+    private static void CapturePostUpdateSnapshot()
+    {
+        hasInterpPair = false;
+        if (!hasPrevSnapshot)
+            return;
+        object? loc = currentLocationProp?.GetValue(null);
+        object? player = playerProp?.GetValue(null);
+        object? vp = viewportField?.GetValue(null);
+        if (loc == null || player == null || vp == null || vpXProp == null || vpYProp == null || characterPosProp == null || vec2XField == null || vec2YField == null)
+            return;
+        object? pPos = characterPosProp.GetValue(player);
+        if (pPos == null)
+            return;
+        curLocationObj = loc;
+        curVpX = vpXProp.GetValue(vp) is int vx ? vx : 0;
+        curVpY = vpYProp.GetValue(vp) is int vy ? vy : 0;
+        curPlayerX = vec2XField.GetValue(pPos) is float fx ? fx : 0f;
+        curPlayerY = vec2YField.GetValue(pPos) is float fy ? fy : 0f;
+        hasInterpPair = ReferenceEquals(prevLocationObj, curLocationObj);
+    }
+
+    private static void ApplyInterpolatedTransform(object player, int vpX, int vpY, float px, float py)
+    {
+        object? vp = viewportField?.GetValue(null);
+        if (vp != null && vpXProp != null && vpYProp != null)
+        {
+            vpXProp.SetValue(vp, vpX);
+            vpYProp.SetValue(vp, vpY);
+            viewportField?.SetValue(null, vp);
+        }
+        if (characterPosProp != null && characterPosProp.CanWrite && vec2Ctor != null)
+        {
+            object? vec = vec2Ctor.Invoke(new object[] { px, py });
+            if (vec != null)
+                characterPosProp.SetValue(player, vec);
+        }
+    }
+
+    private static void CancelTapToMoveIfJoystickActive()
+    {
+        if (NativeIsMovementActive() == 0 || farmerControllerField == null)
+            return;
+        object? player = playerProp?.GetValue(null);
+        if (player != null && farmerControllerField.GetValue(player) != null)
+        {
+            farmerControllerField.SetValue(player, null);
+        }
+    }
+
     public static void OnGameTick()
     {
         if (!OperatingSystem.IsIOS())
@@ -111,6 +421,8 @@ public static class MobileTouchController
 
         try
         {
+            if (isDrawInterpolated)
+                OnAfterGameDraw();
             if (!reflectionInitialized)
                 InitializeReflection();
             if (game1Type == null)
@@ -208,7 +520,8 @@ public static class MobileTouchController
             if ((frameTickCounter & 7) == 2)
                 CheckTextInputSubscriber();
 
-            // 4. Optional Tap-to-Move (only touches reflection when a tap actually arrived!)
+            // 4. Instant joystick override over stale Tap-to-Move + optional Tap-to-Move
+            CancelTapToMoveIfJoystickActive();
             bool hasTap = NativePopTap(out float tx, out float ty, out int fingers) != 0;
             bool runAutoAttack = (frameTickCounter & 7) == 4 && NativeGetAutoAttack() != 0;
             if (hasTap || runAutoAttack)
@@ -220,11 +533,11 @@ public static class MobileTouchController
                     {
                         int mode = NativeGetControlMode(); // 0=Hybrid, 1=VirtualPad, 2=TapToMove
                         if (mode != 1 && fingers == 1)
-                            TryHandleTapToMove(tx, ty);
+                            TryHandleTapToMove(tx, ty, mode);
                         while (NativePopTap(out tx, out ty, out fingers) != 0)
                         {
                             if (mode != 1 && fingers == 1)
-                                TryHandleTapToMove(tx, ty);
+                                TryHandleTapToMove(tx, ty, mode);
                         }
                     }
 
@@ -273,6 +586,7 @@ public static class MobileTouchController
         {
             gdmIsFullScreenProp = gdmType.GetProperty("IsFullScreen", BindingFlags.Public | BindingFlags.Instance);
             gdmHardwareModeSwitchProp = gdmType.GetProperty("HardwareModeSwitch", BindingFlags.Public | BindingFlags.Instance);
+            gdmVsyncProp = gdmType.GetProperty("SynchronizeWithVerticalRetrace", BindingFlags.Public | BindingFlags.Instance);
             gdmPrefWidthProp = gdmType.GetProperty("PreferredBackBufferWidth", BindingFlags.Public | BindingFlags.Instance);
             gdmPrefHeightProp = gdmType.GetProperty("PreferredBackBufferHeight", BindingFlags.Public | BindingFlags.Instance);
             gdmApplyChangesMethod = gdmType.GetMethod("ApplyChanges", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
@@ -289,10 +603,20 @@ public static class MobileTouchController
                 }
             }
         }
+        Assembly? mgAsm = AppDomain.CurrentDomain.GetAssemblies()
+            .FirstOrDefault(a => string.Equals(a.GetName().Name, "MonoGame.Framework", StringComparison.OrdinalIgnoreCase));
+        Type? gtType = mgAsm?.GetType("Microsoft.Xna.Framework.GameTime");
+        gameTimeElapsedProp = gtType?.GetProperty("ElapsedGameTime", BindingFlags.Public | BindingFlags.Instance);
         activeMenuProp = game1Type.GetProperty("activeClickableMenu", BindingFlags.Public | BindingFlags.Static);
         playerProp = game1Type.GetProperty("player", BindingFlags.Public | BindingFlags.Static);
         currentLocationProp = game1Type.GetProperty("currentLocation", BindingFlags.Public | BindingFlags.Static);
         viewportField = game1Type.GetField("viewport", BindingFlags.Public | BindingFlags.Static);
+        Type? vpRectType = viewportField?.FieldType;
+        if (vpRectType != null)
+        {
+            vpXProp = vpRectType.GetProperty("X", BindingFlags.Public | BindingFlags.Instance);
+            vpYProp = vpRectType.GetProperty("Y", BindingFlags.Public | BindingFlags.Instance);
+        }
         keyboardDispatcherProp = game1Type.GetProperty("keyboardDispatcher", BindingFlags.Public | BindingFlags.Static);
         keyboardDispatcherField = game1Type.GetField("keyboardDispatcher", BindingFlags.Public | BindingFlags.Static);
         isSavingProp = game1Type.GetProperty("IsSaving", BindingFlags.Public | BindingFlags.Static);
@@ -313,6 +637,7 @@ public static class MobileTouchController
             effectiveUiScaleProp = optsType.GetProperty("uiScale", BindingFlags.Public | BindingFlags.Instance);
             windowedBorderlessField = optsType.GetField("windowedBorderlessFullscreen", BindingFlags.Public | BindingFlags.Instance);
             fullscreenField = optsType.GetField("fullscreen", BindingFlags.Public | BindingFlags.Instance);
+            optionsVsyncField = optsType.GetField("vsyncEnabled", BindingFlags.Public | BindingFlags.Instance);
         }
 
         Type? kbType = svAsm.GetType("StardewValley.KeyboardDispatcher");
@@ -336,6 +661,7 @@ public static class MobileTouchController
             {
                 vec2XField = vec2Type.GetField("X", BindingFlags.Public | BindingFlags.Instance);
                 vec2YField = vec2Type.GetField("Y", BindingFlags.Public | BindingFlags.Instance);
+                vec2Ctor = vec2Type.GetConstructor(new[] { typeof(float), typeof(float) });
             }
         }
 
@@ -343,6 +669,7 @@ public static class MobileTouchController
         if (farmerType != null)
         {
             farmerCurrentToolProp = farmerType.GetProperty("CurrentTool", BindingFlags.Public | BindingFlags.Instance);
+            farmerUsingToolProp = farmerType.GetProperty("UsingTool", BindingFlags.Public | BindingFlags.Instance);
             beginUsingToolMethod = farmerType.GetMethod("BeginUsingTool", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
             farmerControllerField = farmerType.GetField("controller", BindingFlags.Public | BindingFlags.Instance);
         }
@@ -616,8 +943,10 @@ public static class MobileTouchController
         }
     }
 
-    private static void TryHandleTapToMove(float screenX, float screenY)
+    private static void TryHandleTapToMove(float screenX, float screenY, int controlMode)
     {
+        if (NativeIsMovementActive() != 0)
+            return;
         int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
         if (curMode != 3)
             return;
@@ -629,6 +958,10 @@ public static class MobileTouchController
         object? viewport = viewportField?.GetValue(null);
         object? options = GetGameOptions();
         if (player == null || location == null || viewport == null || options == null)
+            return;
+
+        // Never override an active tool swing / interaction with Tap-to-Move!
+        if (farmerUsingToolProp?.GetValue(player) is true)
             return;
 
         // Ignore taps inside on-screen HUD menus (bottom Hotbar / top-right Clock / Journal / Energy)
@@ -650,14 +983,30 @@ public static class MobileTouchController
         float zoom = GetFloat(options, zoomLevelProp, zoomLevelField, 1.0f);
         if (zoom <= 0.1f) zoom = 1.0f;
 
-        Type vpType = viewport.GetType();
-        int vpX = Convert.ToInt32(vpType.GetField("X")?.GetValue(viewport) ?? vpType.GetProperty("X")?.GetValue(viewport) ?? 0);
-        int vpY = Convert.ToInt32(vpType.GetField("Y")?.GetValue(viewport) ?? vpType.GetProperty("Y")?.GetValue(viewport) ?? 0);
+        int vpX = vpXProp?.GetValue(viewport) is int vx ? vx : 0;
+        int vpY = vpYProp?.GetValue(viewport) is int vy ? vy : 0;
 
         int worldX = (int)(screenX / zoom) + vpX;
         int worldY = (int)(screenY / zoom) + vpY;
         int tileX = worldX / 64;
         int tileY = worldY / 64;
+
+        // In Hybrid mode (0), NEVER override clicks within the player's 2.2-tile tool/interaction reach
+        // so tapping crops, chests, doors, NPCs, beds, or trees stays a pure left-click!
+        if (characterPosProp != null && vec2XField != null && vec2YField != null)
+        {
+            object? pPos = characterPosProp.GetValue(player);
+            if (pPos != null)
+            {
+                float pTileX = (vec2XField.GetValue(pPos) is float fx ? fx : 0f) / 64f + 0.5f;
+                float pTileY = (vec2YField.GetValue(pPos) is float fy ? fy : 0f) / 64f + 0.5f;
+                float dx = tileX - pTileX;
+                float dy = tileY - pTileY;
+                float minDist = (controlMode == 0) ? 2.2f : 1.1f;
+                if (dx * dx + dy * dy <= minDist * minDist)
+                    return;
+            }
+        }
 
         // Assign PathFindController on player.controller if tile is within reasonable range and not already adjacent.
         if (pathFindCtor == null || pointType == null)
