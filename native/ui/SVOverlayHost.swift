@@ -522,7 +522,7 @@ final class SVOverlayHost {
             self.overlayContainer?.isHidden = true
             sv_sdl_reset_touches()
             let modal = SVLandscapeHostingController(rootView: content)
-            modal.modalPresentationStyle = .pageSheet
+            modal.modalPresentationStyle = .fullScreen
             modal.onDismiss = { [weak self] in
                 self?.presentedEditorSheet = nil
                 self?.overlayContainer?.isHidden = SVOverlayState.shared.isModManagerPresented

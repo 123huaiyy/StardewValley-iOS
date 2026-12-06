@@ -305,7 +305,8 @@ private struct SVStardewJoystickView: View {
                         isActive = false
                     }
                     sv_input_set_joystick(0, 0)
-                }
+                },
+            including: isInteractive ? .all : .none
         )
         .onDisappear {
             if isInteractive {
@@ -422,7 +423,8 @@ private struct SVStardewDPadView: View {
                 .onEnded { _ in
                     guard isInteractive else { return }
                     applyDirections(u: false, d: false, l: false, r: false)
-                }
+                },
+            including: isInteractive ? .all : .none
         )
         .onDisappear {
             if isInteractive {
@@ -469,7 +471,8 @@ private struct SVStardewButtonView: View {
                             isPressed = false
                             item.action.trigger(pressed: false)
                         }
-                    }
+                    },
+                including: isInteractive ? .all : .none
             )
             .onDisappear {
                 if isInteractive && isPressed {
@@ -613,12 +616,19 @@ private struct SVStardewButtonView: View {
 
 // ---- Live On-Screen Visual Custom Layout Editor ----------------------------
 
+private enum SVEditorDropdown {
+    case none
+    case theme
+    case preset
+}
+
 private struct SVLayoutEditorOverlayView: View {
     @ObservedObject var state: SVOverlayState
     @ObservedObject var layoutStore: SVTouchLayoutStore
     let canvasSize: CGSize
 
     @State private var selectedId: String? = nil
+    @State private var activeDropdown: SVEditorDropdown = .none
 
     private var selectedControl: SVVirtualControlItem? {
         guard let id = selectedId else { return nil }
@@ -627,10 +637,11 @@ private struct SVLayoutEditorOverlayView: View {
 
     var body: some View {
         ZStack {
-            // Subtle dim backdrop (tap empty area to deselect)
+            // Subtle dim backdrop (tap empty area to deselect / close dropdown)
             Color.black.opacity(0.24)
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    activeDropdown = .none
                     selectedId = nil
                 }
 
@@ -657,7 +668,7 @@ private struct SVLayoutEditorOverlayView: View {
                 .allowsHitTesting(false)
             }
 
-            // Draggable, selectable, deletable virtual controls
+            // Draggable, selectable, deletable virtual controls (fixed named canvas coordinate space!)
             ForEach(layoutStore.controls) { item in
                 SVEditableControlNode(
                     item: item,
@@ -669,6 +680,7 @@ private struct SVLayoutEditorOverlayView: View {
                     snapToGrid: layoutStore.snapToGrid,
                     layoutStore: layoutStore,
                     onSelect: {
+                        activeDropdown = .none
                         selectedId = item.id
                     },
                     onDelete: {
@@ -678,103 +690,116 @@ private struct SVLayoutEditorOverlayView: View {
                 )
             }
 
-            // Top Stardew wood floating editor bar + auto-flipping inspector bar
+            // Top Stardew wood floating editor bar + pure SwiftUI dropdown panels + auto-flipping inspector bar
             VStack(spacing: 8) {
                 editorTopBar
                     .padding(.top, 10)
                     .padding(.horizontal, 14)
 
-                if let sel = selectedControl, sel.normY > 0.64 {
+                if activeDropdown == .theme {
+                    themeDropdownCard
+                        .padding(.horizontal, 14)
+                } else if activeDropdown == .preset {
+                    presetDropdownCard
+                        .padding(.horizontal, 14)
+                } else if let sel = selectedControl, sel.normY > 0.62 {
                     inspectorBar(for: sel)
                         .padding(.horizontal, 14)
                 }
 
                 Spacer()
 
-                if let sel = selectedControl, sel.normY <= 0.64 {
-                    inspectorBar(for: sel)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 12)
-                } else if selectedControl == nil {
-                    Text("拖拽任意按键排版 · 点选按键调大小 / 改键 / 删除 · 点「+ 添加」自由新增")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(Color(red: 1.0, green: 0.95, blue: 0.84))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(
-                            Capsule()
-                                .fill(Color(red: 0.22, green: 0.13, blue: 0.06).opacity(0.88))
-                                .overlay(Capsule().stroke(Color(red: 0.92, green: 0.74, blue: 0.36).opacity(0.65), lineWidth: 1))
-                        )
-                        .padding(.bottom, 12)
+                if activeDropdown == .none {
+                    if let sel = selectedControl, sel.normY <= 0.62 {
+                        inspectorBar(for: sel)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 10)
+                    } else if selectedControl == nil {
+                        Text("按住拖拽任意按键排版 · 点选按键调大小/改键/删除 · 点左上角「+ 添加」自由新增")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(Color(red: 1.0, green: 0.95, blue: 0.84))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill(Color(red: 0.22, green: 0.13, blue: 0.06).opacity(0.88))
+                                    .overlay(Capsule().stroke(Color(red: 0.92, green: 0.74, blue: 0.36).opacity(0.65), lineWidth: 1))
+                            )
+                            .padding(.bottom, 10)
+                            .allowsHitTesting(false)
+                    }
                 }
             }
         }
         .frame(width: canvasSize.width, height: canvasSize.height)
+        .coordinateSpace(name: "svEditorCanvas")
     }
 
     private var editorTopBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Button {
+                activeDropdown = .none
                 SVOverlayHost.shared.presentEditorSheet(
                     SVAddControlSheet(layoutStore: layoutStore) { added in
                         selectedId = added.id
                     }
                 )
             } label: {
-                Label("添加按键", systemImage: "plus.circle.fill")
-                    .font(.system(size: 12.5, weight: .bold))
+                Label("添加", systemImage: "plus.circle.fill")
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(Color(red: 0.18, green: 0.10, blue: 0.03))
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(Capsule().fill(Color(red: 0.96, green: 0.78, blue: 0.34)))
             }
 
-            Menu {
-                ForEach(SVHudTheme.allCases) { t in
-                    Button {
-                        layoutStore.theme = t
-                    } label: {
-                        Label(t.displayName, systemImage: layoutStore.theme == t ? "checkmark" : "paintpalette")
-                    }
+            // Pure SwiftUI inline dropdown (never uses UIContextMenu / Menu inside overlay UIHostingController!)
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    activeDropdown = (activeDropdown == .theme) ? .none : .theme
                 }
             } label: {
-                Label(layoutStore.theme.displayName, systemImage: "paintpalette.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        Capsule()
-                            .fill(Color(red: 0.30, green: 0.18, blue: 0.09).opacity(0.9))
-                            .overlay(Capsule().stroke(Color(red: 0.88, green: 0.69, blue: 0.34).opacity(0.6), lineWidth: 1))
-                    )
-            }
-
-            Menu {
-                ForEach(SVLayoutPreset.allCases) { p in
-                    Button {
-                        layoutStore.applyPreset(p)
-                        selectedId = nil
-                        state.showToast("已切换预设：\(p.displayName)", duration: 1.8)
-                    } label: {
-                        Text(p.displayName)
-                    }
+                HStack(spacing: 4) {
+                    Image(systemName: "paintpalette.fill")
+                    Text(layoutStore.theme.displayName)
+                    Image(systemName: activeDropdown == .theme ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
                 }
-            } label: {
-                Label("预设", systemImage: "square.grid.2x2")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        Capsule()
-                            .fill(Color(red: 0.30, green: 0.18, blue: 0.09).opacity(0.9))
-                            .overlay(Capsule().stroke(Color(red: 0.88, green: 0.69, blue: 0.34).opacity(0.6), lineWidth: 1))
-                    )
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(activeDropdown == .theme ? Color(red: 0.20, green: 0.12, blue: 0.04) : Color(red: 1.0, green: 0.94, blue: 0.80))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(activeDropdown == .theme ? Color(red: 0.94, green: 0.78, blue: 0.42) : Color(red: 0.30, green: 0.18, blue: 0.09).opacity(0.9))
+                        .overlay(Capsule().stroke(Color(red: 0.88, green: 0.69, blue: 0.34).opacity(0.6), lineWidth: 1))
+                )
             }
 
             Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    activeDropdown = (activeDropdown == .preset) ? .none : .preset
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.grid.2x2")
+                    Text("预设")
+                    Image(systemName: activeDropdown == .preset ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(activeDropdown == .preset ? Color(red: 0.20, green: 0.12, blue: 0.04) : Color(red: 1.0, green: 0.94, blue: 0.80))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(activeDropdown == .preset ? Color(red: 0.94, green: 0.78, blue: 0.42) : Color(red: 0.30, green: 0.18, blue: 0.09).opacity(0.9))
+                        .overlay(Capsule().stroke(Color(red: 0.88, green: 0.69, blue: 0.34).opacity(0.6), lineWidth: 1))
+                )
+            }
+
+            Button {
+                activeDropdown = .none
                 layoutStore.snapToGrid.toggle()
             } label: {
                 Label("网格", systemImage: "grid")
@@ -792,6 +817,7 @@ private struct SVLayoutEditorOverlayView: View {
             Spacer(minLength: 4)
 
             Button {
+                activeDropdown = .none
                 layoutStore.persist()
                 state.isEditingLayout = false
                 sv_sdl_reset_touches()
@@ -809,7 +835,7 @@ private struct SVLayoutEditorOverlayView: View {
         .padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(red: 0.18, green: 0.11, blue: 0.05).opacity(0.92))
+                .fill(Color(red: 0.18, green: 0.11, blue: 0.05).opacity(0.94))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .stroke(Color(red: 0.90, green: 0.72, blue: 0.34).opacity(0.75), lineWidth: 1.2)
@@ -818,13 +844,107 @@ private struct SVLayoutEditorOverlayView: View {
         )
     }
 
+    private var themeDropdownCard: some View {
+        HStack(spacing: 8) {
+            ForEach(SVHudTheme.allCases) { t in
+                let isCurrent = layoutStore.theme == t
+                Button {
+                    layoutStore.theme = t
+                    activeDropdown = .none
+                    state.showToast("已切换风格：\(t.displayName)", duration: 1.5)
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(LinearGradient(colors: [t.fillTop, t.fillBottom], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .frame(width: 18, height: 18)
+                            .overlay(Circle().stroke(t.outerBorder, lineWidth: 1.5))
+                        Text(t.displayName)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(isCurrent ? Color(red: 0.18, green: 0.10, blue: 0.03) : Color(red: 1.0, green: 0.95, blue: 0.84))
+                        if isCurrent {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .heavy))
+                                .foregroundColor(Color(red: 0.18, green: 0.10, blue: 0.03))
+                        }
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(isCurrent ? Color(red: 0.95, green: 0.78, blue: 0.38) : Color(red: 0.28, green: 0.17, blue: 0.08).opacity(0.92))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color(red: 0.88, green: 0.69, blue: 0.34).opacity(0.65), lineWidth: 1))
+                    )
+                }
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(red: 0.16, green: 0.10, blue: 0.05).opacity(0.95))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color(red: 0.92, green: 0.74, blue: 0.36).opacity(0.8), lineWidth: 1.2))
+                .shadow(color: .black.opacity(0.45), radius: 6, x: 0, y: 2)
+        )
+    }
+
+    private var presetDropdownCard: some View {
+        HStack(spacing: 8) {
+            ForEach(SVLayoutPreset.allCases) { p in
+                Button {
+                    layoutStore.applyPreset(p)
+                    selectedId = nil
+                    activeDropdown = .none
+                    state.showToast("已切换预设：\(p.displayName)", duration: 1.8)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(p.displayName)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(Color(red: 1.0, green: 0.95, blue: 0.84))
+                            .lineLimit(1)
+                        Text(p.subtitle)
+                            .font(.system(size: 9.5))
+                            .foregroundColor(Color(red: 0.92, green: 0.80, blue: 0.56).opacity(0.85))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .frame(maxWidth: 155, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(red: 0.28, green: 0.17, blue: 0.08).opacity(0.92))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color(red: 0.88, green: 0.69, blue: 0.34).opacity(0.65), lineWidth: 1))
+                    )
+                }
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(red: 0.16, green: 0.10, blue: 0.05).opacity(0.95))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color(red: 0.92, green: 0.74, blue: 0.36).opacity(0.8), lineWidth: 1.2))
+                .shadow(color: .black.opacity(0.45), radius: 6, x: 0, y: 2)
+        )
+    }
+
+    private func adjustControl(_ id: String, sizeDelta: Double = 0, opacityDelta: Double = 0) {
+        guard var cur = layoutStore.controls.first(where: { $0.id == id }) else { return }
+        if sizeDelta != 0 {
+            cur.sizeScale = min(1.60, max(0.65, ((cur.sizeScale + sizeDelta) * 20).rounded() / 20))
+        }
+        if opacityDelta != 0 {
+            cur.opacityScale = min(1.0, max(0.35, ((cur.opacityScale + opacityDelta) * 20).rounded() / 20))
+        }
+        layoutStore.updateControl(cur, persistNow: true)
+    }
+
     private func inspectorBar(for item: SVVirtualControlItem) -> some View {
+        let currentItem = layoutStore.controls.first(where: { $0.id == item.id }) ?? item
         let sizeBinding = Binding<Double>(
             get: { layoutStore.controls.first(where: { $0.id == item.id })?.sizeScale ?? item.sizeScale },
             set: { newVal in
                 guard var cur = layoutStore.controls.first(where: { $0.id == item.id }) else { return }
                 cur.sizeScale = newVal
-                layoutStore.updateControl(cur)
+                layoutStore.updateControl(cur, persistNow: false)
             }
         )
         let opacityBinding = Binding<Double>(
@@ -832,45 +952,27 @@ private struct SVLayoutEditorOverlayView: View {
             set: { newVal in
                 guard var cur = layoutStore.controls.first(where: { $0.id == item.id }) else { return }
                 cur.opacityScale = newVal
-                layoutStore.updateControl(cur)
+                layoutStore.updateControl(cur, persistNow: false)
             }
         )
 
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.sublabel.isEmpty ? item.label : "\(item.label) · \(item.sublabel)")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
-                        .lineLimit(1)
-                    Text(item.action.shortDescription)
-                        .font(.system(size: 10))
-                        .foregroundColor(Color(red: 0.92, green: 0.78, blue: 0.46))
-                        .lineLimit(1)
-                }
-                .frame(minWidth: 68, alignment: .leading)
+        // Zero ScrollView wrapping so Slider drag gestures are NEVER stolen!
+        return VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Text(currentItem.sublabel.isEmpty ? currentItem.label : "\(currentItem.label) · \(currentItem.sublabel)")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
+                    .lineLimit(1)
 
-                HStack(spacing: 4) {
-                    Text("大小")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
-                    Slider(value: sizeBinding, in: 0.65...1.60, step: 0.05)
-                        .tint(Color(red: 0.94, green: 0.76, blue: 0.34))
-                        .frame(width: 82)
-                    Text("\(Int(sizeBinding.wrappedValue * 100))%")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(Color(red: 0.96, green: 0.86, blue: 0.62))
-                        .frame(width: 34)
-                }
+                Text(currentItem.action.shortDescription)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(Color(red: 0.96, green: 0.82, blue: 0.46))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color(red: 0.30, green: 0.19, blue: 0.08)))
+                    .lineLimit(1)
 
-                HStack(spacing: 4) {
-                    Text("透明")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
-                    Slider(value: opacityBinding, in: 0.35...1.0, step: 0.05)
-                        .tint(Color(red: 0.52, green: 0.82, blue: 0.56))
-                        .frame(width: 72)
-                }
+                Spacer(minLength: 4)
 
                 Button {
                     if let latest = layoutStore.controls.first(where: { $0.id == item.id }) {
@@ -881,11 +983,11 @@ private struct SVLayoutEditorOverlayView: View {
                         )
                     }
                 } label: {
-                    Label("改键", systemImage: "slider.horizontal.3")
+                    Label("改键/外观", systemImage: "slider.horizontal.3")
                         .font(.system(size: 11.5, weight: .bold))
                         .foregroundColor(Color(red: 1.0, green: 0.95, blue: 0.84))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
                         .background(Capsule().fill(Color(red: 0.36, green: 0.24, blue: 0.12)))
                 }
 
@@ -896,18 +998,62 @@ private struct SVLayoutEditorOverlayView: View {
                     Label("删除", systemImage: "trash.fill")
                         .font(.system(size: 11.5, weight: .bold))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
                         .background(Capsule().fill(Color.red.opacity(0.84)))
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+
+            HStack(spacing: 12) {
+                HStack(spacing: 4) {
+                    Text("大小")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
+                    Button { adjustControl(item.id, sizeDelta: -0.10) } label: {
+                        Image(systemName: "minus.circle.fill").foregroundColor(Color(red: 0.94, green: 0.76, blue: 0.34))
+                    }
+                    Slider(value: sizeBinding, in: 0.65...1.60, step: 0.05) { editing in
+                        if !editing { layoutStore.persist() }
+                    }
+                    .tint(Color(red: 0.94, green: 0.76, blue: 0.34))
+                    .frame(maxWidth: 110)
+                    Button { adjustControl(item.id, sizeDelta: 0.10) } label: {
+                        Image(systemName: "plus.circle.fill").foregroundColor(Color(red: 0.94, green: 0.76, blue: 0.34))
+                    }
+                    Text("\(Int(currentItem.sizeScale * 100))%")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(Color(red: 0.96, green: 0.86, blue: 0.62))
+                        .frame(width: 36)
+                }
+
+                HStack(spacing: 4) {
+                    Text("透明")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Color(red: 1.0, green: 0.94, blue: 0.80))
+                    Button { adjustControl(item.id, opacityDelta: -0.10) } label: {
+                        Image(systemName: "minus.circle.fill").foregroundColor(Color(red: 0.52, green: 0.82, blue: 0.56))
+                    }
+                    Slider(value: opacityBinding, in: 0.35...1.0, step: 0.05) { editing in
+                        if !editing { layoutStore.persist() }
+                    }
+                    .tint(Color(red: 0.52, green: 0.82, blue: 0.56))
+                    .frame(maxWidth: 96)
+                    Button { adjustControl(item.id, opacityDelta: 0.10) } label: {
+                        Image(systemName: "plus.circle.fill").foregroundColor(Color(red: 0.52, green: 0.82, blue: 0.56))
+                    }
+                    Text("\(Int(currentItem.opacityScale * 100))%")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(Color(red: 0.74, green: 0.94, blue: 0.76))
+                        .frame(width: 36)
+                }
+            }
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 580)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(red: 0.18, green: 0.11, blue: 0.05).opacity(0.94))
+                .fill(Color(red: 0.18, green: 0.11, blue: 0.05).opacity(0.95))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .stroke(Color(red: 0.95, green: 0.78, blue: 0.38).opacity(0.85), lineWidth: 1.2)
@@ -929,70 +1075,134 @@ private struct SVEditableControlNode: View {
     let onSelect: () -> Void
     let onDelete: () -> Void
 
-    @State private var dragDelta: CGSize = .zero
+    // Track drag in FIXED named "svEditorCanvas" coordinates and attach gesture BEFORE .position()!
+    @State private var activeCanvasPos: CGPoint? = nil
+    @State private var grabOffset: CGSize? = nil
+    @State private var hasMoved: Bool = false
+
+    private func clampedCanvasPoint(_ raw: CGPoint) -> CGPoint {
+        CGPoint(
+            x: min(canvasSize.width * 0.96, max(canvasSize.width * 0.04, raw.x)),
+            y: min(canvasSize.height * 0.93, max(canvasSize.height * 0.08, raw.y))
+        )
+    }
 
     var body: some View {
         let effScale = globalScale * CGFloat(item.sizeScale)
-        let baseX = CGFloat(item.normX) * canvasSize.width
-        let baseY = CGFloat(item.normY) * canvasSize.height
-        let clampedX = min(canvasSize.width * 0.96, max(canvasSize.width * 0.04, baseX + dragDelta.width))
-        let clampedY = min(canvasSize.height * 0.93, max(canvasSize.height * 0.08, baseY + dragDelta.height))
+        let savedPos = CGPoint(
+            x: CGFloat(item.normX) * canvasSize.width,
+            y: CGFloat(item.normY) * canvasSize.height
+        )
+        let displayPos = activeCanvasPos ?? savedPos
+        let isDragging = activeCanvasPos != nil
+        let cornerRadius: CGFloat = (item.kind == .faceButton || item.kind == .joystick) ? 999 : 12
+        let pctX = Int((displayPos.x / max(1, canvasSize.width) * 100).rounded())
+        let pctY = Int((displayPos.y / max(1, canvasSize.height) * 100).rounded())
 
-        ZStack(alignment: .topTrailing) {
-            Group {
-                switch item.kind {
-                case .joystick:
-                    SVStardewJoystickView(diameter: item.kind.baseSize.width * effScale, theme: theme, isInteractive: false)
-                case .dpad:
-                    SVStardewDPadView(size: item.kind.baseSize.width * effScale, theme: theme, isInteractive: false)
-                case .faceButton, .shoulderButton, .miniButton:
-                    SVStardewButtonView(item: item, theme: theme, scale: effScale, isInteractive: false, layoutStore: layoutStore)
-                }
-            }
-            .opacity(max(0.25, min(1.0, globalOpacity * item.opacityScale)))
+        controlPreview(effScale: effScale)
+            .opacity(max(0.28, min(1.0, globalOpacity * item.opacityScale)))
             .allowsHitTesting(false)
-            .padding(5)
-            .overlay(
-                RoundedRectangle(cornerRadius: item.kind == .faceButton || item.kind == .joystick ? 999 : 12)
-                    .stroke(
-                        isSelected ? Color(red: 1.0, green: 0.84, blue: 0.34) : Color.white.opacity(0.35),
-                        style: StrokeStyle(lineWidth: isSelected ? 2.2 : 1.0, dash: [5, 3])
+            .padding(6)
+            .background(
+                // Solid non-zero alpha hit target so touches on the control interior ALWAYS register!
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        isDragging
+                            ? Color(red: 1.0, green: 0.84, blue: 0.34).opacity(0.22)
+                            : (isSelected ? Color(red: 1.0, green: 0.84, blue: 0.34).opacity(0.10) : Color.white.opacity(0.01))
                     )
             )
-
-            if isSelected {
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(
+                        isSelected || isDragging ? Color(red: 1.0, green: 0.84, blue: 0.34) : Color.white.opacity(0.42),
+                        style: StrokeStyle(lineWidth: isDragging ? 2.8 : (isSelected ? 2.2 : 1.1), dash: isDragging ? [] : [5, 3])
+                    )
+                    .allowsHitTesting(false)
+            )
+            .scaleEffect(isDragging ? 1.05 : 1.0)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("svEditorCanvas"))
+                    .onChanged { val in
+                        if grabOffset == nil {
+                            if !isSelected { onSelect() }
+                            grabOffset = CGSize(
+                                width: savedPos.x - val.startLocation.x,
+                                height: savedPos.y - val.startLocation.y
+                            )
+                        }
+                        let dist = hypot(val.location.x - val.startLocation.x, val.location.y - val.startLocation.y)
+                        if dist >= 3 {
+                            hasMoved = true
+                        }
+                        if hasMoved {
+                            let off = grabOffset ?? .zero
+                            let target = CGPoint(x: val.location.x + off.width, y: val.location.y + off.height)
+                            activeCanvasPos = clampedCanvasPoint(target)
+                        }
+                    }
+                    .onEnded { val in
+                        if hasMoved {
+                            let off = grabOffset ?? .zero
+                            let finalPt = clampedCanvasPoint(
+                                CGPoint(x: val.location.x + off.width, y: val.location.y + off.height)
+                            )
+                            var nx = Double(finalPt.x / max(1, canvasSize.width))
+                            var ny = Double(finalPt.y / max(1, canvasSize.height))
+                            nx = min(0.96, max(0.04, nx))
+                            ny = min(0.93, max(0.08, ny))
+                            if snapToGrid {
+                                nx = (nx / 0.02).rounded() * 0.02
+                                ny = (ny / 0.02).rounded() * 0.02
+                            }
+                            var updated = item
+                            updated.normX = nx
+                            updated.normY = ny
+                            layoutStore.updateControl(updated, persistNow: true)
+                        }
+                        activeCanvasPos = nil
+                        grabOffset = nil
+                        hasMoved = false
+                    }
+            )
+            .overlay(alignment: .top) {
+                Text("X \(pctX)% · Y \(pctY)%")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(red: 0.18, green: 0.10, blue: 0.03))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color(red: 0.98, green: 0.82, blue: 0.36)))
+                    .fixedSize()
+                    .offset(y: -22)
+                    .opacity(isDragging ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .topTrailing) {
                 Button(action: onDelete) {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 19, weight: .bold))
                         .foregroundColor(.red)
                         .background(Circle().fill(Color.white).frame(width: 15, height: 15))
                 }
-                .offset(x: 6, y: -6)
+                .offset(x: 7, y: -7)
+                .opacity(isSelected && !isDragging ? 1 : 0)
+                .allowsHitTesting(isSelected && !isDragging)
             }
+            .position(displayPos)
+            .zIndex(isDragging ? 20 : (isSelected ? 10 : 1))
+    }
+
+    @ViewBuilder
+    private func controlPreview(effScale: CGFloat) -> some View {
+        switch item.kind {
+        case .joystick:
+            SVStardewJoystickView(diameter: item.kind.baseSize.width * effScale, theme: theme, isInteractive: false)
+        case .dpad:
+            SVStardewDPadView(size: item.kind.baseSize.width * effScale, theme: theme, isInteractive: false)
+        case .faceButton, .shoulderButton, .miniButton:
+            SVStardewButtonView(item: item, theme: theme, scale: effScale, isInteractive: false, layoutStore: layoutStore)
         }
-        .position(x: clampedX, y: clampedY)
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { val in
-                    onSelect()
-                    dragDelta = val.translation
-                }
-                .onEnded { val in
-                    var nx = Double((baseX + val.translation.width) / max(1, canvasSize.width))
-                    var ny = Double((baseY + val.translation.height) / max(1, canvasSize.height))
-                    nx = min(0.96, max(0.04, nx))
-                    ny = min(0.93, max(0.08, ny))
-                    if snapToGrid {
-                        nx = (nx / 0.02).rounded() * 0.02
-                        ny = (ny / 0.02).rounded() * 0.02
-                    }
-                    var updated = item
-                    updated.normX = nx
-                    updated.normY = ny
-                    dragDelta = .zero
-                    layoutStore.updateControl(updated)
-                }
-        )
     }
 }
 

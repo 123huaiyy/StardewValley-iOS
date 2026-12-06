@@ -640,10 +640,12 @@ final class SVTouchLayoutStore: ObservableObject {
         return placed
     }
 
-    func updateControl(_ updated: SVVirtualControlItem) {
+    func updateControl(_ updated: SVVirtualControlItem, persistNow: Bool = true) {
         guard let idx = controls.firstIndex(where: { $0.id == updated.id }) else { return }
         controls[idx] = updated
-        persist()
+        if persistNow {
+            persist()
+        }
     }
 
     func deleteControl(id: String) {

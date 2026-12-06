@@ -788,32 +788,32 @@ struct SVModManagerView: View {
                     }
                 }
 
-                Picker("按键星露谷风格", selection: $layoutStore.theme) {
-                    ForEach(SVHudTheme.allCases) { t in
-                        Text(t.displayName).tag(t)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("按键星露谷风格").font(.caption).foregroundColor(.secondary)
+                    Picker("按键星露谷风格", selection: $layoutStore.theme) {
+                        ForEach(SVHudTheme.allCases) { t in
+                            Text(t.displayName).tag(t)
+                        }
                     }
+                    .pickerStyle(.segmented)
                 }
 
-                Menu {
+                DisclosureGroup("一键切换手柄预设（4 套方案）") {
                     ForEach(SVLayoutPreset.allCases) { preset in
                         Button {
                             layoutStore.applyPreset(preset)
                             state.showToast("已应用预设：\(preset.displayName)", duration: 2.0)
                         } label: {
-                            Text("\(preset.displayName) — \(preset.subtitle)")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.displayName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Text(preset.subtitle)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.vertical, 2)
                         }
-                    }
-                } label: {
-                    HStack {
-                        Text("一键切换手柄预设")
-                            .foregroundColor(.primary)
-                        Spacer()
-                        Text("4 套方案")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
                     }
                 }
 
