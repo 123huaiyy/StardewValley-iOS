@@ -14,6 +14,7 @@ using Mono.Cecil.Cil;
 using SVMono.GameFixes;
 using TypeAttributes = Mono.Cecil.TypeAttributes;
 using MethodAttributes = Mono.Cecil.MethodAttributes;
+using FieldAttributes = Mono.Cecil.FieldAttributes;
 using ParameterAttributes = Mono.Cecil.ParameterAttributes;
 
 int failed = 0;
