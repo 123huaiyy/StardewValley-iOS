@@ -1695,6 +1695,7 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
 #define GL_DESKTOP_CLAMP                  0x2900
 #define GL_DESKTOP_CLAMP_TO_BORDER        0x812D
 #define GL_DESKTOP_TEXTURE_BORDER_COLOR   0x1004
+#define GL_DESKTOP_TEXTURE_SWIZZLE_RGBA   0x8E46
 #define GL_DESKTOP_BGRA                   0x80E1
 #define GL_DESKTOP_ALPHA8                 0x803C
 #define GL_DESKTOP_LUMINANCE8             0x8040
@@ -1702,6 +1703,10 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
 #define GL_DESKTOP_SRGB_ALPHA             0x8C42
 #define GL_DESKTOP_RGBA16                 0x805B
 #define GL_DESKTOP_RG16                   0x822C
+#define GL_DESKTOP_RG16UI                 0x823A
+#define GL_DESKTOP_RG8I                   0x8237
+#define GL_DESKTOP_RGBA8I                 0x8D8E
+#define GL_DESKTOP_RGB10_A2UI             0x906F
 #define GL_DESKTOP_UNSIGNED_INT_10_10_10_2 0x8036
 #define GL_DESKTOP_DEPTH_STENCIL          0x84F9
 #define GL_DESKTOP_DEPTH_COMPONENT        0x1902
@@ -1716,6 +1721,17 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
 #define GL_DESKTOP_BACK                   0x0405
 #define GL_DESKTOP_FRONT                  0x0404
 #define GL_DESKTOP_FRONT_AND_BACK         0x0408
+#define GL_DESKTOP_DEPTH_CLAMP            0x864F
+#define GL_DESKTOP_FRAMEBUFFER_SRGB       0x8DB9
+#define GL_DESKTOP_MULTISAMPLE            0x809D
+#define GL_DESKTOP_ALPHA_TEST             0x0BC0
+#define GL_DESKTOP_LINE_SMOOTH            0x0B20
+#define GL_DESKTOP_PROGRAM_POINT_SIZE     0x8642
+#define GL_DESKTOP_CLIP_DISTANCE0         0x3000
+#define GL_DESKTOP_CLIP_DISTANCE7         0x3007
+#define GL_DESKTOP_COLOR_DEFAULT          0x1800
+#define GL_DESKTOP_DEPTH_DEFAULT          0x1801
+#define GL_DESKTOP_STENCIL_DEFAULT        0x1802
 
 #ifndef GL_COMPRESSED_RGB8_ETC2
 #define GL_COMPRESSED_RGB8_ETC2           0x9274
@@ -2332,9 +2348,65 @@ static void sv_glGetIntegerv(GLenum pname, GLint *params) {
     }
 }
 
-static void sv_glClearDepth(double depth) {
-    glClearDepthf((GLfloat)depth);
+static _Atomic uint32_t g_gl_err_logged = 0;
+static _Thread_local char g_last_gl_op[128] = "";
+
+static inline void sv_trace_gl_op(const char *op, uint32_t a, uint32_t b, uint32_t c) {
+    snprintf(g_last_gl_op, sizeof(g_last_gl_op), "%s(0x%X,0x%X,0x%X)", op, a, b, c);
 }
+
+static GLenum sv_glGetError(void) {
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        uint32_t n = atomic_fetch_add(&g_gl_err_logged, 1) + 1;
+        if (n <= 24) {
+            char msg[240];
+            snprintf(msg, sizeof(msg), "gl_shim: glGetError() -> 0x%X (#%u, last_shimmed=%s)",
+                     (unsigned)err, n, g_last_gl_op[0] ? g_last_gl_op : "none");
+            sv_bridge_log_line(msg);
+        }
+    }
+    return err;
+}
+
+static int sv_is_desktop_only_enable_cap(GLenum cap) {
+    if (cap == GL_DESKTOP_DEPTH_CLAMP ||
+        cap == GL_DESKTOP_FRAMEBUFFER_SRGB ||
+        cap == GL_DESKTOP_MULTISAMPLE ||
+        cap == GL_TEXTURE_2D ||
+        cap == GL_DESKTOP_ALPHA_TEST ||
+        cap == GL_DESKTOP_LINE_SMOOTH ||
+        cap == GL_DESKTOP_PROGRAM_POINT_SIZE)
+        return 1;
+    if (cap >= GL_DESKTOP_CLIP_DISTANCE0 && cap <= GL_DESKTOP_CLIP_DISTANCE7)
+        return 1;
+    return 0;
+}
+
+static GLint sv_glEnable(GLenum cap) {
+    if (sv_is_desktop_only_enable_cap(cap))
+        return 0;
+    sv_trace_gl_op("glEnable", (uint32_t)cap, 0, 0);
+    glEnable(cap);
+    return 0;
+}
+
+static GLint sv_glDisable(GLenum cap) {
+    if (sv_is_desktop_only_enable_cap(cap))
+        return 0;
+    sv_trace_gl_op("glDisable", (uint32_t)cap, 0, 0);
+    glDisable(cap);
+    return 0;
+}
+
+// NOTE: Do NOT export "glClearDepth" in g_gl_shims!
+// MonoGame's GL.ClearDepthDelegate has C# signature `(Single depth)` (float in ARM64 s0) and calls
+// LoadFunction("glClearDepth") before falling back to LoadFunction("glClearDepthf"). If a
+// `glClearDepth(double)` wrapper is exported, ARM64 reads d0 (0x000000003F800000 ≈ 0.0) instead of
+// s0 (1.0f), clearing Depth24 buffers to 0.0 and causing every depth-tested outdoor draw (e.g.
+// DynamicShader Perspective Depth Buffer) to fail depth test and render solid black!
+// Returning NULL for "glClearDepth" matches real OpenGL ES 3.0 and binds GL.ClearDepth directly to
+// native glClearDepthf(GLfloat).
 
 static void sv_glDepthRange(double nearVal, double farVal) {
     glDepthRangef((GLfloat)nearVal, (GLfloat)farVal);
@@ -2353,6 +2425,7 @@ static GLenum remap_fbo_buffer(GLenum buf) {
 
 static void sv_glDrawBuffer(GLenum mode) {
     GLenum mapped = remap_fbo_buffer(mode);
+    sv_trace_gl_op("glDrawBuffer", (uint32_t)mode, (uint32_t)mapped, 0);
     glDrawBuffers(1, &mapped);
 }
 
@@ -2362,11 +2435,39 @@ static void sv_glDrawBuffers(GLsizei n, const GLenum *bufs) {
     GLsizei count = n > 16 ? 16 : n;
     for (GLsizei i = 0; i < count; i++)
         tmp[i] = remap_fbo_buffer(bufs[i]);
+    sv_trace_gl_op("glDrawBuffers", (uint32_t)count, (uint32_t)tmp[0], 0);
     glDrawBuffers(count, tmp);
 }
 
 static void sv_glReadBuffer(GLenum mode) {
-    glReadBuffer(remap_fbo_buffer(mode));
+    GLenum mapped = remap_fbo_buffer(mode);
+    sv_trace_gl_op("glReadBuffer", (uint32_t)mode, (uint32_t)mapped, 0);
+    glReadBuffer(mapped);
+}
+
+static void sv_glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+                                 GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+                                 GLbitfield mask, GLenum filter) {
+    // OpenGL ES 3.0 requires GL_NEAREST whenever GL_DEPTH_BUFFER_BIT or GL_STENCIL_BUFFER_BIT is blitted.
+    if ((mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) != 0)
+        filter = GL_NEAREST;
+    sv_trace_gl_op("glBlitFramebuffer", (uint32_t)mask, (uint32_t)filter, 0);
+    glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+}
+
+static void sv_glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, const GLenum *attachments) {
+    if (numAttachments <= 0 || !attachments) return;
+    GLenum tmp[16];
+    GLsizei count = numAttachments > 16 ? 16 : numAttachments;
+    for (GLsizei i = 0; i < count; i++) {
+        GLenum a = attachments[i];
+        if (a == GL_DESKTOP_COLOR_DEFAULT) a = GL_COLOR_ATTACHMENT0;
+        else if (a == GL_DESKTOP_DEPTH_DEFAULT) a = GL_DEPTH_ATTACHMENT;
+        else if (a == GL_DESKTOP_STENCIL_DEFAULT) a = GL_STENCIL_ATTACHMENT;
+        tmp[i] = a;
+    }
+    sv_trace_gl_op("glInvalidateFramebuffer", (uint32_t)target, (uint32_t)tmp[0], (uint32_t)count);
+    glInvalidateFramebuffer(target, count, tmp);
 }
 
 static void sv_glTexParameteri(GLenum target, GLenum pname, GLint param) {
@@ -2375,6 +2476,7 @@ static void sv_glTexParameteri(GLenum target, GLenum pname, GLint param) {
     if ((pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) &&
         (param == GL_DESKTOP_CLAMP || param == GL_DESKTOP_CLAMP_TO_BORDER))
         param = GL_CLAMP_TO_EDGE;
+    sv_trace_gl_op("glTexParameteri", (uint32_t)target, (uint32_t)pname, (uint32_t)param);
     glTexParameteri(target, pname, param);
 }
 
@@ -2384,24 +2486,35 @@ static void sv_glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
     if ((pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) &&
         ((GLint)param == GL_DESKTOP_CLAMP || (GLint)param == GL_DESKTOP_CLAMP_TO_BORDER))
         param = (GLfloat)GL_CLAMP_TO_EDGE;
+    sv_trace_gl_op("glTexParameterf", (uint32_t)target, (uint32_t)pname, (uint32_t)(GLint)param);
     glTexParameterf(target, pname, param);
 }
 
 static void sv_glTexParameterfv(GLenum target, GLenum pname, const GLfloat *params) {
     if (pname == GL_DESKTOP_TEXTURE_LOD_BIAS || pname == GL_DESKTOP_TEXTURE_BORDER_COLOR)
         return;
+    sv_trace_gl_op("glTexParameterfv", (uint32_t)target, (uint32_t)pname, 0);
     glTexParameterfv(target, pname, params);
 }
 
 static void sv_glTexParameteriv(GLenum target, GLenum pname, const GLint *params) {
     if (pname == GL_DESKTOP_TEXTURE_LOD_BIAS || pname == GL_DESKTOP_TEXTURE_BORDER_COLOR)
         return;
+    if (pname == GL_DESKTOP_TEXTURE_SWIZZLE_RGBA && params) {
+        sv_trace_gl_op("glTexParameteriv_swizzle", (uint32_t)target, (uint32_t)params[0], (uint32_t)params[3]);
+        glTexParameteri(target, GL_TEXTURE_SWIZZLE_R, params[0]);
+        glTexParameteri(target, GL_TEXTURE_SWIZZLE_G, params[1]);
+        glTexParameteri(target, GL_TEXTURE_SWIZZLE_B, params[2]);
+        glTexParameteri(target, GL_TEXTURE_SWIZZLE_A, params[3]);
+        return;
+    }
     if (params && (pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) &&
         (*params == GL_DESKTOP_CLAMP || *params == GL_DESKTOP_CLAMP_TO_BORDER)) {
         GLint mapped = GL_CLAMP_TO_EDGE;
         glTexParameteriv(target, pname, &mapped);
         return;
     }
+    sv_trace_gl_op("glTexParameteriv", (uint32_t)target, (uint32_t)pname, params ? (uint32_t)*params : 0);
     glTexParameteriv(target, pname, params);
 }
 
@@ -2525,8 +2638,11 @@ static int sv_readback_texture_rgba8(GLuint texId, GLint level, int lw, int lh, 
     GLint prev_sampler0 = 0, prev_rb = 0, prev_pack = 4;
     GLint prev_vp[4] = {0};
     GLboolean prev_colormask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
-    GLuint prev_draw = g_bound_draw_fbo;
-    GLuint prev_read = g_bound_read_fbo;
+    GLint prev_draw_i = 0, prev_read_i = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_i);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_i);
+    GLuint prev_draw = (GLuint)prev_draw_i;
+    GLuint prev_read = (GLuint)prev_read_i;
 
     glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
@@ -2728,27 +2844,32 @@ static void ensure_float_rt_caps_probed(void) {
     if (!g_readback_fbo)
         glGenFramebuffers(1, &g_readback_fbo);
 
-    GLint prev_tex = 0;
+    GLint prev_tex = 0, prev_draw_i = 0, prev_read_i = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
-    GLuint prev_draw = g_bound_draw_fbo;
-    GLuint prev_read = g_bound_read_fbo;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_i);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_i);
 
     glBindFramebuffer(GL_FRAMEBUFFER, g_readback_fbo);
     g_rgba32f_rt_ok = has_float_linear && probe_single_fbo_format(GL_RGBA32F, GL_RGBA, GL_FLOAT);
     g_rg32f_rt_ok = has_float_linear && probe_single_fbo_format(GL_RG32F, GL_RG, GL_FLOAT);
     g_r32f_rt_ok = has_float_linear && probe_single_fbo_format(GL_R32F, GL_RED, GL_FLOAT);
+    int rgba16f_ok = probe_single_fbo_format(GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT);
+    int rg16f_ok = probe_single_fbo_format(GL_RG16F, GL_RG, GL_HALF_FLOAT);
+    int r16f_ok = probe_single_fbo_format(GL_R16F, GL_RED, GL_HALF_FLOAT);
+    int r8_ok = probe_single_fbo_format(GL_R8, GL_RED, GL_UNSIGNED_BYTE);
 
     glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw_i);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read_i);
     g_fbo_shadow_valid = 0;
     if (g_active_tex_unit >= 0 && g_active_tex_unit < 32)
         g_bound_tex_2d_valid[g_active_tex_unit] = 0;
 
-    char msg[192];
+    char msg[240];
     snprintf(msg, sizeof(msg),
-             "gl_shim: GLES 3.0 float RT probe: float_linear=%d RGBA32F=%d RG32F=%d R32F=%d (auto-fallback->16F when 0)",
-             has_float_linear, g_rgba32f_rt_ok, g_rg32f_rt_ok, g_r32f_rt_ok);
+             "gl_shim: GLES 3.0 RT probe: float_lin=%d 32F(RGBA=%d,RG=%d,R=%d) 16F(RGBA=%d,RG=%d,R=%d) R8=%d",
+             has_float_linear, g_rgba32f_rt_ok, g_rg32f_rt_ok, g_r32f_rt_ok,
+             rgba16f_ok, rg16f_ok, r16f_ok, r8_ok);
     sv_bridge_log_line(msg);
 }
 
@@ -2828,11 +2949,31 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         internalformat = GL_LUMINANCE;
     else if (internalformat == GL_DESKTOP_DEPTH_STENCIL)
         internalformat = GL_DEPTH24_STENCIL8;
-    else if (internalformat == GL_DESKTOP_SRGB || internalformat == GL_DESKTOP_SRGB_ALPHA)
+    else if (internalformat == GL_DESKTOP_DEPTH_COMPONENT) {
+        if (type == GL_UNSIGNED_SHORT) internalformat = GL_DEPTH_COMPONENT16;
+        else if (type == GL_FLOAT) internalformat = GL_DEPTH_COMPONENT32F;
+        else internalformat = GL_DEPTH_COMPONENT24;
+    } else if (internalformat == GL_RED) {
+        if (type == GL_HALF_FLOAT) internalformat = GL_R16F;
+        else if (type == GL_FLOAT) internalformat = GL_R32F;
+        else internalformat = GL_R8;
+    } else if (internalformat == GL_RG) {
+        if (type == GL_HALF_FLOAT) internalformat = GL_RG16F;
+        else if (type == GL_FLOAT) internalformat = GL_RG32F;
+        else internalformat = GL_RG8;
+    } else if (internalformat == GL_DESKTOP_SRGB || internalformat == GL_DESKTOP_SRGB_ALPHA)
         internalformat = (format == GL_RGB) ? GL_SRGB8 : GL_SRGB8_ALPHA8;
+    else if (internalformat == GL_DESKTOP_RGB10_A2UI && format == GL_RGBA)
+        internalformat = GL_RGB10_A2;
+    else if (internalformat == GL_DESKTOP_RG8I && format == GL_RG)
+        internalformat = GL_RG8_SNORM;
+    else if (internalformat == GL_DESKTOP_RGBA8I && format == GL_RGBA)
+        internalformat = GL_RGBA8_SNORM;
 
-    // Auto-adapt desktop 16-bit normalized formats (GL_RGBA16 / GL_RG16) to native GLES 3.0 HalfFloat.
-    if (internalformat == GL_DESKTOP_RGBA16 || internalformat == GL_DESKTOP_RG16) {
+    // Auto-adapt desktop 16-bit normalized formats (GL_RGBA16 / GL_RG16 / MonoGame Rg32 GL_RG16UI)
+    // to native GLES 3.0 HalfFloat.
+    if (internalformat == GL_DESKTOP_RGBA16 || internalformat == GL_DESKTOP_RG16 ||
+        (internalformat == GL_DESKTOP_RG16UI && format == GL_RG)) {
         int comps = (internalformat == GL_DESKTOP_RGBA16) ? 4 : 2;
         internalformat = (comps == 4) ? GL_RGBA16F : GL_RG16F;
         if (type == GL_UNSIGNED_SHORT) {
@@ -3027,6 +3168,7 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         }
     }
 
+    sv_trace_gl_op("glTexImage2D", (uint32_t)internalformat, (uint32_t)format, (uint32_t)type);
     glTexImage2D(target, level, internalformat, width, height, 0, format, type, upload_ptr);
     if (swizzled)
         free(swizzled);
@@ -3386,9 +3528,11 @@ static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum t
     if (!g_readback_fbo)
         glGenFramebuffers(1, &g_readback_fbo);
 
-    GLuint prev_draw = g_bound_draw_fbo;
-    GLuint prev_read = g_bound_read_fbo;
-    GLint prev_pack = 4;
+    GLint prev_draw_i = 0, prev_read_i = 0, prev_pack = 4;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_i);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_i);
+    GLuint prev_draw = (GLuint)prev_draw_i;
+    GLuint prev_read = (GLuint)prev_read_i;
     glGetIntegerv(GL_PACK_ALIGNMENT, &prev_pack);
 
     glBindFramebuffer(GL_FRAMEBUFFER, g_readback_fbo);
@@ -3862,7 +4006,10 @@ static const GlShimEntry g_gl_shims[] = {
     { "glBindTexture", (void *)sv_glBindTexture },
     { "glBindVertexArray", (void *)sv_glBindVertexArray },
     { "glBindVertexArrayOES", (void *)sv_glBindVertexArray },
-    { "glClearDepth", (void *)sv_glClearDepth },
+    { "glBlitFramebuffer", (void *)sv_glBlitFramebuffer },
+    { "glBlitFramebufferEXT", (void *)sv_glBlitFramebuffer },
+    { "glBlitFramebufferNV", (void *)sv_glBlitFramebuffer },
+    // Intentionally omit "glClearDepth" so MonoGame's ClearDepthDelegate(float) binds native glClearDepthf(float).
     { "glClearDepthf", (void *)glClearDepthf },
     { "glCompileShader", (void *)sv_glCompileShader },
     { "glCompressedTexImage2D", (void *)sv_glCompressedTexImage2D },
@@ -3879,8 +4026,11 @@ static const GlShimEntry g_gl_shims[] = {
     { "glDepthRange", (void *)sv_glDepthRange },
     { "glDepthRangef", (void *)glDepthRangef },
     { "glDetachShader", (void *)sv_glDetachShader },
+    { "glDisable", (void *)sv_glDisable },
+    { "glDiscardFramebufferEXT", (void *)sv_glInvalidateFramebuffer },
     { "glDrawBuffer", (void *)sv_glDrawBuffer },
     { "glDrawBuffers", (void *)sv_glDrawBuffers },
+    { "glEnable", (void *)sv_glEnable },
     { "glFramebufferTexture2D", (void *)sv_glFramebufferTexture2D },
     { "glFramebufferTexture2DEXT", (void *)sv_glFramebufferTexture2D },
     { "glFramebufferTexture2DOES", (void *)sv_glFramebufferTexture2D },
@@ -3888,10 +4038,12 @@ static const GlShimEntry g_gl_shims[] = {
     { "glGenerateMipmapEXT", (void *)sv_glGenerateMipmap },
     { "glGenerateMipmapOES", (void *)sv_glGenerateMipmap },
     { "glGetCompressedTexImage", (void *)sv_glGetCompressedTexImage },
+    { "glGetError", (void *)sv_glGetError },
     { "glGetIntegerv", (void *)sv_glGetIntegerv },
     { "glGetString", (void *)sv_glGetString },
     { "glGetTexImage", (void *)sv_glGetTexImage },
     { "glGetTexLevelParameteriv", (void *)sv_glGetTexLevelParameteriv },
+    { "glInvalidateFramebuffer", (void *)sv_glInvalidateFramebuffer },
     { "glLinkProgram", (void *)sv_glLinkProgram },
     { "glObjectLabel", (void *)sv_glObjectLabel },
     { "glPolygonMode", (void *)sv_glPolygonMode },
@@ -3917,6 +4069,10 @@ static const GlShimEntry g_gl_shims[] = {
 
 void *sv_gl_get_proc_address(const char *proc_name) {
     if (!proc_name)
+        return NULL;
+    // Never resolve desktop glClearDepth(double): MonoGame's ClearDepthDelegate passes float (s0)
+    // and falls back to glClearDepthf(GLfloat) whenever glClearDepth returns NULL.
+    if (strcmp(proc_name, "glClearDepth") == 0)
         return NULL;
     for (size_t i = 0; i < sizeof(g_gl_shims) / sizeof(g_gl_shims[0]); i++) {
         if (strcmp(proc_name, g_gl_shims[i].name) == 0)
