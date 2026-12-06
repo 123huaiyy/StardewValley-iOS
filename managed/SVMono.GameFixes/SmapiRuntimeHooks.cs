@@ -531,6 +531,7 @@ public static class SmapiRuntimeHooks
 
             ModControlStore.BeginSessionReport("1.6.15");
             ModControlStore.MigrateEngineVersionIfNeeded(ModCompatRewriter.EngineVersion);
+            CompatGraphicsShims.SyncShaderRepairSetting();
             CrashSentinelRecord? crashed = ModCrashSentinel.CheckAndQuarantinePreviousCrash();
             if (crashed != null)
             {
@@ -807,6 +808,8 @@ public static class SmapiRuntimeHooks
         entry.Path = directoryPath ?? "";
         entry.Status = "loading";
         ModCrashSentinel.Enter(id, ActiveModName, "加载与初始化");
+        if (!string.IsNullOrWhiteSpace(directoryPath))
+            CompatGraphicsShims.ScanModShaderAssets(id, directoryPath);
 
         long now = Environment.TickCount64;
         if (LoadedModCount <= 5 || LoadedModCount == TotalModCount || now - lastStatusTickMs >= 90)

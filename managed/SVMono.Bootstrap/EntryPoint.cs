@@ -132,14 +132,32 @@ public static class EntryPoint
             if (AssemblyIndex.TryGetValue(name, out string? path) && File.Exists(path))
                 return Assembly.LoadFrom(path);
 
-            // Fallback: check requesting assembly's folder (e.g. a mod's own dependency DLL).
+            // Fallback: check requesting assembly's folder + common mod subdirs (lib/libs/bin/assets)
+            // and sibling mod folders under Documents/mods, always routing through AutoCompat!
             string? reqLoc = args.RequestingAssembly != null ? CompatAssemblyBridge.GetLocation(args.RequestingAssembly) : null;
             string? reqDir = !string.IsNullOrWhiteSpace(reqLoc) ? Path.GetDirectoryName(reqLoc) : null;
             if (!string.IsNullOrWhiteSpace(reqDir))
             {
-                string sibling = CompatFileIo.NormalizeReadPath(Path.Combine(reqDir!, name + ".dll"));
-                if (File.Exists(sibling))
-                    return CompatAssemblyBridge.LoadFrom(sibling);
+                string[] probeDirs = new[]
+                {
+                    reqDir!,
+                    Path.Combine(reqDir!, "lib"),
+                    Path.Combine(reqDir!, "libs"),
+                    Path.Combine(reqDir!, "bin"),
+                    Path.Combine(reqDir!, "assets"),
+                };
+                foreach (string pd in probeDirs)
+                {
+                    string candidate = CompatFileIo.NormalizeReadPath(Path.Combine(pd, name + ".dll"));
+                    if (File.Exists(candidate))
+                        return CompatAssemblyBridge.LoadFrom(candidate);
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(SmapiRuntimeHooks.ActiveModDir))
+            {
+                string activeCand = CompatFileIo.NormalizeReadPath(Path.Combine(SmapiRuntimeHooks.ActiveModDir!, name + ".dll"));
+                if (File.Exists(activeCand))
+                    return CompatAssemblyBridge.LoadFrom(activeCand);
             }
         }
         catch (Exception ex)

@@ -1061,136 +1061,631 @@ int sv_etc2_cache_decode_header(const uint8_t hdr[32], int expected_orig_w, int 
     return 1;
 }
 
-// ---- Desktop GLSL -> OpenGL ES GLSL sanitizer -------------------------------
+// ---- IEEE-754 binary32 <-> binary16 (FP16) conversion helpers ---------------
 
-// Promote `precision mediump float;` -> `highp float` on Apple Silicon GPUs where mediump is
-// true IEEE FP16 (10-bit mantissa, 1/2048 step near 1.0). MonoGame's built-in SpriteEffect.ogl.mgfxo
-// ships with hardcoded `precision mediump float;` in its fragment shader, which quantizes UVs on
-// >512px textures (e.g. causing a 31px dark-blue bar on TitleMenu's 703/704 sky column and sub-texel
-// blur on 704x2256 Cursors, 1024x1024 Chinese font atlases, and 2048px+ HD portraits).
-static char *sv_promote_mediump_float(const char *src, int is_fragment_shader) {
-    static const char kNeedle[] = "precision mediump float;";
-    const char *hit = strstr(src, kNeedle);
-    if (!hit)
-        return strdup(src);
-    const char *rep = is_fragment_shader
-        ? "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif"
-        : "precision highp float;";
-    size_t needle_len = sizeof(kNeedle) - 1;
-    size_t rep_len = strlen(rep);
-    size_t count = 0;
-    const char *scan = src;
-    while ((scan = strstr(scan, kNeedle)) != NULL) {
-        count++;
-        scan += needle_len;
+uint16_t sv_f32_to_f16(float value) {
+    uint32_t bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((bits >> 23) & 0xFFu) - 127;
+    uint32_t mant = bits & 0x007FFFFFu;
+
+    if (exp == 128) { // Inf or NaN
+        if (mant != 0)
+            return (uint16_t)(sign | 0x7E00u | (mant >> 13));
+        return (uint16_t)(sign | 0x7C00u);
     }
-    size_t src_len = strlen(src);
-    size_t out_len = (rep_len >= needle_len)
-        ? (src_len + count * (rep_len - needle_len) + 1)
-        : (src_len - count * (needle_len - rep_len) + 1);
-    char *out = (char *)malloc(out_len);
-    if (!out)
-        return strdup(src);
-    char *dst = out;
-    const char *cur = src;
-    while ((hit = strstr(cur, kNeedle)) != NULL) {
-        size_t chunk = (size_t)(hit - cur);
-        memcpy(dst, cur, chunk);
-        dst += chunk;
-        memcpy(dst, rep, rep_len);
-        dst += rep_len;
-        cur = hit + needle_len;
+    if (exp > 15) { // Overflow -> Inf
+        return (uint16_t)(sign | 0x7C00u);
     }
-    strcpy(dst, cur);
-    return out;
+    if (exp < -14) { // Subnormal or underflow to zero
+        if (exp < -24)
+            return (uint16_t)sign;
+        mant |= 0x00800000u;
+        uint32_t shift = (uint32_t)(-14 - exp);
+        uint32_t half_mant = mant >> (shift + 13);
+        uint32_t rem = mant & ((1u << (shift + 13)) - 1u);
+        uint32_t halfway = 1u << (shift + 12);
+        if (rem > halfway || (rem == halfway && (half_mant & 1u)))
+            half_mant++;
+        return (uint16_t)(sign | half_mant);
+    }
+    uint32_t half_exp = (uint32_t)(exp + 15) << 10;
+    uint32_t half_mant = mant >> 13;
+    uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half_mant & 1u))) {
+        half_mant++;
+        if (half_mant == 0x400u) {
+            half_mant = 0;
+            half_exp += 0x400u;
+            if (half_exp >= 0x7C00u)
+                return (uint16_t)(sign | 0x7C00u);
+        }
+    }
+    return (uint16_t)(sign | half_exp | half_mant);
+}
+
+float sv_f16_to_f32(uint16_t bits) {
+    uint32_t sign = ((uint32_t)bits & 0x8000u) << 16;
+    uint32_t exp = (bits >> 10) & 0x1Fu;
+    uint32_t mant = bits & 0x03FFu;
+    uint32_t out = 0;
+
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x03FFu;
+            out = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
+// ---- Universal Desktop GLSL / ES 1.00 -> OpenGL ES 3.00 Translator ----------
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    int oom;
+} SvStrBuf;
+
+static void sv_sb_init(SvStrBuf *sb, size_t initial_cap) {
+    sb->len = 0;
+    sb->cap = initial_cap < 256 ? 256 : initial_cap;
+    sb->data = (char *)malloc(sb->cap);
+    sb->oom = (sb->data == NULL);
+    if (sb->data) sb->data[0] = '\0';
+}
+
+static void sv_sb_append_n(SvStrBuf *sb, const char *s, size_t n) {
+    if (sb->oom || !s || n == 0) return;
+    if (sb->len + n + 1 > sb->cap) {
+        size_t new_cap = sb->cap * 2;
+        while (new_cap < sb->len + n + 1)
+            new_cap *= 2;
+        char *nb = (char *)realloc(sb->data, new_cap);
+        if (!nb) {
+            sb->oom = 1;
+            return;
+        }
+        sb->data = nb;
+        sb->cap = new_cap;
+    }
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void sv_sb_append(SvStrBuf *sb, const char *s) {
+    if (s) sv_sb_append_n(sb, s, strlen(s));
+}
+
+static void sv_sb_putc(SvStrBuf *sb, char c) {
+    sv_sb_append_n(sb, &c, 1);
+}
+
+static inline int sv_is_ident_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static inline int sv_is_ident_char(char c) {
+    return sv_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static int sv_tok_eq(const char *tok, size_t len, const char *lit) {
+    size_t llen = strlen(lit);
+    return len == llen && memcmp(tok, lit, len) == 0;
+}
+
+static int sv_is_es3_reserved_word(const char *tok, size_t len) {
+    static const char *const kReserved[] = {
+        "sample", "filter", "patch", "common", "partition",
+        "active", "resource", "superp", "input", "output",
+    };
+    for (size_t i = 0; i < sizeof(kReserved) / sizeof(kReserved[0]); i++) {
+        if (sv_tok_eq(tok, len, kReserved[i]))
+            return 1;
+    }
+    return 0;
+}
+
+static int sv_is_glsl_type_name(const char *tok, size_t len) {
+    static const char *const kTypes[] = {
+        "float", "int", "uint", "bool", "void",
+        "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4",
+        "uvec2", "uvec3", "uvec4", "bvec2", "bvec3", "bvec4",
+        "mat2", "mat3", "mat4", "mat2x2", "mat2x3", "mat2x4",
+        "mat3x2", "mat3x3", "mat3x4", "mat4x2", "mat4x3", "mat4x4",
+        "sampler2D", "samplerCube", "sampler3D", "sampler2DArray",
+        "sampler2DShadow", "samplerCubeShadow", "sampler1D",
+        "isampler2D", "usampler2D", "isampler3D", "usampler3D",
+    };
+    for (size_t i = 0; i < sizeof(kTypes) / sizeof(kTypes[0]); i++) {
+        if (sv_tok_eq(tok, len, kTypes[i]))
+            return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int has_frag_color;
+    unsigned int frag_data_mask;
+    int has_dyn_frag_data;
+    int has_uniform_texture;
+    int has_local_texture;
+    char uniform_names[64][48];
+    int uniform_count;
+} SvGlslScanInfo;
+
+static int sv_is_declared_uniform(const SvGlslScanInfo *info, const char *tok, size_t len) {
+    for (int i = 0; i < info->uniform_count; i++) {
+        if (sv_tok_eq(tok, len, info->uniform_names[i]))
+            return 1;
+    }
+    return 0;
+}
+
+static void sv_scan_glsl(const char *src, SvGlslScanInfo *info) {
+    memset(info, 0, sizeof(*info));
+    const char *p = src;
+    int in_block_comment = 0;
+    int in_uniform_decl = 0;
+    int saw_type_in_decl = 0;
+    char prev_tok[48] = {0};
+    char prev_nonspace_ch = 0;
+
+    while (*p) {
+        if (in_block_comment) {
+            if (p[0] == '*' && p[1] == '/') {
+                in_block_comment = 0;
+                p += 2;
+            } else {
+                p++;
+            }
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '/') {
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            in_block_comment = 1;
+            p += 2;
+            continue;
+        }
+        if (sv_is_ident_start(*p)) {
+            const char *start = p;
+            while (sv_is_ident_char(*p)) p++;
+            size_t tlen = (size_t)(p - start);
+
+            if (sv_tok_eq(start, tlen, "gl_FragColor")) {
+                info->has_frag_color = 1;
+            } else if (sv_tok_eq(start, tlen, "gl_FragData")) {
+                const char *q = p;
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '[') {
+                    q++;
+                    while (*q == ' ' || *q == '\t') q++;
+                    if (*q >= '0' && *q <= '7') {
+                        int idx = *q - '0';
+                        q++;
+                        while (*q == ' ' || *q == '\t') q++;
+                        if (*q == ']')
+                            info->frag_data_mask |= (1u << idx);
+                        else
+                            info->has_dyn_frag_data = 1;
+                    } else {
+                        info->has_dyn_frag_data = 1;
+                    }
+                } else {
+                    info->has_dyn_frag_data = 1;
+                }
+            }
+
+            if (sv_tok_eq(start, tlen, "uniform")) {
+                in_uniform_decl = 1;
+                saw_type_in_decl = 0;
+            } else if (in_uniform_decl) {
+                if (sv_tok_eq(start, tlen, "highp") || sv_tok_eq(start, tlen, "mediump") || sv_tok_eq(start, tlen, "lowp")) {
+                    // precision qualifier before type
+                } else if (!saw_type_in_decl) {
+                    saw_type_in_decl = 1;
+                } else {
+                    if (info->uniform_count < 64 && tlen < sizeof(info->uniform_names[0])) {
+                        memcpy(info->uniform_names[info->uniform_count], start, tlen);
+                        info->uniform_names[info->uniform_count][tlen] = '\0';
+                        info->uniform_count++;
+                    }
+                    if (sv_tok_eq(start, tlen, "texture"))
+                        info->has_uniform_texture = 1;
+                    in_uniform_decl = 0;
+                }
+            } else if (sv_tok_eq(start, tlen, "texture") && prev_nonspace_ch != '.') {
+                const char *q = p;
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q != '(' && sv_is_glsl_type_name(prev_tok, strlen(prev_tok)))
+                    info->has_local_texture = 1;
+            }
+
+            size_t copy_len = tlen < sizeof(prev_tok) - 1 ? tlen : sizeof(prev_tok) - 1;
+            memcpy(prev_tok, start, copy_len);
+            prev_tok[copy_len] = '\0';
+            prev_nonspace_ch = start[tlen - 1];
+            continue;
+        }
+        if (*p == ';' || *p == '{' || *p == '}') {
+            in_uniform_decl = 0;
+            saw_type_in_decl = 0;
+            prev_tok[0] = '\0';
+        }
+        if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+            prev_nonspace_ch = *p;
+        p++;
+    }
+}
+
+static int sv_should_strip_extension_line(const char *line, size_t len) {
+    // Strip desktop-only or ES1-only extensions that are rejected or core in GLSL ES 3.00.
+    static const char *const kStrip[] = {
+        "GL_ARB_", "GL_NV_", "GL_ATI_", "GL_AMD_",
+        "GL_OES_standard_derivatives",
+        "GL_EXT_shader_texture_lod",
+        "GL_EXT_draw_buffers",
+        "GL_EXT_frag_depth",
+        "GL_OES_texture_3D",
+        "GL_EXT_gpu_shader4",
+    };
+    for (size_t i = 0; i < sizeof(kStrip) / sizeof(kStrip[0]); i++) {
+        size_t slen = strlen(kStrip[i]);
+        if (len >= slen) {
+            for (size_t j = 0; j + slen <= len; j++) {
+                if (memcmp(line + j, kStrip[i], slen) == 0)
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int sv_is_fragcoord_layout_redecl(const char *line, size_t len) {
+    int has_layout = 0, has_fragcoord = 0, has_semi = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (line[i] == ';') has_semi = 1;
+        if (i + 6 <= len && memcmp(line + i, "layout", 6) == 0) has_layout = 1;
+        if (i + 12 <= len && memcmp(line + i, "gl_FragCoord", 12) == 0) has_fragcoord = 1;
+    }
+    return has_layout && has_fragcoord && has_semi;
+}
+
+// Promote `precision lowp/mediump float/int;` -> `highp` on Apple Silicon GPUs where mediump is
+// true IEEE FP16 (10-bit mantissa) and mediump int is 16-bit (max 32767).
+static void sv_emit_sanitized_tokens(SvStrBuf *sb, const char *seg, size_t seg_len,
+                                     int is_fragment_shader, int target_es3,
+                                     const SvGlslScanInfo *info, int *io_in_block_comment,
+                                     int *io_in_io_decl, int skip_first_ident) {
+    const char *p = seg;
+    const char *end = seg + seg_len;
+    char prev_nonspace = 0;
+    int skipped_first = !skip_first_ident;
+
+    while (p < end) {
+        if (*io_in_block_comment) {
+            if (p + 1 < end && p[0] == '*' && p[1] == '/') {
+                sv_sb_append_n(sb, "*/", 2);
+                *io_in_block_comment = 0;
+                p += 2;
+            } else {
+                sv_sb_putc(sb, *p++);
+            }
+            continue;
+        }
+        if (p + 1 < end && p[0] == '/' && p[1] == '/') {
+            sv_sb_append_n(sb, p, (size_t)(end - p));
+            break;
+        }
+        if (p + 1 < end && p[0] == '/' && p[1] == '*') {
+            sv_sb_append_n(sb, "/*", 2);
+            *io_in_block_comment = 1;
+            p += 2;
+            continue;
+        }
+
+        if (sv_is_ident_start(*p)) {
+            const char *tstart = p;
+            while (p < end && sv_is_ident_char(*p)) p++;
+            size_t tlen = (size_t)(p - tstart);
+
+            if (!skipped_first) {
+                skipped_first = 1;
+                sv_sb_append_n(sb, tstart, tlen);
+                prev_nonspace = tstart[tlen - 1];
+                continue;
+            }
+
+            // Rewrite `precision lowp/mediump float/int` -> `precision highp float/int`
+            if (sv_tok_eq(tstart, tlen, "precision")) {
+                sv_sb_append_n(sb, tstart, tlen);
+                const char *q = p;
+                while (q < end && (*q == ' ' || *q == '\t')) q++;
+                const char *qstart = q;
+                while (q < end && sv_is_ident_char(*q)) q++;
+                size_t qlen = (size_t)(q - qstart);
+                if (sv_tok_eq(qstart, qlen, "mediump") || sv_tok_eq(qstart, qlen, "lowp")) {
+                    sv_sb_append(sb, " highp");
+                    p = q;
+                    prev_nonspace = 'p';
+                    continue;
+                }
+                prev_nonspace = 'n';
+                continue;
+            }
+
+            if (target_es3 && prev_nonspace != '.') {
+                if (sv_tok_eq(tstart, tlen, "noperspective")) {
+                    while (p < end && (*p == ' ' || *p == '\t')) p++;
+                    continue;
+                }
+                if (sv_tok_eq(tstart, tlen, "attribute") && !is_fragment_shader) {
+                    sv_sb_append(sb, "in");
+                    *io_in_io_decl = 1;
+                    prev_nonspace = 'n';
+                    continue;
+                }
+                if (sv_tok_eq(tstart, tlen, "varying")) {
+                    sv_sb_append(sb, is_fragment_shader ? "in" : "out");
+                    *io_in_io_decl = 1;
+                    prev_nonspace = is_fragment_shader ? 'n' : 't';
+                    continue;
+                }
+                if (sv_tok_eq(tstart, tlen, "in") || sv_tok_eq(tstart, tlen, "out")) {
+                    *io_in_io_decl = 1;
+                    sv_sb_append_n(sb, tstart, tlen);
+                    prev_nonspace = tstart[tlen - 1];
+                    continue;
+                }
+                if (*io_in_io_decl && (sv_tok_eq(tstart, tlen, "lowp") || sv_tok_eq(tstart, tlen, "mediump"))) {
+                    while (p < end && (*p == ' ' || *p == '\t')) p++;
+                    continue;
+                }
+                if (is_fragment_shader && sv_tok_eq(tstart, tlen, "gl_FragColor")) {
+                    sv_sb_append(sb, "sv_FragColor");
+                    prev_nonspace = 'r';
+                    continue;
+                }
+                if (is_fragment_shader && sv_tok_eq(tstart, tlen, "gl_FragData")) {
+                    if (!info->has_dyn_frag_data) {
+                        const char *q = p;
+                        while (q < end && (*q == ' ' || *q == '\t')) q++;
+                        if (q < end && *q == '[') {
+                            q++;
+                            while (q < end && (*q == ' ' || *q == '\t')) q++;
+                            if (q < end && *q >= '0' && *q <= '7') {
+                                char digit = *q++;
+                                while (q < end && (*q == ' ' || *q == '\t')) q++;
+                                if (q < end && *q == ']') {
+                                    sv_sb_append(sb, "sv_FragData_");
+                                    sv_sb_putc(sb, digit);
+                                    p = q + 1;
+                                    prev_nonspace = digit;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    sv_sb_append(sb, "sv_FragData");
+                    prev_nonspace = 'a';
+                    continue;
+                }
+                if (info->has_local_texture && !info->has_uniform_texture && sv_tok_eq(tstart, tlen, "texture")) {
+                    const char *q = p;
+                    while (q < end && (*q == ' ' || *q == '\t')) q++;
+                    if (q >= end || *q != '(') {
+                        sv_sb_append(sb, "sv_id_texture");
+                        prev_nonspace = 'e';
+                        continue;
+                    }
+                }
+                if (sv_is_es3_reserved_word(tstart, tlen) && !sv_is_declared_uniform(info, tstart, tlen)) {
+                    sv_sb_append(sb, "sv_id_");
+                    sv_sb_append_n(sb, tstart, tlen);
+                    prev_nonspace = tstart[tlen - 1];
+                    continue;
+                }
+            }
+
+            sv_sb_append_n(sb, tstart, tlen);
+            prev_nonspace = tstart[tlen - 1];
+            continue;
+        }
+
+        if (*p == ';' || *p == '{' || *p == '}' || *p == ')')
+            *io_in_io_decl = 0;
+        if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+            prev_nonspace = *p;
+        sv_sb_putc(sb, *p++);
+    }
+}
+
+char *sv_sanitize_glsl_for_gles100(const char *src, int is_fragment_shader) {
+    if (!src)
+        return strdup("");
+
+    const char *p = src;
+    if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
+        p += 3;
+
+    SvGlslScanInfo info;
+    sv_scan_glsl(p, &info);
+
+    SvStrBuf sb;
+    sv_sb_init(&sb, strlen(p) + 512);
+    if (sb.oom) return NULL;
+
+    sv_sb_append(&sb, "#version 100\n");
+    if (is_fragment_shader) {
+        sv_sb_append(&sb,
+            "#ifdef GL_OES_standard_derivatives\n#extension GL_OES_standard_derivatives : enable\n#endif\n"
+            "#ifdef GL_EXT_shader_texture_lod\n#extension GL_EXT_shader_texture_lod : enable\n"
+            "#define texture2DLod texture2DLodEXT\n#define textureCubeLod textureCubeLodEXT\n"
+            "#define texture2DGrad texture2DGradEXT\n#endif\n"
+            "#ifdef GL_EXT_draw_buffers\n#extension GL_EXT_draw_buffers : enable\n#endif\n"
+            "#ifdef GL_EXT_frag_depth\n#extension GL_EXT_frag_depth : enable\n#define gl_FragDepth gl_FragDepthEXT\n#endif\n"
+            "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\nprecision highp int;\n"
+            "#else\nprecision mediump float;\nprecision mediump int;\n#endif\n");
+    } else {
+        sv_sb_append(&sb, "precision highp float;\nprecision highp int;\n");
+    }
+
+    int in_block_comment = 0;
+    int in_io_decl = 0;
+    const char *cur = p;
+    while (*cur) {
+        const char *nl = strchr(cur, '\n');
+        size_t line_len = nl ? (size_t)(nl - cur) : strlen(cur);
+        const char *trim = cur;
+        while (trim < cur + line_len && (*trim == ' ' || *trim == '\t')) trim++;
+        size_t trim_len = (size_t)((cur + line_len) - trim);
+
+        if (!in_block_comment && trim_len >= 8 && memcmp(trim, "#version", 8) == 0) {
+            // Dropped: header already provides #version 100
+        } else if (!in_block_comment && trim_len >= 10 && memcmp(trim, "#extension", 10) == 0 &&
+                   sv_should_strip_extension_line(trim, trim_len)) {
+            // Dropped desktop-only extension
+        } else {
+            sv_emit_sanitized_tokens(&sb, cur, line_len, is_fragment_shader, 0, &info,
+                                     &in_block_comment, &in_io_decl, 0);
+            if (nl) sv_sb_putc(&sb, '\n');
+        }
+        cur = nl ? (nl + 1) : (cur + line_len);
+    }
+
+    if (sb.oom) {
+        free(sb.data);
+        return NULL;
+    }
+    return sb.data;
 }
 
 char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
     if (!src)
         return strdup("");
 
-    // Skip leading UTF-8 BOM or whitespace when inspecting #version.
     const char *p = src;
     if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
         p += 3;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
-        p++;
 
-    int version_num = 0;
-    int is_already_es = 0;
-    const char *body = src;
+    SvGlslScanInfo info;
+    sv_scan_glsl(p, &info);
 
-    if (strncmp(p, "#version", 8) == 0) {
-        const char *line_end = strchr(p, '\n');
-        const char *v = p + 8;
-        while (*v == ' ' || *v == '\t')
-            v++;
-        version_num = atoi(v);
-        if (line_end) {
-            size_t line_len = (size_t)(line_end - p);
-            char line[128];
-            if (line_len >= sizeof(line))
-                line_len = sizeof(line) - 1;
-            memcpy(line, p, line_len);
-            line[line_len] = '\0';
-            if (strstr(line, " es") != NULL)
-                is_already_es = 1;
-            body = line_end + 1;
+    // Rare desktop GLSL 120 shader declaring `uniform sampler2D texture;` cannot shadow ES 3.00
+    // built-in `texture()` without breaking glGetUniformLocation("texture") -> emit clean ES 1.00.
+    if (info.has_uniform_texture)
+        return sv_sanitize_glsl_for_gles100(p, is_fragment_shader);
+
+    SvStrBuf sb;
+    sv_sb_init(&sb, strlen(p) + 768);
+    if (sb.oom) return NULL;
+
+    // Unified #version 300 es header guarantees 100% VS/FS version match (SpriteEffect VS + any mod FS)
+    // and unlocks native GLES 3.0 core features: dynamic loops, fragment textureLod, dFdx/dFdy/fwidth,
+    // textureGrad, texelFetch, MRT outputs, highp int/bitwise ops, and 1.0f literals.
+    sv_sb_append(&sb,
+        "#version 300 es\n"
+        "precision highp float;\n"
+        "precision highp int;\n"
+        "precision highp sampler2D;\n"
+        "precision highp samplerCube;\n"
+        "precision highp sampler3D;\n"
+        "precision highp sampler2DShadow;\n"
+        "#define texture2D texture\n"
+        "#define texture2DProj textureProj\n"
+        "#define texture2DLod textureLod\n"
+        "#define texture2DLodEXT textureLod\n"
+        "#define texture2DProjLod textureProjLod\n"
+        "#define texture2DGrad textureGrad\n"
+        "#define texture2DGradEXT textureGrad\n"
+        "#define textureCube texture\n"
+        "#define textureCubeLod textureLod\n"
+        "#define textureCubeLodEXT textureLod\n"
+        "#define texture3D texture\n"
+        "#define texture3DLod textureLod\n"
+        "#define texture1D(s,c) texture((s), vec2((c), 0.5))\n"
+        "#define shadow2D(s,p) vec4(texture((s), (p)))\n"
+        "#define gl_FragDepthEXT gl_FragDepth\n");
+
+    if (is_fragment_shader) {
+        if (info.has_frag_color) {
+            sv_sb_append(&sb, "layout(location = 0) out vec4 sv_FragColor;\n");
+        } else if (info.has_dyn_frag_data) {
+            sv_sb_append(&sb, "layout(location = 0) out vec4 sv_FragData[4];\n");
+        } else if (info.frag_data_mask != 0) {
+            for (int k = 0; k < 8; k++) {
+                if (info.frag_data_mask & (1u << k)) {
+                    char decl[64];
+                    snprintf(decl, sizeof(decl), "layout(location = %d) out vec4 sv_FragData_%d;\n", k, k);
+                    sv_sb_append(&sb, decl);
+                }
+            }
         }
     }
 
-    int has_precision = (strstr(body, "precision ") != NULL);
+    int in_block_comment = 0;
+    int in_io_decl = 0;
+    const char *cur = p;
+    while (*cur) {
+        const char *nl = strchr(cur, '\n');
+        size_t line_len = nl ? (size_t)(nl - cur) : strlen(cur);
+        const char *trim = cur;
+        while (trim < cur + line_len && (*trim == ' ' || *trim == '\t')) trim++;
+        size_t trim_len = (size_t)((cur + line_len) - trim);
 
-    // Already valid GLSL ES (100 or 300 es): ensure highp float precision.
-    if (is_already_es || (version_num == 100 && has_precision)) {
-        if (is_fragment_shader && !has_precision) {
-            const char *hdr = (version_num >= 300)
-                ? "#version 300 es\nprecision highp float;\nprecision highp int;\n"
-                : "#version 100\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\nprecision highp int;\n#else\nprecision mediump float;\nprecision mediump int;\n#endif\n";
-            size_t out_len = strlen(hdr) + strlen(body) + 1;
-            char *out = (char *)malloc(out_len);
-            if (!out) return NULL;
-            snprintf(out, out_len, "%s%s", hdr, body);
-            return out;
+        if (!in_block_comment && trim_len > 0 && trim[0] == '#') {
+            if (trim_len >= 8 && memcmp(trim, "#version", 8) == 0) {
+                // Dropped: unified header already starts with #version 300 es
+            } else if (trim_len >= 10 && memcmp(trim, "#extension", 10) == 0 &&
+                       sv_should_strip_extension_line(trim, trim_len)) {
+                // Dropped desktop-only / ES1-only extension
+            } else if (trim_len >= 7 && memcmp(trim, "#define", 7) == 0 &&
+                       (trim_len == 7 || trim[7] == ' ' || trim[7] == '\t')) {
+                // Keep `#define <MACRO_NAME>` untouched, translate macro body (e.g. `#define ps_oC0 gl_FragColor`).
+                size_t prefix_len = (size_t)((trim + 7) - cur);
+                sv_sb_append_n(&sb, cur, prefix_len);
+                sv_emit_sanitized_tokens(&sb, cur + prefix_len, line_len - prefix_len,
+                                         is_fragment_shader, 1, &info,
+                                         &in_block_comment, &in_io_decl, 1);
+                if (nl) sv_sb_putc(&sb, '\n');
+            } else {
+                sv_sb_append_n(&sb, cur, line_len);
+                if (nl) sv_sb_putc(&sb, '\n');
+            }
+        } else if (!in_block_comment && is_fragment_shader && sv_is_fragcoord_layout_redecl(trim, trim_len)) {
+            // Dropped desktop `layout(origin_upper_left) in vec4 gl_FragCoord;`
+        } else {
+            sv_emit_sanitized_tokens(&sb, cur, line_len, is_fragment_shader, 1, &info,
+                                     &in_block_comment, &in_io_decl, 0);
+            if (nl) sv_sb_putc(&sb, '\n');
         }
-        return sv_promote_mediump_float(src, is_fragment_shader);
+        cur = nl ? (nl + 1) : (cur + line_len);
     }
 
-    // No #version directive (MonoGame built-in & ShadowRemove shaders): keep GLSL ES 1.00 with highp float.
-    if (version_num == 0) {
-        if (has_precision || !is_fragment_shader)
-            return sv_promote_mediump_float(src, is_fragment_shader);
-        const char *hdr = "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\nprecision highp int;\n#else\nprecision mediump float;\nprecision mediump int;\n#endif\n#endif\n";
-        size_t out_len = strlen(hdr) + strlen(src) + 1;
-        char *out = (char *)malloc(out_len);
-        if (!out) return NULL;
-        snprintf(out, out_len, "%s%s", hdr, src);
-        return out;
+    if (sb.oom) {
+        free(sb.data);
+        return NULL;
     }
-
-    // Desktop GLSL 110 / 120 -> GLSL ES 1.00 (no #version needed, inject/promote highp precision).
-    if (version_num <= 120) {
-        if (has_precision)
-            return sv_promote_mediump_float(body, is_fragment_shader);
-        const char *hdr = "#ifdef GL_ES\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\nprecision highp int;\n#else\nprecision mediump float;\nprecision mediump int;\n#endif\n#endif\n";
-        size_t out_len = strlen(hdr) + strlen(body) + 1;
-        char *out = (char *)malloc(out_len);
-        if (!out) return NULL;
-        snprintf(out, out_len, "%s%s", hdr, body);
-        return out;
-    }
-
-    // Desktop GLSL 130+ (130 / 140 / 150 / 330 / 4xx) -> GLSL ES 3.00 es.
-    const char *hdr_es3 = is_fragment_shader
-        ? "#version 300 es\nprecision highp float;\nprecision highp int;\n"
-          "#define texture2D texture\n#define textureCube texture\n"
-        : "#version 300 es\nprecision highp float;\nprecision highp int;\n"
-          "#define texture2D texture\n";
-    size_t out_len = strlen(hdr_es3) + strlen(body) + 1;
-    char *out = (char *)malloc(out_len);
-    if (!out) return NULL;
-    snprintf(out, out_len, "%s%s", hdr_es3, body);
-    return out;
+    return sb.data;
 }
 
 #ifndef SVMONO_GL_SHIM_TEST
@@ -1198,12 +1693,22 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
 // ---- iOS OpenGL ES 3.0 runtime state & shims --------------------------------
 
 #define GL_DESKTOP_CLAMP                  0x2900
+#define GL_DESKTOP_CLAMP_TO_BORDER        0x812D
+#define GL_DESKTOP_TEXTURE_BORDER_COLOR   0x1004
 #define GL_DESKTOP_BGRA                   0x80E1
 #define GL_DESKTOP_ALPHA8                 0x803C
 #define GL_DESKTOP_LUMINANCE8             0x8040
+#define GL_DESKTOP_SRGB                   0x8C40
+#define GL_DESKTOP_SRGB_ALPHA             0x8C42
+#define GL_DESKTOP_RGBA16                 0x805B
+#define GL_DESKTOP_RG16                   0x822C
+#define GL_DESKTOP_UNSIGNED_INT_10_10_10_2 0x8036
 #define GL_DESKTOP_DEPTH_STENCIL          0x84F9
 #define GL_DESKTOP_DEPTH_COMPONENT        0x1902
 #define GL_DESKTOP_TEXTURE_LOD_BIAS       0x8501
+#define GL_DESKTOP_TEXTURE_WIDTH          0x1000
+#define GL_DESKTOP_TEXTURE_HEIGHT         0x1001
+#define GL_DESKTOP_TEXTURE_INTERNAL_FMT   0x1003
 #define GL_DESKTOP_COMPRESSED_RGB_S3TC_DXT1   0x83F0
 #define GL_DESKTOP_COMPRESSED_RGBA_S3TC_DXT1  0x83F1
 #define GL_DESKTOP_COMPRESSED_RGBA_S3TC_DXT3  0x83F2
@@ -1223,6 +1728,11 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
 #define SV_TEX_MODE_RGBA4     1
 #define SV_TEX_MODE_ETC2_RGB  2
 #define SV_TEX_MODE_ETC2_RGBA 3
+
+#define SV_TEX_FLAG_RENDER_TARGET 0x01u
+#define SV_TEX_FLAG_DYNAMIC       0x02u
+#define SV_TEX_FLAG_NO_COMPRESS   0x04u
+#define SV_TEX_FLAG_FLOAT_PROMOTED 0x08u
 
 static GLuint g_default_fbo = 0;
 static GLuint g_resolve_fbo = 0;
@@ -1263,8 +1773,11 @@ typedef struct {
     int width;
     int height;
     GLenum format;
+    GLenum internalformat;
     uint8_t tex_mode;
-    uint8_t tex_scale; // 1 = native pixels, 2 = 2x box-downsampled GPU storage (logical WxH preserved)
+    uint8_t tex_scale; // 1 = native pixels, 2/4 = box-downsampled GPU storage (logical WxH preserved)
+    uint8_t flags;     // SV_TEX_FLAG_*
+    uint16_t update_count;
     uint32_t gpu_bytes;
 } SvTexInfo;
 
@@ -1277,9 +1790,21 @@ static uint32_t g_vram_cache_hits = 0;
 static _Atomic int g_startup_complete = 0;
 static _Atomic int g_tex_quality_mode = 0; // 0=HD 1x (default), 1=Ultra Lossless, 2=Memory Saver
 static _Atomic int g_max_tex_size = 0;
+static _Atomic int g_max_samples = 0;
+static _Atomic int g_auto_repair_shaders = 1;
+static _Atomic int g_shaders_translated = 0;
+static _Atomic int g_shaders_repaired = 0;
+static _Atomic int g_shaders_failed = 0;
+static _Atomic int g_rt_protected_count = 0;
 static _Atomic uint32_t g_lossless_font_count = 0;
 static _Atomic uint64_t g_live_compressed_bytes = 0;
 static _Atomic uint64_t g_live_uncompressed_bytes = 0;
+
+// Hardware float render-target capability probe (lazily initialized on active EAGL GLES 3.0 context).
+static int g_float_caps_probed = 0;
+static int g_rgba32f_rt_ok = 0;
+static int g_rg32f_rt_ok = 0;
+static int g_r32f_rt_ok = 0;
 
 // Persistent on-disk ETC2 texture pre-cache (Documents/svetc2_cache, bounded at 1280 MB for crisp 1x HD sheets).
 #define SV_ETC2_CACHE_MAX_BYTES (1280ULL * 1024ULL * 1024ULL)
@@ -1301,6 +1826,24 @@ void sv_gl_set_texture_quality_mode(int mode) {
 __attribute__((visibility("default")))
 int sv_gl_get_texture_quality_mode(void) {
     return atomic_load(&g_tex_quality_mode);
+}
+
+__attribute__((visibility("default")))
+void sv_gl_set_auto_repair_shaders(int enabled) {
+    atomic_store(&g_auto_repair_shaders, enabled ? 1 : 0);
+}
+
+__attribute__((visibility("default")))
+int sv_gl_get_auto_repair_shaders(void) {
+    return atomic_load(&g_auto_repair_shaders);
+}
+
+__attribute__((visibility("default")))
+void sv_gl_get_shader_compat_stats(int *out_translated, int *out_repaired, int *out_failed, int *out_rt_protected) {
+    if (out_translated) *out_translated = atomic_load(&g_shaders_translated);
+    if (out_repaired) *out_repaired = atomic_load(&g_shaders_repaired);
+    if (out_failed) *out_failed = atomic_load(&g_shaders_failed);
+    if (out_rt_protected) *out_rt_protected = atomic_load(&g_rt_protected_count);
 }
 
 static int sv_gl_get_max_tex_size(void) {
@@ -1492,7 +2035,23 @@ static void vram_account_add(uint8_t mode, uint32_t bytes) {
     atomic_fetch_add(ctr, (uint64_t)bytes);
 }
 
-static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t tex_mode, uint8_t tex_scale, uint32_t gpu_bytes) {
+static SvTexInfo *tex_table_find_entry(GLuint id) {
+    if (!id) return NULL;
+    uint32_t slot = id % SV_TEX_SLOTS;
+    for (uint32_t i = 0; i < SV_TEX_SLOTS; i++) {
+        uint32_t idx = (slot + i) % SV_TEX_SLOTS;
+        GLuint cur = g_tex_table[idx].id;
+        if (cur == 0)
+            return NULL;
+        if (cur == id)
+            return &g_tex_table[idx];
+    }
+    return NULL;
+}
+
+static void tex_table_set_ex(GLuint id, int w, int h, GLenum fmt, GLenum internalfmt,
+                             uint8_t tex_mode, uint8_t tex_scale, uint32_t gpu_bytes,
+                             uint8_t add_flags, int reset_updates) {
     if (!id) return;
     uint32_t slot = id % SV_TEX_SLOTS;
     uint32_t first_tombstone = SV_TEX_SLOTS;
@@ -1504,8 +2063,12 @@ static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t tex_mode,
             g_tex_table[idx].width = w;
             g_tex_table[idx].height = h;
             g_tex_table[idx].format = fmt;
+            g_tex_table[idx].internalformat = internalfmt;
             g_tex_table[idx].tex_mode = tex_mode;
             g_tex_table[idx].tex_scale = tex_scale ? tex_scale : 1;
+            g_tex_table[idx].flags |= add_flags;
+            if (reset_updates)
+                g_tex_table[idx].update_count = 0;
             g_tex_table[idx].gpu_bytes = gpu_bytes;
             vram_account_add(tex_mode, gpu_bytes);
             return;
@@ -1521,8 +2084,11 @@ static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t tex_mode,
             g_tex_table[dst].width = w;
             g_tex_table[dst].height = h;
             g_tex_table[dst].format = fmt;
+            g_tex_table[dst].internalformat = internalfmt;
             g_tex_table[dst].tex_mode = tex_mode;
             g_tex_table[dst].tex_scale = tex_scale ? tex_scale : 1;
+            g_tex_table[dst].flags = add_flags;
+            g_tex_table[dst].update_count = 0;
             g_tex_table[dst].gpu_bytes = gpu_bytes;
             vram_account_add(tex_mode, gpu_bytes);
             return;
@@ -1533,31 +2099,50 @@ static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t tex_mode,
         g_tex_table[first_tombstone].width = w;
         g_tex_table[first_tombstone].height = h;
         g_tex_table[first_tombstone].format = fmt;
+        g_tex_table[first_tombstone].internalformat = internalfmt;
         g_tex_table[first_tombstone].tex_mode = tex_mode;
         g_tex_table[first_tombstone].tex_scale = tex_scale ? tex_scale : 1;
+        g_tex_table[first_tombstone].flags = add_flags;
+        g_tex_table[first_tombstone].update_count = 0;
         g_tex_table[first_tombstone].gpu_bytes = gpu_bytes;
         vram_account_add(tex_mode, gpu_bytes);
     }
 }
 
+static void tex_table_set(GLuint id, int w, int h, GLenum fmt, uint8_t tex_mode, uint8_t tex_scale, uint32_t gpu_bytes) {
+    tex_table_set_ex(id, w, h, fmt, fmt, tex_mode, tex_scale, gpu_bytes, 0, 0);
+}
+
 static int tex_table_get(GLuint id, int *w, int *h, GLenum *fmt, uint8_t *tex_mode, uint8_t *tex_scale) {
-    if (!id) return 0;
-    uint32_t slot = id % SV_TEX_SLOTS;
-    for (uint32_t i = 0; i < SV_TEX_SLOTS; i++) {
-        uint32_t idx = (slot + i) % SV_TEX_SLOTS;
-        GLuint cur = g_tex_table[idx].id;
-        if (cur == 0)
-            return 0;
-        if (cur == id) {
-            if (w) *w = g_tex_table[idx].width;
-            if (h) *h = g_tex_table[idx].height;
-            if (fmt) *fmt = g_tex_table[idx].format;
-            if (tex_mode) *tex_mode = g_tex_table[idx].tex_mode;
-            if (tex_scale) *tex_scale = g_tex_table[idx].tex_scale ? g_tex_table[idx].tex_scale : 1;
-            return 1;
-        }
+    SvTexInfo *e = tex_table_find_entry(id);
+    if (!e) return 0;
+    if (w) *w = e->width;
+    if (h) *h = e->height;
+    if (fmt) *fmt = e->format;
+    if (tex_mode) *tex_mode = e->tex_mode;
+    if (tex_scale) *tex_scale = e->tex_scale ? e->tex_scale : 1;
+    return 1;
+}
+
+static void tex_table_add_flags(GLuint id, uint8_t flags) {
+    if (!id || !flags) return;
+    SvTexInfo *e = tex_table_find_entry(id);
+    if (e) {
+        e->flags |= flags;
+        return;
     }
-    return 0;
+    // Pre-register flag even before glTexImage2D runs
+    tex_table_set_ex(id, 0, 0, GL_RGBA, GL_RGBA8, SV_TEX_MODE_RGBA8, 1, 0, flags, 0);
+}
+
+__attribute__((visibility("default")))
+void sv_gl_mark_render_target(uint32_t tex_id) {
+    if (!tex_id) return;
+    SvTexInfo *e = tex_table_find_entry((GLuint)tex_id);
+    int newly_marked = (!e || (e->flags & SV_TEX_FLAG_RENDER_TARGET) == 0);
+    tex_table_add_flags((GLuint)tex_id, SV_TEX_FLAG_RENDER_TARGET | SV_TEX_FLAG_NO_COMPRESS);
+    if (newly_marked)
+        atomic_fetch_add(&g_rt_protected_count, 1);
 }
 
 static void tex_table_remove(GLuint id) {
@@ -1572,8 +2157,12 @@ static void tex_table_remove(GLuint id) {
             g_tex_table[idx].id = 0xFFFFFFFFu; // tombstone (reused by tex_table_set)
             g_tex_table[idx].width = 0;
             g_tex_table[idx].height = 0;
+            g_tex_table[idx].format = 0;
+            g_tex_table[idx].internalformat = 0;
             g_tex_table[idx].tex_mode = SV_TEX_MODE_RGBA8;
             g_tex_table[idx].tex_scale = 1;
+            g_tex_table[idx].flags = 0;
+            g_tex_table[idx].update_count = 0;
             g_tex_table[idx].gpu_bytes = 0;
             return;
         }
@@ -1781,33 +2370,74 @@ static void sv_glReadBuffer(GLenum mode) {
 }
 
 static void sv_glTexParameteri(GLenum target, GLenum pname, GLint param) {
-    if (pname == GL_DESKTOP_TEXTURE_LOD_BIAS)
+    if (pname == GL_DESKTOP_TEXTURE_LOD_BIAS || pname == GL_DESKTOP_TEXTURE_BORDER_COLOR)
         return;
-    if ((pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) && param == GL_DESKTOP_CLAMP)
+    if ((pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) &&
+        (param == GL_DESKTOP_CLAMP || param == GL_DESKTOP_CLAMP_TO_BORDER))
         param = GL_CLAMP_TO_EDGE;
     glTexParameteri(target, pname, param);
 }
 
 static void sv_glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
-    if (pname == GL_DESKTOP_TEXTURE_LOD_BIAS)
+    if (pname == GL_DESKTOP_TEXTURE_LOD_BIAS || pname == GL_DESKTOP_TEXTURE_BORDER_COLOR)
         return;
+    if ((pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) &&
+        ((GLint)param == GL_DESKTOP_CLAMP || (GLint)param == GL_DESKTOP_CLAMP_TO_BORDER))
+        param = (GLfloat)GL_CLAMP_TO_EDGE;
     glTexParameterf(target, pname, param);
 }
 
-static void sv_glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height) {
+static void sv_glTexParameterfv(GLenum target, GLenum pname, const GLfloat *params) {
+    if (pname == GL_DESKTOP_TEXTURE_LOD_BIAS || pname == GL_DESKTOP_TEXTURE_BORDER_COLOR)
+        return;
+    glTexParameterfv(target, pname, params);
+}
+
+static void sv_glTexParameteriv(GLenum target, GLenum pname, const GLint *params) {
+    if (pname == GL_DESKTOP_TEXTURE_LOD_BIAS || pname == GL_DESKTOP_TEXTURE_BORDER_COLOR)
+        return;
+    if (params && (pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) &&
+        (*params == GL_DESKTOP_CLAMP || *params == GL_DESKTOP_CLAMP_TO_BORDER)) {
+        GLint mapped = GL_CLAMP_TO_EDGE;
+        glTexParameteriv(target, pname, &mapped);
+        return;
+    }
+    glTexParameteriv(target, pname, params);
+}
+
+static GLenum normalize_renderbuffer_format(GLenum internalformat) {
     if (internalformat == GL_DESKTOP_DEPTH_STENCIL)
-        internalformat = GL_DEPTH24_STENCIL8;
-    else if (internalformat == GL_DESKTOP_DEPTH_COMPONENT)
-        internalformat = GL_DEPTH_COMPONENT24;
-    glRenderbufferStorage(target, internalformat, width, height);
+        return GL_DEPTH24_STENCIL8;
+    if (internalformat == GL_DESKTOP_DEPTH_COMPONENT)
+        return GL_DEPTH_COMPONENT24;
+    if (internalformat == GL_RGBA || internalformat == GL_DESKTOP_BGRA)
+        return GL_RGBA8;
+    if (internalformat == GL_RGB)
+        return GL_RGB8;
+    if (internalformat == GL_DESKTOP_SRGB || internalformat == GL_DESKTOP_SRGB_ALPHA)
+        return GL_SRGB8_ALPHA8;
+    return internalformat;
+}
+
+static int sv_gl_get_max_samples(void) {
+    int cached = atomic_load(&g_max_samples);
+    if (cached > 0) return cached;
+    GLint ms = 4;
+    glGetIntegerv(GL_MAX_SAMPLES, &ms);
+    if (ms < 1) ms = 1;
+    atomic_store(&g_max_samples, (int)ms);
+    return (int)ms;
+}
+
+static void sv_glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height) {
+    glRenderbufferStorage(target, normalize_renderbuffer_format(internalformat), width, height);
 }
 
 static void sv_glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height) {
-    if (internalformat == GL_DESKTOP_DEPTH_STENCIL)
-        internalformat = GL_DEPTH24_STENCIL8;
-    else if (internalformat == GL_DESKTOP_DEPTH_COMPONENT)
-        internalformat = GL_DEPTH_COMPONENT24;
-    glRenderbufferStorageMultisample(target, samples, internalformat, width, height);
+    int max_s = sv_gl_get_max_samples();
+    if (samples > max_s) samples = max_s;
+    if (samples < 0) samples = 0;
+    glRenderbufferStorageMultisample(target, samples, normalize_renderbuffer_format(internalformat), width, height);
 }
 
 static uint8_t *swizzle_bgra_to_rgba(const uint8_t *src, int width, int height) {
@@ -2011,6 +2641,161 @@ static uint8_t choose_etc2_downsample_scale(GLsizei width, GLsizei height) {
     return sv_gl_choose_downsample_scale_for_mode(mode, width, height, avail_mb, max_tex);
 }
 
+// Decompress an ETC2 or downsampled texture back into full logical-resolution lossless GL_RGBA8 in-place.
+// Guarantees FBO attachment (RenderTarget2D), glGenerateMipmap, and dynamic per-frame SetData textures
+// NEVER fail with GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT or suffer lossy compression corruption!
+static void sv_ensure_texture_uncompressed_rgba8(GLuint texId, uint8_t add_flags) {
+    if (!texId) return;
+    SvTexInfo *e = tex_table_find_entry(texId);
+    if (!e) {
+        if (add_flags)
+            tex_table_add_flags(texId, add_flags);
+        return;
+    }
+    e->flags |= add_flags;
+    if (e->tex_mode == SV_TEX_MODE_RGBA8 && e->tex_scale <= 1)
+        return;
+    int w = e->width;
+    int h = e->height;
+    if (w <= 0 || h <= 0)
+        return;
+
+    uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
+    if (!rgba)
+        return;
+
+    int ok = sv_readback_texture_rgba8(texId, 0, w, h, rgba);
+    GLint prev_active = GL_TEXTURE0, prev_tex = 0, prev_unpack = 4, prev_rowlen = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_rowlen);
+
+    glBindTexture(GL_TEXTURE_2D, texId);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, ok ? rgba : NULL);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_rowlen);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    glActiveTexture((GLenum)prev_active);
+    g_active_tex_unit_valid = 0;
+    g_bound_tex_2d_valid[0] = 0;
+
+    free(rgba);
+    tex_table_set_ex(texId, w, h, GL_RGBA, GL_RGBA8, SV_TEX_MODE_RGBA8, 1,
+                     (uint32_t)((size_t)w * (size_t)h * 4u), add_flags | SV_TEX_FLAG_NO_COMPRESS, 0);
+}
+
+static int probe_single_fbo_format(GLenum internalfmt, GLenum fmt, GLenum type) {
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, (GLint)internalfmt, 4, 4, 0, fmt, type, NULL);
+    GLenum err = glGetError();
+    int complete = 0;
+    if (err == GL_NO_ERROR) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        complete = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    }
+    glDeleteTextures(1, &tex);
+    while (glGetError() != GL_NO_ERROR) {}
+    return complete;
+}
+
+static void ensure_float_rt_caps_probed(void) {
+    if (g_float_caps_probed)
+        return;
+    g_float_caps_probed = 1;
+
+    // Check whether true 32-bit float linear filtering is advertised by this GLES 3.0 driver.
+    int has_float_linear = 0;
+    GLint num = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &num);
+    for (GLint i = 0; i < num; i++) {
+        const char *e = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+        if (e && strcmp(e, "GL_OES_texture_float_linear") == 0) {
+            has_float_linear = 1;
+            break;
+        }
+    }
+    while (glGetError() != GL_NO_ERROR) {}
+
+    if (!g_readback_fbo)
+        glGenFramebuffers(1, &g_readback_fbo);
+
+    GLint prev_tex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    GLuint prev_draw = g_bound_draw_fbo;
+    GLuint prev_read = g_bound_read_fbo;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, g_readback_fbo);
+    g_rgba32f_rt_ok = has_float_linear && probe_single_fbo_format(GL_RGBA32F, GL_RGBA, GL_FLOAT);
+    g_rg32f_rt_ok = has_float_linear && probe_single_fbo_format(GL_RG32F, GL_RG, GL_FLOAT);
+    g_r32f_rt_ok = has_float_linear && probe_single_fbo_format(GL_R32F, GL_RED, GL_FLOAT);
+
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read);
+    g_fbo_shadow_valid = 0;
+    if (g_active_tex_unit >= 0 && g_active_tex_unit < 32)
+        g_bound_tex_2d_valid[g_active_tex_unit] = 0;
+
+    char msg[192];
+    snprintf(msg, sizeof(msg),
+             "gl_shim: GLES 3.0 float RT probe: float_linear=%d RGBA32F=%d RG32F=%d R32F=%d (auto-fallback->16F when 0)",
+             has_float_linear, g_rgba32f_rt_ok, g_rg32f_rt_ok, g_r32f_rt_ok);
+    sv_bridge_log_line(msg);
+}
+
+static void sv_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
+    if (texture != 0 && textarget == GL_TEXTURE_2D) {
+        SvTexInfo *e = tex_table_find_entry(texture);
+        int newly_marked = (!e || (e->flags & SV_TEX_FLAG_RENDER_TARGET) == 0);
+        sv_ensure_texture_uncompressed_rgba8(texture, SV_TEX_FLAG_RENDER_TARGET | SV_TEX_FLAG_NO_COMPRESS);
+        if (newly_marked)
+            atomic_fetch_add(&g_rt_protected_count, 1);
+    }
+    glFramebufferTexture2D(target, attachment, textarget, texture, level);
+}
+
+static void sv_glGenerateMipmap(GLenum target) {
+    if (target == GL_TEXTURE_2D) {
+        GLuint bound = (g_active_tex_unit >= 0 && g_active_tex_unit < 32) ? g_bound_tex_2d[g_active_tex_unit] : 0;
+        if (!bound) {
+            GLint b = 0;
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
+            bound = (GLuint)b;
+        }
+        if (bound)
+            sv_ensure_texture_uncompressed_rgba8(bound, SV_TEX_FLAG_NO_COMPRESS);
+    }
+    glGenerateMipmap(target);
+}
+
+static void sv_glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint *params) {
+    if (!params) return;
+    *params = 0;
+    if (target != GL_TEXTURE_2D) return;
+    GLuint texId = (g_active_tex_unit >= 0 && g_active_tex_unit < 32) ? g_bound_tex_2d[g_active_tex_unit] : 0;
+    if (!texId) {
+        GLint b = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
+        texId = (GLuint)b;
+    }
+    SvTexInfo *e = tex_table_find_entry(texId);
+    if (!e) return;
+    int lw = e->width >> level; if (lw < 1) lw = 1;
+    int lh = e->height >> level; if (lh < 1) lh = 1;
+    if (pname == GL_DESKTOP_TEXTURE_WIDTH) *params = lw;
+    else if (pname == GL_DESKTOP_TEXTURE_HEIGHT) *params = lh;
+    else if (pname == GL_DESKTOP_TEXTURE_INTERNAL_FMT) *params = (GLint)(e->internalformat ? e->internalformat : GL_RGBA8);
+}
+
 static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
                             GLsizei width, GLsizei height, GLint border,
                             GLenum format, GLenum type, const void *pixels) {
@@ -2019,12 +2804,16 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
 
     if (type == 0x8D61u) // GL_HALF_FLOAT_OES -> GLES 3.0 core GL_HALF_FLOAT
         type = GL_HALF_FLOAT;
+    if (type == GL_DESKTOP_UNSIGNED_INT_10_10_10_2)
+        type = GL_UNSIGNED_INT_2_10_10_10_REV;
 
     uint8_t *swizzled = NULL;
+    uint16_t *norm16_fp16 = NULL;
     const void *upload_ptr = pixels;
     int orig_is_bgra = (format == GL_DESKTOP_BGRA);
     uint8_t target_mode = SV_TEX_MODE_RGBA8;
     uint8_t target_scale = 1;
+    uint8_t extra_flags = 0;
     GLuint bound_tex = (target == GL_TEXTURE_2D && g_active_tex_unit >= 0 && g_active_tex_unit < 32)
         ? g_bound_tex_2d[g_active_tex_unit] : 0;
     if (target == GL_TEXTURE_2D && !bound_tex) {
@@ -2039,6 +2828,50 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         internalformat = GL_LUMINANCE;
     else if (internalformat == GL_DESKTOP_DEPTH_STENCIL)
         internalformat = GL_DEPTH24_STENCIL8;
+    else if (internalformat == GL_DESKTOP_SRGB || internalformat == GL_DESKTOP_SRGB_ALPHA)
+        internalformat = (format == GL_RGB) ? GL_SRGB8 : GL_SRGB8_ALPHA8;
+
+    // Auto-adapt desktop 16-bit normalized formats (GL_RGBA16 / GL_RG16) to native GLES 3.0 HalfFloat.
+    if (internalformat == GL_DESKTOP_RGBA16 || internalformat == GL_DESKTOP_RG16) {
+        int comps = (internalformat == GL_DESKTOP_RGBA16) ? 4 : 2;
+        internalformat = (comps == 4) ? GL_RGBA16F : GL_RG16F;
+        if (type == GL_UNSIGNED_SHORT) {
+            type = GL_HALF_FLOAT;
+            if (pixels && width > 0 && height > 0) {
+                size_t total_elems = (size_t)width * (size_t)height * (size_t)comps;
+                norm16_fp16 = (uint16_t *)malloc(total_elems * sizeof(uint16_t));
+                if (norm16_fp16) {
+                    const uint16_t *src16 = (const uint16_t *)pixels;
+                    for (size_t i = 0; i < total_elems; i++)
+                        norm16_fp16[i] = sv_f32_to_f16((float)src16[i] * (1.0f / 65535.0f));
+                    upload_ptr = norm16_fp16;
+                }
+            }
+        }
+        extra_flags |= SV_TEX_FLAG_NO_COMPRESS;
+    }
+
+    // Auto-adapt 32-bit float textures/RTs to native color-renderable & linear-filterable 16-bit float
+    // whenever the iOS GLES 3.0 driver lacks RGBA32F/RG32F/R32F FBO completeness or float linear filtering!
+    if (atomic_load(&g_auto_repair_shaders) &&
+        (internalformat == GL_RGBA32F || internalformat == GL_RG32F || internalformat == GL_R32F)) {
+        ensure_float_rt_caps_probed();
+        if (internalformat == GL_RGBA32F && !g_rgba32f_rt_ok) {
+            internalformat = GL_RGBA16F;
+            extra_flags |= SV_TEX_FLAG_FLOAT_PROMOTED | SV_TEX_FLAG_NO_COMPRESS;
+        } else if (internalformat == GL_RG32F && !g_rg32f_rt_ok) {
+            internalformat = GL_RG16F;
+            extra_flags |= SV_TEX_FLAG_FLOAT_PROMOTED | SV_TEX_FLAG_NO_COMPRESS;
+        } else if (internalformat == GL_R32F && !g_r32f_rt_ok) {
+            internalformat = GL_R16F;
+            extra_flags |= SV_TEX_FLAG_FLOAT_PROMOTED | SV_TEX_FLAG_NO_COMPRESS;
+        }
+    }
+
+    // Never compress textures flagged as RenderTarget2D, Dynamic, or NoCompress.
+    SvTexInfo *existing_info = (target == GL_TEXTURE_2D && bound_tex) ? tex_table_find_entry(bound_tex) : NULL;
+    uint8_t cur_flags = existing_info ? existing_info->flags : 0;
+    int compress_forbidden = ((cur_flags | extra_flags) & (SV_TEX_FLAG_RENDER_TARGET | SV_TEX_FLAG_DYNAMIC | SV_TEX_FLAG_NO_COMPRESS)) != 0;
 
     // Adaptive OpenGL ES 3.0 Hardware ETC2 Compression (+ 2x box-downsample for >= 24 MB HD sheets):
     //   * Opaque textures  -> GL_COMPRESSED_RGB8_ETC2      (4 bpp = 87.5% VRAM reduction!)
@@ -2046,7 +2879,7 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
     //   * Colossal >=24MB  -> 2x downsample + ETC2         (2 bpp effective = 93.75% reduction!)
     // Logical C# (width, height) stay 100% unchanged; OpenGL samples normalized UVs [0..1] seamlessly
     // and GPU shader blit readback restores full logical dimensions on glGetTexImage.
-    if (target == GL_TEXTURE_2D && pixels != NULL && width > 0 && height > 0 &&
+    if (!compress_forbidden && target == GL_TEXTURE_2D && pixels != NULL && width > 0 && height > 0 &&
         type == GL_UNSIGNED_BYTE && (format == GL_RGBA || orig_is_bgra) &&
         (internalformat == GL_RGBA || internalformat == GL_RGBA8 || internalformat == GL_DESKTOP_BGRA)) {
         GLint row_len = 0;
@@ -2197,10 +3030,17 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
     glTexImage2D(target, level, internalformat, width, height, 0, format, type, upload_ptr);
     if (swizzled)
         free(swizzled);
+    if (norm16_fp16)
+        free(norm16_fp16);
 
     if (target == GL_TEXTURE_2D && level == 0 && bound_tex) {
-        uint32_t raw_bytes = (width > 0 && height > 0) ? (uint32_t)((size_t)width * (size_t)height * 4) : 0;
-        tex_table_set(bound_tex, width, height, format, SV_TEX_MODE_RGBA8, 1, raw_bytes);
+        uint32_t bpp = 4u;
+        if (internalformat == GL_RGBA32F) bpp = 16u;
+        else if (internalformat == GL_RGBA16F || internalformat == GL_RG32F) bpp = 8u;
+        else if (internalformat == GL_R16F) bpp = 2u;
+        uint32_t raw_bytes = (width > 0 && height > 0) ? (uint32_t)((size_t)width * (size_t)height * bpp) : 0;
+        tex_table_set_ex(bound_tex, width, height, format, (GLenum)internalformat,
+                         SV_TEX_MODE_RGBA8, 1, raw_bytes, extra_flags, 1);
     }
 }
 
@@ -2211,6 +3051,8 @@ static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
 
     if (type == 0x8D61u) // GL_HALF_FLOAT_OES -> GLES 3.0 core GL_HALF_FLOAT
         type = GL_HALF_FLOAT;
+    if (type == GL_DESKTOP_UNSIGNED_INT_10_10_10_2)
+        type = GL_UNSIGNED_INT_2_10_10_10_REV;
 
     uint8_t *swizzled = NULL;
     const void *upload_ptr = pixels;
@@ -2225,15 +3067,33 @@ static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
             bound_tex = (GLuint)b;
         }
-        int tex_w = 0, tex_h = 0;
-        uint8_t tex_mode = SV_TEX_MODE_RGBA8;
-        uint8_t tex_scale = 1;
-        if (bound_tex && tex_table_get(bound_tex, &tex_w, &tex_h, NULL, &tex_mode, &tex_scale)) {
+        SvTexInfo *tinfo = bound_tex ? tex_table_find_entry(bound_tex) : NULL;
+        if (tinfo && tinfo->width > 0 && tinfo->height > 0) {
+            int tex_w = tinfo->width;
+            int tex_h = tinfo->height;
+            uint8_t tex_mode = tinfo->tex_mode;
+            uint8_t tex_scale = tinfo->tex_scale ? tinfo->tex_scale : 1;
+            if (tinfo->update_count < 65535u)
+                tinfo->update_count++;
+
+            int is_rt_or_protected = (tinfo->flags & (SV_TEX_FLAG_RENDER_TARGET | SV_TEX_FLAG_DYNAMIC | SV_TEX_FLAG_NO_COMPRESS)) != 0;
+            // Repeated full/partial updates at runtime (e.g. dynamic lightmaps, water masks, reflections,
+            // minimaps, animated data textures) must stay lossless RGBA8 to avoid corruption & re-encode lag!
+            if (level == 0 && tinfo->update_count >= 2 && atomic_load(&g_startup_complete)) {
+                tinfo->flags |= SV_TEX_FLAG_DYNAMIC | SV_TEX_FLAG_NO_COMPRESS;
+                is_rt_or_protected = 1;
+                if (tex_mode == SV_TEX_MODE_ETC2_RGB || tex_mode == SV_TEX_MODE_ETC2_RGBA) {
+                    sv_ensure_texture_uncompressed_rgba8(bound_tex, SV_TEX_FLAG_DYNAMIC | SV_TEX_FLAG_NO_COMPRESS);
+                    tex_mode = SV_TEX_MODE_RGBA8;
+                    tex_scale = 1;
+                }
+            }
+
             GLint prev_row_len = 0;
             glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_len);
 
-            // Full-texture SetData(rect) upload on an uncompressed Texture2D -> route to ETC2 compression!
-            if (tex_mode == SV_TEX_MODE_RGBA8 && level == 0 &&
+            // First-time full-texture SetData upload on an uncompressed static Texture2D -> route to ETC2 compression!
+            if (!is_rt_or_protected && tex_mode == SV_TEX_MODE_RGBA8 && level == 0 && tinfo->update_count == 1 &&
                 xoffset == 0 && yoffset == 0 && width == tex_w && height == tex_h &&
                 should_compress_texture_etc2(pixels, width, height, prev_row_len, orig_is_bgra)) {
                 sv_glTexImage2D(target, 0, GL_RGBA, width, height, 0, format, type, pixels);
@@ -2538,10 +3398,79 @@ static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum t
         if (type == 0x8D61u) // GL_HALF_FLOAT_OES -> GLES 3.0 core GL_HALF_FLOAT
             type = GL_HALF_FLOAT;
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        if (format == GL_RGBA && (type == GL_UNSIGNED_BYTE || type == GL_HALF_FLOAT || type == GL_FLOAT)) {
-            glReadPixels(0, 0, lw, lh, GL_RGBA, type, pixels);
+        size_t count = (size_t)lw * (size_t)lh;
+        while (glGetError() != GL_NO_ERROR) {}
+
+        if (format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
+            glReadPixels(0, 0, lw, lh, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        } else if (format == GL_RGBA && type == GL_HALF_FLOAT) {
+            glReadPixels(0, 0, lw, lh, GL_RGBA, GL_HALF_FLOAT, pixels);
+            if (glGetError() != GL_NO_ERROR) {
+                // Apple GLES 3.0 fallback: read as GL_FLOAT and pack IEEE-754 binary16!
+                float *tmp_f = (float *)malloc(count * 4u * sizeof(float));
+                if (tmp_f) {
+                    glReadPixels(0, 0, lw, lh, GL_RGBA, GL_FLOAT, tmp_f);
+                    if (glGetError() == GL_NO_ERROR) {
+                        uint16_t *dst16 = (uint16_t *)pixels;
+                        for (size_t i = 0; i < count * 4u; i++)
+                            dst16[i] = sv_f32_to_f16(tmp_f[i]);
+                    } else {
+                        uint8_t *tmp8 = (uint8_t *)malloc(count * 4u);
+                        if (tmp8) {
+                            glReadPixels(0, 0, lw, lh, GL_RGBA, GL_UNSIGNED_BYTE, tmp8);
+                            uint16_t *dst16 = (uint16_t *)pixels;
+                            for (size_t i = 0; i < count * 4u; i++)
+                                dst16[i] = sv_f32_to_f16((float)tmp8[i] * (1.0f / 255.0f));
+                            free(tmp8);
+                        }
+                    }
+                    free(tmp_f);
+                }
+            }
+        } else if (format == GL_RGBA && type == GL_FLOAT) {
+            glReadPixels(0, 0, lw, lh, GL_RGBA, GL_FLOAT, pixels);
+            if (glGetError() != GL_NO_ERROR) {
+                uint16_t *tmp16 = (uint16_t *)malloc(count * 4u * sizeof(uint16_t));
+                if (tmp16) {
+                    glReadPixels(0, 0, lw, lh, GL_RGBA, GL_HALF_FLOAT, tmp16);
+                    if (glGetError() == GL_NO_ERROR) {
+                        float *dstf = (float *)pixels;
+                        for (size_t i = 0; i < count * 4u; i++)
+                            dstf[i] = sv_f16_to_f32(tmp16[i]);
+                    }
+                    free(tmp16);
+                }
+            }
+        } else if ((format == GL_RED || format == GL_RG) && (type == GL_HALF_FLOAT || type == GL_FLOAT)) {
+            int comps = (format == GL_RG) ? 2 : 1;
+            float *tmp_f = (float *)malloc(count * 4u * sizeof(float));
+            if (tmp_f) {
+                glReadPixels(0, 0, lw, lh, GL_RGBA, GL_FLOAT, tmp_f);
+                if (glGetError() != GL_NO_ERROR) {
+                    uint16_t *tmp16 = (uint16_t *)malloc(count * 4u * sizeof(uint16_t));
+                    if (tmp16) {
+                        glReadPixels(0, 0, lw, lh, GL_RGBA, GL_HALF_FLOAT, tmp16);
+                        for (size_t i = 0; i < count * 4u; i++)
+                            tmp_f[i] = sv_f16_to_f32(tmp16[i]);
+                        free(tmp16);
+                    }
+                }
+                if (type == GL_FLOAT) {
+                    float *dst = (float *)pixels;
+                    for (size_t i = 0; i < count; i++) {
+                        dst[i * comps + 0] = tmp_f[i * 4 + 0];
+                        if (comps == 2) dst[i * comps + 1] = tmp_f[i * 4 + 1];
+                    }
+                } else {
+                    uint16_t *dst = (uint16_t *)pixels;
+                    for (size_t i = 0; i < count; i++) {
+                        dst[i * comps + 0] = sv_f32_to_f16(tmp_f[i * 4 + 0]);
+                        if (comps == 2) dst[i * comps + 1] = sv_f32_to_f16(tmp_f[i * 4 + 1]);
+                    }
+                }
+                free(tmp_f);
+            }
         } else {
-            size_t count = (size_t)lw * (size_t)lh;
             uint8_t *tmp = (uint8_t *)malloc(count * 4);
             if (tmp) {
                 glReadPixels(0, 0, lw, lh, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
@@ -2560,12 +3489,23 @@ static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum t
                         dst[i * 3 + 1] = tmp[i * 4 + 1];
                         dst[i * 3 + 2] = tmp[i * 4 + 2];
                     }
+                } else if (format == GL_RED && type == GL_UNSIGNED_BYTE) {
+                    uint8_t *dst = (uint8_t *)pixels;
+                    for (size_t i = 0; i < count; i++)
+                        dst[i] = tmp[i * 4 + 0];
+                } else if (format == GL_RG && type == GL_UNSIGNED_BYTE) {
+                    uint8_t *dst = (uint8_t *)pixels;
+                    for (size_t i = 0; i < count; i++) {
+                        dst[i * 2 + 0] = tmp[i * 4 + 0];
+                        dst[i * 2 + 1] = tmp[i * 4 + 1];
+                    }
                 } else {
                     memcpy(pixels, tmp, count * 4);
                 }
                 free(tmp);
             }
         }
+        while (glGetError() != GL_NO_ERROR) {}
         glPixelStorei(GL_PACK_ALIGNMENT, prev_pack);
     }
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
@@ -2581,6 +3521,61 @@ static void sv_glGetCompressedTexImage(GLenum target, GLint level, void *img) {
     (void)target;
     (void)level;
     (void)img;
+}
+
+// ---- Self-Healing Shader Compiler & Program Linker --------------------------
+
+#define SV_SHADER_SLOTS 2048
+#define SV_PROG_SLOTS   1024
+
+typedef struct {
+    GLuint id;
+    int is_fragment;
+    int compiled_ver; // 300 or 100
+    char *orig_src;
+} SvShaderRec;
+
+typedef struct {
+    GLuint id;
+    GLuint shaders[4];
+    int count;
+} SvProgRec;
+
+static SvShaderRec g_shader_recs[SV_SHADER_SLOTS];
+static SvProgRec g_prog_recs[SV_PROG_SLOTS];
+
+static SvShaderRec *shader_rec_find(GLuint id, int create) {
+    if (!id) return NULL;
+    SvShaderRec *empty = NULL;
+    for (int i = 0; i < SV_SHADER_SLOTS; i++) {
+        if (g_shader_recs[i].id == id)
+            return &g_shader_recs[i];
+        if (!empty && g_shader_recs[i].id == 0)
+            empty = &g_shader_recs[i];
+    }
+    if (create && empty) {
+        memset(empty, 0, sizeof(*empty));
+        empty->id = id;
+        return empty;
+    }
+    return NULL;
+}
+
+static SvProgRec *prog_rec_find(GLuint id, int create) {
+    if (!id) return NULL;
+    SvProgRec *empty = NULL;
+    for (int i = 0; i < SV_PROG_SLOTS; i++) {
+        if (g_prog_recs[i].id == id)
+            return &g_prog_recs[i];
+        if (!empty && g_prog_recs[i].id == 0)
+            empty = &g_prog_recs[i];
+    }
+    if (create && empty) {
+        memset(empty, 0, sizeof(*empty));
+        empty->id = id;
+        return empty;
+    }
+    return NULL;
 }
 
 static void sv_glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length) {
@@ -2610,13 +3605,187 @@ static void sv_glShaderSource(GLuint shader, GLsizei count, const GLchar *const 
 
     GLint stype = 0;
     glGetShaderiv(shader, GL_SHADER_TYPE, &stype);
-    char *sanitized = sv_sanitize_glsl_for_gles(joined, stype == GL_FRAGMENT_SHADER);
-    free(joined);
+    int is_frag = (stype == GL_FRAGMENT_SHADER);
+
+    int auto_repair = atomic_load(&g_auto_repair_shaders);
+    char *sanitized = auto_repair
+        ? sv_sanitize_glsl_for_gles(joined, is_frag)
+        : sv_sanitize_glsl_for_gles100(joined, is_frag);
+
+    SvShaderRec *rec = shader_rec_find(shader, 1);
+    if (rec) {
+        free(rec->orig_src);
+        rec->orig_src = joined;
+        rec->is_fragment = is_frag;
+        rec->compiled_ver = (sanitized && strncmp(sanitized, "#version 300 es", 15) == 0) ? 300 : 100;
+    } else {
+        free(joined);
+    }
+
     if (sanitized) {
+        atomic_fetch_add(&g_shaders_translated, 1);
         const GLchar *srcPtr = sanitized;
         glShaderSource(shader, 1, &srcPtr, NULL);
         free(sanitized);
     }
+}
+
+static void sv_glCompileShader(GLuint shader) {
+    glCompileShader(shader);
+    GLint ok = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (ok == GL_TRUE)
+        return;
+
+    char err_log[512] = {0};
+    glGetShaderInfoLog(shader, (GLsizei)sizeof(err_log) - 1, NULL, err_log);
+    SvShaderRec *rec = shader_rec_find(shader, 0);
+
+    char msg[700];
+    snprintf(msg, sizeof(msg), "gl_shim: shader %u (%s ES%d) compile failed: %.420s",
+             (unsigned)shader,
+             (rec && rec->is_fragment) ? "FS" : "VS",
+             rec ? rec->compiled_ver : 0,
+             err_log);
+    sv_bridge_log_line(msg);
+
+    if (rec && rec->orig_src && atomic_load(&g_auto_repair_shaders)) {
+        int alt_ver = (rec->compiled_ver == 300) ? 100 : 300;
+        char *alt_src = (alt_ver == 100)
+            ? sv_sanitize_glsl_for_gles100(rec->orig_src, rec->is_fragment)
+            : sv_sanitize_glsl_for_gles(rec->orig_src, rec->is_fragment);
+        if (alt_src) {
+            const GLchar *ptr = alt_src;
+            glShaderSource(shader, 1, &ptr, NULL);
+            free(alt_src);
+            glCompileShader(shader);
+            GLint ok2 = 0;
+            glGetShaderiv(shader, GL_COMPILE_STATUS, &ok2);
+            if (ok2 == GL_TRUE) {
+                rec->compiled_ver = alt_ver;
+                atomic_fetch_add(&g_shaders_repaired, 1);
+                snprintf(msg, sizeof(msg), "gl_shim: shader %u (%s) AUTO-REPAIRED via ES%d fallback!",
+                         (unsigned)shader, rec->is_fragment ? "FS" : "VS", alt_ver);
+                sv_bridge_log_line(msg);
+                return;
+            }
+            char err_log2[384] = {0};
+            glGetShaderInfoLog(shader, (GLsizei)sizeof(err_log2) - 1, NULL, err_log2);
+            snprintf(msg, sizeof(msg), "gl_shim: shader %u ES%d fallback also failed: %.300s",
+                     (unsigned)shader, alt_ver, err_log2);
+            sv_bridge_log_line(msg);
+        }
+    }
+    atomic_fetch_add(&g_shaders_failed, 1);
+}
+
+static void sv_glDeleteShader(GLuint shader) {
+    SvShaderRec *rec = shader_rec_find(shader, 0);
+    if (rec) {
+        free(rec->orig_src);
+        memset(rec, 0, sizeof(*rec));
+    }
+    glDeleteShader(shader);
+}
+
+static void sv_glAttachShader(GLuint program, GLuint shader) {
+    SvProgRec *prec = prog_rec_find(program, 1);
+    if (prec) {
+        int found = 0;
+        for (int i = 0; i < prec->count; i++) {
+            if (prec->shaders[i] == shader) { found = 1; break; }
+        }
+        if (!found && prec->count < 4)
+            prec->shaders[prec->count++] = shader;
+    }
+    glAttachShader(program, shader);
+}
+
+static void sv_glDetachShader(GLuint program, GLuint shader) {
+    SvProgRec *prec = prog_rec_find(program, 0);
+    if (prec) {
+        for (int i = 0; i < prec->count; i++) {
+            if (prec->shaders[i] == shader) {
+                prec->shaders[i] = prec->shaders[prec->count - 1];
+                prec->count--;
+                break;
+            }
+        }
+    }
+    glDetachShader(program, shader);
+}
+
+static void sv_glDeleteProgram(GLuint program) {
+    SvProgRec *prec = prog_rec_find(program, 0);
+    if (prec)
+        memset(prec, 0, sizeof(*prec));
+    glDeleteProgram(program);
+}
+
+static void sv_glLinkProgram(GLuint program) {
+    SvProgRec *prec = prog_rec_find(program, 0);
+    if (prec && prec->count >= 2 && atomic_load(&g_auto_repair_shaders)) {
+        int has100 = 0, has300 = 0;
+        for (int i = 0; i < prec->count; i++) {
+            SvShaderRec *sr = shader_rec_find(prec->shaders[i], 0);
+            if (!sr) continue;
+            if (sr->compiled_ver == 100) has100 = 1;
+            else if (sr->compiled_ver == 300) has300 = 1;
+        }
+        // Automatically align mismatched VS/FS versions (e.g. ES300 SpriteEffect VS + ES100 fallback FS)
+        // so glLinkProgram NEVER fails with version mismatch!
+        if (has100 && has300) {
+            for (int i = 0; i < prec->count; i++) {
+                SvShaderRec *sr = shader_rec_find(prec->shaders[i], 0);
+                if (sr && sr->compiled_ver == 300 && sr->orig_src) {
+                    char *es100 = sv_sanitize_glsl_for_gles100(sr->orig_src, sr->is_fragment);
+                    if (es100) {
+                        const GLchar *ptr = es100;
+                        glShaderSource(sr->id, 1, &ptr, NULL);
+                        free(es100);
+                        glCompileShader(sr->id);
+                        GLint ok = 0;
+                        glGetShaderiv(sr->id, GL_COMPILE_STATUS, &ok);
+                        if (ok == GL_TRUE) {
+                            sr->compiled_ver = 100;
+                            atomic_fetch_add(&g_shaders_repaired, 1);
+                            char msg[160];
+                            snprintf(msg, sizeof(msg),
+                                     "gl_shim: program %u aligned %s shader %u ES300->ES100 for link compatibility",
+                                     (unsigned)program, sr->is_fragment ? "FS" : "VS", (unsigned)sr->id);
+                            sv_bridge_log_line(msg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    glLinkProgram(program);
+    GLint ok = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (ok != GL_TRUE) {
+        char logbuf[512] = {0};
+        glGetProgramInfoLog(program, (GLsizei)sizeof(logbuf) - 1, NULL, logbuf);
+        char msg[640];
+        snprintf(msg, sizeof(msg), "gl_shim: program %u link failed: %.420s", (unsigned)program, logbuf);
+        sv_bridge_log_line(msg);
+        atomic_fetch_add(&g_shaders_failed, 1);
+    }
+}
+
+static void sv_glPushDebugGroup(GLenum source, GLuint id, GLsizei length, const GLchar *message) {
+    (void)source; (void)id; (void)length; (void)message;
+}
+static void sv_glPopDebugGroup(void) {}
+static void sv_glObjectLabel(GLenum identifier, GLuint name, GLsizei length, const GLchar *label) {
+    (void)identifier; (void)name; (void)length; (void)label;
+}
+static void sv_glDebugMessageCallback(void *cb, const void *userParam) {
+    (void)cb; (void)userParam;
+}
+static void sv_glDebugMessageControl(GLenum source, GLenum type, GLenum severity, GLsizei count, const GLuint *ids, GLboolean enabled) {
+    (void)source; (void)type; (void)severity; (void)count; (void)ids; (void)enabled;
 }
 
 static const GLubyte *sv_glGetString(GLenum name) {
@@ -2625,6 +3794,10 @@ static const GLubyte *sv_glGetString(GLenum name) {
             const char *real_ext = (const char *)glGetString(GL_EXTENSIONS);
             const char *extra = " GL_ARB_framebuffer_object GL_EXT_framebuffer_object"
                                 " GL_ARB_texture_float GL_ARB_half_float_pixel"
+                                " GL_EXT_color_buffer_half_float GL_EXT_color_buffer_float"
+                                " GL_OES_texture_half_float_linear GL_OES_texture_float_linear"
+                                " GL_EXT_texture_sRGB GL_EXT_framebuffer_sRGB"
+                                " GL_EXT_texture_norm16"
                                 " GL_EXT_texture_compression_s3tc GL_OES_texture_compression_S3TC"
                                 " GL_EXT_texture_compression_dxt1 GL_EXT_texture_compression_dxt3"
                                 " GL_EXT_texture_compression_dxt5";
@@ -2681,6 +3854,7 @@ typedef struct {
 
 static const GlShimEntry g_gl_shims[] = {
     { "glActiveTexture", (void *)sv_glActiveTexture },
+    { "glAttachShader", (void *)sv_glAttachShader },
     { "glBindBuffer", (void *)sv_glBindBuffer },
     { "glBindFramebuffer", (void *)sv_glBindFramebuffer },
     { "glBindFramebufferEXT", (void *)sv_glBindFramebuffer },
@@ -2690,22 +3864,39 @@ static const GlShimEntry g_gl_shims[] = {
     { "glBindVertexArrayOES", (void *)sv_glBindVertexArray },
     { "glClearDepth", (void *)sv_glClearDepth },
     { "glClearDepthf", (void *)glClearDepthf },
+    { "glCompileShader", (void *)sv_glCompileShader },
     { "glCompressedTexImage2D", (void *)sv_glCompressedTexImage2D },
     { "glCompressedTexSubImage2D", (void *)sv_glCompressedTexSubImage2D },
+    { "glDebugMessageCallback", (void *)sv_glDebugMessageCallback },
+    { "glDebugMessageControl", (void *)sv_glDebugMessageControl },
     { "glDeleteBuffers", (void *)sv_glDeleteBuffers },
     { "glDeleteFramebuffers", (void *)sv_glDeleteFramebuffers },
     { "glDeleteFramebuffersEXT", (void *)sv_glDeleteFramebuffers },
     { "glDeleteFramebuffersOES", (void *)sv_glDeleteFramebuffers },
+    { "glDeleteProgram", (void *)sv_glDeleteProgram },
+    { "glDeleteShader", (void *)sv_glDeleteShader },
     { "glDeleteTextures", (void *)sv_glDeleteTextures },
     { "glDepthRange", (void *)sv_glDepthRange },
     { "glDepthRangef", (void *)glDepthRangef },
+    { "glDetachShader", (void *)sv_glDetachShader },
     { "glDrawBuffer", (void *)sv_glDrawBuffer },
     { "glDrawBuffers", (void *)sv_glDrawBuffers },
+    { "glFramebufferTexture2D", (void *)sv_glFramebufferTexture2D },
+    { "glFramebufferTexture2DEXT", (void *)sv_glFramebufferTexture2D },
+    { "glFramebufferTexture2DOES", (void *)sv_glFramebufferTexture2D },
+    { "glGenerateMipmap", (void *)sv_glGenerateMipmap },
+    { "glGenerateMipmapEXT", (void *)sv_glGenerateMipmap },
+    { "glGenerateMipmapOES", (void *)sv_glGenerateMipmap },
     { "glGetCompressedTexImage", (void *)sv_glGetCompressedTexImage },
     { "glGetIntegerv", (void *)sv_glGetIntegerv },
     { "glGetString", (void *)sv_glGetString },
     { "glGetTexImage", (void *)sv_glGetTexImage },
+    { "glGetTexLevelParameteriv", (void *)sv_glGetTexLevelParameteriv },
+    { "glLinkProgram", (void *)sv_glLinkProgram },
+    { "glObjectLabel", (void *)sv_glObjectLabel },
     { "glPolygonMode", (void *)sv_glPolygonMode },
+    { "glPopDebugGroup", (void *)sv_glPopDebugGroup },
+    { "glPushDebugGroup", (void *)sv_glPushDebugGroup },
     { "glReadBuffer", (void *)sv_glReadBuffer },
     { "glRenderbufferStorage", (void *)sv_glRenderbufferStorage },
     { "glRenderbufferStorageEXT", (void *)sv_glRenderbufferStorage },
@@ -2715,7 +3906,9 @@ static const GlShimEntry g_gl_shims[] = {
     { "glShaderSource", (void *)sv_glShaderSource },
     { "glTexImage2D", (void *)sv_glTexImage2D },
     { "glTexParameterf", (void *)sv_glTexParameterf },
+    { "glTexParameterfv", (void *)sv_glTexParameterfv },
     { "glTexParameteri", (void *)sv_glTexParameteri },
+    { "glTexParameteriv", (void *)sv_glTexParameteriv },
     { "glTexSubImage2D", (void *)sv_glTexSubImage2D },
     { "glVertexAttribDivisor", (void *)sv_glVertexAttribDivisor },
     { "glVertexAttribDivisorARB", (void *)sv_glVertexAttribDivisor },

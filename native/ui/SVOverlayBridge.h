@@ -45,6 +45,8 @@ void sv_bridge_request_memory_purge(void);
 int sv_bridge_consume_memory_purge_request(void);
 void sv_bridge_log_line(const char *msg);
 void sv_gl_clear_etc2_cache(void);
+void sv_gl_set_auto_repair_shaders(int enabled);
+void sv_gl_get_shader_compat_stats(int *out_translated, int *out_repaired, int *out_failed, int *out_rt_protected);
 
 #ifdef __cplusplus
 }

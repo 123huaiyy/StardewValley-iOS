@@ -150,6 +150,86 @@ public static class CompatAssemblyBridge
         return loaded;
     }
 
+    public static Assembly LoadBytes(byte[] rawAssembly) => LoadBytes(rawAssembly, null);
+
+    public static Assembly LoadBytes(byte[] rawAssembly, byte[]? rawSymbols)
+    {
+        if (rawAssembly == null || rawAssembly.Length == 0)
+            return rawSymbols != null ? Assembly.Load(rawAssembly!, rawSymbols) : Assembly.Load(rawAssembly!);
+
+        try
+        {
+            string modId = SmapiRuntimeHooks.ActiveModId ?? "mem-mod";
+            string origDir = !string.IsNullOrWhiteSpace(SmapiRuntimeHooks.ActiveModDir)
+                ? SmapiRuntimeHooks.ActiveModDir!
+                : ModControlStore.ModsDir;
+            string synthOrig = Path.Combine(origDir, $"{modId}_mem_{rawAssembly.Length}.dll");
+            CompatRewriteResult rewrite = ModCompatRewriter.PrepareAssemblyFromBytes(modId, synthOrig, rawAssembly);
+            SmapiRuntimeHooks.MergeRewriteIntoReport(modId, rewrite);
+            if (!string.IsNullOrWhiteSpace(rewrite.LoadedPath) && File.Exists(rewrite.LoadedPath))
+            {
+                Assembly loaded = Assembly.LoadFrom(rewrite.LoadedPath);
+                RegisterLoadedAssembly(loaded, synthOrig);
+                return loaded;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[SVMono] AutoCompat LoadBytes fallback: {ex.Message}");
+        }
+        return rawSymbols != null ? Assembly.Load(rawAssembly, rawSymbols) : Assembly.Load(rawAssembly);
+    }
+
+    public static Assembly LoadFromStream(AssemblyLoadContext context, Stream assemblyStream)
+        => LoadFromStream(context, assemblyStream, null);
+
+    public static Assembly LoadFromStream(AssemblyLoadContext context, Stream assemblyStream, Stream? symbolsStream)
+    {
+        if (assemblyStream == null)
+            return symbolsStream != null ? context.LoadFromStream(assemblyStream!, symbolsStream) : context.LoadFromStream(assemblyStream!);
+
+        byte[] raw = ReadStreamToBytes(assemblyStream);
+        try
+        {
+            string modId = SmapiRuntimeHooks.ActiveModId ?? "stream-mod";
+            string origDir = !string.IsNullOrWhiteSpace(SmapiRuntimeHooks.ActiveModDir)
+                ? SmapiRuntimeHooks.ActiveModDir!
+                : ModControlStore.ModsDir;
+            string synthOrig = Path.Combine(origDir, $"{modId}_stream_{raw.Length}.dll");
+            CompatRewriteResult rewrite = ModCompatRewriter.PrepareAssemblyFromBytes(modId, synthOrig, raw);
+            SmapiRuntimeHooks.MergeRewriteIntoReport(modId, rewrite);
+            if (!string.IsNullOrWhiteSpace(rewrite.LoadedPath) && File.Exists(rewrite.LoadedPath))
+            {
+                Assembly loaded = context.LoadFromAssemblyPath(rewrite.LoadedPath);
+                RegisterLoadedAssembly(loaded, synthOrig);
+                return loaded;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[SVMono] AutoCompat LoadFromStream fallback: {ex.Message}");
+        }
+
+        using var ms = new MemoryStream(raw, writable: false);
+        return symbolsStream != null ? context.LoadFromStream(ms, symbolsStream) : context.LoadFromStream(ms);
+    }
+
+    private static byte[] ReadStreamToBytes(Stream stream)
+    {
+        if (stream is MemoryStream existing && existing.TryGetBuffer(out ArraySegment<byte> seg))
+        {
+            int offset = (int)existing.Position;
+            int len = Math.Max(0, seg.Count - offset);
+            byte[] copy = new byte[len];
+            Buffer.BlockCopy(seg.Array!, seg.Offset + offset, copy, 0, len);
+            existing.Position = existing.Length;
+            return copy;
+        }
+        using var ms = new MemoryStream();
+        stream.CopyTo(ms);
+        return ms.ToArray();
+    }
+
     private static string NormalizeSeparators(string path) => path.Replace('\\', '/');
     private static string TrimTrailingSlash(string path) => path.Length > 1 ? path.TrimEnd('/') : path;
 }
@@ -279,6 +359,25 @@ public static class CompatFileIo
     public static void WriteAllText(string path, string? contents) => File.WriteAllText(NormalizeWritePath(path), contents);
     public static void WriteAllText(string path, string? contents, Encoding encoding) => File.WriteAllText(NormalizeWritePath(path), contents, encoding);
     public static void WriteAllBytes(string path, byte[] bytes) => File.WriteAllBytes(NormalizeWritePath(path), bytes);
+    public static void WriteAllLines(string path, string[] contents) => File.WriteAllLines(NormalizeWritePath(path), contents);
+    public static void WriteAllLines(string path, IEnumerable<string> contents) => File.WriteAllLines(NormalizeWritePath(path), contents);
+    public static void WriteAllLines(string path, IEnumerable<string> contents, Encoding encoding) => File.WriteAllLines(NormalizeWritePath(path), contents, encoding);
+    public static void AppendAllText(string path, string? contents) => File.AppendAllText(NormalizeWritePath(path), contents);
+    public static void AppendAllText(string path, string? contents, Encoding encoding) => File.AppendAllText(NormalizeWritePath(path), contents, encoding);
+    public static Task<string> ReadAllTextAsync(string path, CancellationToken ct) => File.ReadAllTextAsync(NormalizeReadPath(path), ct);
+    public static Task<string> ReadAllTextAsync(string path, Encoding encoding, CancellationToken ct) => File.ReadAllTextAsync(NormalizeReadPath(path), encoding, ct);
+    public static Task<byte[]> ReadAllBytesAsync(string path, CancellationToken ct) => File.ReadAllBytesAsync(NormalizeReadPath(path), ct);
+    public static Task<string[]> ReadAllLinesAsync(string path, CancellationToken ct) => File.ReadAllLinesAsync(NormalizeReadPath(path), ct);
+    public static Task WriteAllTextAsync(string path, string? contents, CancellationToken ct) => File.WriteAllTextAsync(NormalizeWritePath(path), contents, ct);
+    public static Task WriteAllBytesAsync(string path, byte[] bytes, CancellationToken ct) => File.WriteAllBytesAsync(NormalizeWritePath(path), bytes, ct);
+    public static void FileCopy(string sourceFileName, string destFileName) => File.Copy(NormalizeReadPath(sourceFileName), NormalizeWritePath(destFileName));
+    public static void FileCopy(string sourceFileName, string destFileName, bool overwrite) => File.Copy(NormalizeReadPath(sourceFileName), NormalizeWritePath(destFileName), overwrite);
+    public static void FileMove(string sourceFileName, string destFileName) => File.Move(NormalizeReadPath(sourceFileName), NormalizeWritePath(destFileName));
+    public static void FileMove(string sourceFileName, string destFileName, bool overwrite) => File.Move(NormalizeReadPath(sourceFileName), NormalizeWritePath(destFileName), overwrite);
+    public static void FileDelete(string path) => File.Delete(NormalizeReadPath(path));
+    public static DateTime GetLastWriteTime(string path) => File.GetLastWriteTime(NormalizeReadPath(path));
+    public static DateTime GetLastWriteTimeUtc(string path) => File.GetLastWriteTimeUtc(NormalizeReadPath(path));
+    public static FileAttributes GetAttributes(string path) => File.GetAttributes(NormalizeReadPath(path));
     public static string[] GetFiles(string path) => Directory.GetFiles(NormalizeReadPath(path));
     public static string[] GetFiles(string path, string searchPattern) => Directory.GetFiles(NormalizeReadPath(path), searchPattern);
     public static string[] GetFiles(string path, string searchPattern, SearchOption searchOption) => Directory.GetFiles(NormalizeReadPath(path), searchPattern, searchOption);
@@ -288,9 +387,24 @@ public static class CompatFileIo
     public static IEnumerable<string> EnumerateFiles(string path) => Directory.EnumerateFiles(NormalizeReadPath(path));
     public static IEnumerable<string> EnumerateFiles(string path, string searchPattern) => Directory.EnumerateFiles(NormalizeReadPath(path), searchPattern);
     public static IEnumerable<string> EnumerateFiles(string path, string searchPattern, SearchOption searchOption) => Directory.EnumerateFiles(NormalizeReadPath(path), searchPattern, searchOption);
+    public static IEnumerable<string> EnumerateDirectories(string path) => Directory.EnumerateDirectories(NormalizeReadPath(path));
+    public static IEnumerable<string> EnumerateDirectories(string path, string searchPattern) => Directory.EnumerateDirectories(NormalizeReadPath(path), searchPattern);
+    public static IEnumerable<string> EnumerateDirectories(string path, string searchPattern, SearchOption searchOption) => Directory.EnumerateDirectories(NormalizeReadPath(path), searchPattern, searchOption);
+    public static IEnumerable<string> EnumerateFileSystemEntries(string path) => Directory.EnumerateFileSystemEntries(NormalizeReadPath(path));
+    public static IEnumerable<string> EnumerateFileSystemEntries(string path, string searchPattern) => Directory.EnumerateFileSystemEntries(NormalizeReadPath(path), searchPattern);
+    public static IEnumerable<string> EnumerateFileSystemEntries(string path, string searchPattern, SearchOption searchOption) => Directory.EnumerateFileSystemEntries(NormalizeReadPath(path), searchPattern, searchOption);
     public static DirectoryInfo CreateDirectory(string path) => Directory.CreateDirectory(NormalizeWritePath(path));
+    public static void DirectoryDelete(string path) => Directory.Delete(NormalizeReadPath(path));
+    public static void DirectoryDelete(string path, bool recursive) => Directory.Delete(NormalizeReadPath(path), recursive);
+    public static void DirectoryMove(string sourceDirName, string destDirName) => Directory.Move(NormalizeReadPath(sourceDirName), NormalizeWritePath(destDirName));
     public static FileInfo NewFileInfo(string fileName) => new FileInfo(NormalizeReadPath(fileName));
     public static DirectoryInfo NewDirectoryInfo(string path) => new DirectoryInfo(NormalizeReadPath(path));
+    public static StreamReader NewStreamReader(string path) => new StreamReader(NormalizeReadPath(path));
+    public static StreamReader NewStreamReader(string path, Encoding encoding) => new StreamReader(NormalizeReadPath(path), encoding);
+    public static StreamReader NewStreamReader(string path, bool detectEncodingFromByteOrderMarks) => new StreamReader(NormalizeReadPath(path), detectEncodingFromByteOrderMarks);
+    public static StreamWriter NewStreamWriter(string path) => new StreamWriter(NormalizeWritePath(path));
+    public static StreamWriter NewStreamWriter(string path, bool append) => new StreamWriter(NormalizeWritePath(path), append);
+    public static StreamWriter NewStreamWriter(string path, bool append, Encoding encoding) => new StreamWriter(NormalizeWritePath(path), append, encoding);
     public static FileStream NewFileStream(string path, FileMode mode) =>
         new FileStream(mode is FileMode.Open ? NormalizeReadPath(path) : NormalizeWritePath(path), mode);
     public static FileStream NewFileStream(string path, FileMode mode, FileAccess access) =>
@@ -300,6 +414,20 @@ public static class CompatFileIo
     public static string Combine2(string path1, string path2) => Path.Combine(NormalizeSeparators(path1), NormalizeSeparators(path2));
     public static string Combine3(string path1, string path2, string path3) => Path.Combine(NormalizeSeparators(path1), NormalizeSeparators(path2), NormalizeSeparators(path3));
     public static string Combine4(string path1, string path2, string path3, string path4) => Path.Combine(NormalizeSeparators(path1), NormalizeSeparators(path2), NormalizeSeparators(path3), NormalizeSeparators(path4));
+    public static string CombineArray(string[] paths)
+    {
+        if (paths == null || paths.Length == 0)
+            return Path.Combine(paths ?? Array.Empty<string>());
+        string[] norm = new string[paths.Length];
+        for (int i = 0; i < paths.Length; i++)
+            norm[i] = NormalizeSeparators(paths[i]);
+        return Path.Combine(norm);
+    }
+    public static string? PathGetDirectoryName(string? path) => path == null ? null : Path.GetDirectoryName(NormalizeSeparators(path));
+    public static string? PathGetFileName(string? path) => path == null ? null : Path.GetFileName(NormalizeSeparators(path));
+    public static string? PathGetFileNameWithoutExtension(string? path) => path == null ? null : Path.GetFileNameWithoutExtension(NormalizeSeparators(path));
+    public static string? PathGetExtension(string? path) => path == null ? null : Path.GetExtension(NormalizeSeparators(path));
+    public static string PathGetFullPath(string path) => Path.GetFullPath(NormalizeSeparators(path));
 }
 
 /// <summary>
@@ -429,4 +557,185 @@ public static class CompatDesktopStubs
     public static void NoOpVoid() { }
     public static void NoOpBool(bool _) { }
     public static void NoOpSetApartmentState(Thread? _, ApartmentState __) { }
+    public static IntPtr SafeGetMainWindowHandle(Process? _) => IntPtr.Zero;
+    public static string SafeGetMainWindowTitle(Process? _) => "Stardew Valley";
+    public static Process[] SafeGetProcessesByName(string? _) => Array.Empty<Process>();
+    public static Process[] SafeGetProcesses() => Array.Empty<Process>();
+    public static void SafeSetEnvironmentVariable(string variable, string? value, EnvironmentVariableTarget _)
+    {
+        try { Environment.SetEnvironmentVariable(variable, value); } catch { }
+    }
+    public static object? SafeRegistryGetValue(string? _key, string? _valueName, object? defaultValue) => defaultValue;
+    public static void NoOpSetCursor(object? _) { }
+    public static void NoOpSetWindowTitle(object? _, string? __) { }
+    public static void NoOpSetWindowBool(object? _, bool __) { }
+}
+
+/// <summary>
+/// Graphics, Shader &amp; RenderTarget runtime compatibility bridge (inspired by StS2 AutoCompat v11
+/// CompatRenderingShims): marks every MonoGame RenderTarget2D to protect it from ETC2 compression,
+/// syncs the AutoRepairShaders toggle into native gl_shim.c, and audits MGFX shader profiles (OpenGL vs DX11).
+/// </summary>
+public static class CompatGraphicsShims
+{
+    [DllImport("__Internal", EntryPoint = "sv_gl_mark_render_target")]
+    private static extern void NativeMarkRenderTarget(uint texId);
+
+    [DllImport("__Internal", EntryPoint = "sv_gl_set_auto_repair_shaders")]
+    private static extern void NativeSetAutoRepairShaders(int enabled);
+
+    [DllImport("__Internal", EntryPoint = "sv_gl_get_shader_compat_stats")]
+    private static extern void NativeGetShaderCompatStats(out int translated, out int repaired, out int failed, out int rtProtected);
+
+    public static void SyncShaderRepairSetting()
+    {
+        if (!OperatingSystem.IsIOS())
+            return;
+        try
+        {
+            bool enabled = ModControlStore.LoadConfig().AutoRepairShaders;
+            NativeSetAutoRepairShaders(enabled ? 1 : 0);
+        }
+        catch { }
+    }
+
+    public static void OnRenderTargetCreated(int glTexture)
+    {
+        if (glTexture <= 0 || !OperatingSystem.IsIOS())
+            return;
+        try
+        {
+            NativeMarkRenderTarget((uint)glTexture);
+        }
+        catch { }
+    }
+
+    public static void GetShaderStats(out int translated, out int repaired, out int failed, out int rtProtected)
+    {
+        translated = 0; repaired = 0; failed = 0; rtProtected = 0;
+        if (!OperatingSystem.IsIOS())
+            return;
+        try
+        {
+            NativeGetShaderCompatStats(out translated, out repaired, out failed, out rtProtected);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Inspects raw MGFX or XNB-wrapped Effect bytes for MonoGame's "MGFX" signature and profile byte:
+    ///   0 = OpenGL (GLSL text — supported natively via our unified GLES 3.00 translator)
+    ///   1 = DirectX 11 (DXBC bytecode — desktop-Windows DX11 only)
+    /// Returns true if an MGFX header was located.
+    /// </summary>
+    public static bool TryInspectMgfxProfile(ReadOnlySpan<byte> bytes, out byte profile)
+    {
+        profile = 0xFF;
+        if (bytes.Length < 6)
+            return false;
+
+        int limit = Math.Min(bytes.Length - 6, 256);
+        for (int i = 0; i <= limit; i++)
+        {
+            if (bytes[i] == (byte)'M' && bytes[i + 1] == (byte)'G' &&
+                bytes[i + 2] == (byte)'F' && bytes[i + 3] == (byte)'X')
+            {
+                // Header layout: 'M','G','F','X', version (byte), profile (byte: 0=OpenGL, 1=DirectX_11)
+                byte ver = bytes[i + 4];
+                byte prof = bytes[i + 5];
+                if (ver >= 1 && ver <= 20 && prof <= 2)
+                {
+                    profile = prof;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Called at runtime when MonoGame constructs an Effect from bytecode so any DX11-only mod shader
+    /// produces a clear Chinese diagnostic instead of a cryptic profile exception.
+    /// </summary>
+    public static void AuditEffectBytes(byte[]? effectCode)
+    {
+        if (effectCode == null || effectCode.Length < 6)
+            return;
+        if (TryInspectMgfxProfile(effectCode, out byte profile) && profile == 1)
+        {
+            string modId = SmapiRuntimeHooks.ActiveModId ?? "runtime";
+            string msg = "检测到 DirectX 11 (DXBC) 着色器字节码；iOS/macOS 需使用 DesktopGL (OpenGL) 编译的着色器文件";
+            Console.WriteLine($"[SVMono.Shader] WARNING ({modId}): {msg}");
+            if (!string.IsNullOrWhiteSpace(SmapiRuntimeHooks.ActiveModId))
+            {
+                ModCompatEntry entry = ModControlStore.GetOrCreateReportEntry(SmapiRuntimeHooks.ActiveModId!);
+                if (!entry.Warnings.Contains(msg))
+                    entry.Warnings.Add(msg);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fast header-only scan of a mod's directory for compiled MGFX shaders (.fxb / .mgfx / .mgfxo / .xnb).
+    /// Records shader compatibility protection &amp; any DX11-only shader warnings into mods_compat_report.json.
+    /// </summary>
+    public static (int OpenGlShaders, int DirectXShaders) ScanModShaderAssets(string? modId, string? modDir)
+    {
+        int oglCount = 0;
+        int dxCount = 0;
+        if (string.IsNullOrWhiteSpace(modDir) || !Directory.Exists(modDir))
+            return (0, 0);
+
+        try
+        {
+            byte[] headerBuf = new byte[256];
+            int checkedFiles = 0;
+            foreach (string file in Directory.EnumerateFiles(modDir, "*.*", SearchOption.AllDirectories))
+            {
+                if (file.Contains(ModControlStore.CacheFolderName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string ext = Path.GetExtension(file);
+                if (!ext.Equals(".fxb", StringComparison.OrdinalIgnoreCase) &&
+                    !ext.Equals(".mgfx", StringComparison.OrdinalIgnoreCase) &&
+                    !ext.Equals(".mgfxo", StringComparison.OrdinalIgnoreCase) &&
+                    !ext.Equals(".xnb", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (++checkedFiles > 128)
+                    break;
+
+                try
+                {
+                    using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    int read = fs.Read(headerBuf, 0, headerBuf.Length);
+                    if (read >= 6 && TryInspectMgfxProfile(headerBuf.AsSpan(0, read), out byte prof))
+                    {
+                        if (prof == 0) oglCount++;
+                        else if (prof == 1) dxCount++;
+                    }
+                }
+                catch { }
+            }
+
+            if (!string.IsNullOrWhiteSpace(modId) && (oglCount > 0 || dxCount > 0))
+            {
+                ModCompatEntry entry = ModControlStore.GetOrCreateReportEntry(modId!);
+                if (oglCount > 0)
+                {
+                    string note = $"检测到 {oglCount} 个自定义着色器（已启用 GLES 3.0 通用转译与渲染目标自愈保护）";
+                    if (!entry.Actions.Contains(note))
+                        entry.Actions.Add(note);
+                }
+                if (dxCount > 0)
+                {
+                    string warn = $"检测到 {dxCount} 个 DirectX 11 专用着色器（iOS/macOS 需 OpenGL 版着色器，部分特效可能自动回退）";
+                    if (!entry.Warnings.Contains(warn))
+                        entry.Warnings.Add(warn);
+                }
+            }
+        }
+        catch { }
+
+        return (oglCount, dxCount);
+    }
 }

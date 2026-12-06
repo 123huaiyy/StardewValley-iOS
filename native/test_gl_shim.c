@@ -133,33 +133,124 @@ int main(void) {
     sv_dxt5_decode_rgba(dxt5, 4, 4, rgba);
     check(rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 255 && rgba[3] == 200, "DXT5 blue + interpolated alpha decoded accurately");
 
-    // 4. GLSL sanitizer: MonoGame built-in GL_ES shader promotes mediump float -> highp float (fixes FP16 UV snapping)
-    const char *mg_frag = "#ifdef GL_ES\nprecision mediump float;\nprecision mediump int;\n#endif\nvarying vec4 vTexCoord0;\nvoid main() { gl_FragColor = vTexCoord0; }\n";
+    // 4. Unified GLSL ES 3.00 translator: MonoGame built-in SpriteEffect FS & VS -> #version 300 es
+    //    (attribute->in, varying->out/in, gl_FragColor->sv_FragColor, mediump float & int -> highp)
+    const char *mg_frag =
+        "#ifdef GL_ES\n"
+        "precision mediump float;\n"
+        "precision mediump int;\n"
+        "#endif\n"
+        "uniform sampler2D ps_s0;\n"
+        "varying mediump vec4 vFrontColor;\n"
+        "varying vec4 vTexCoord0;\n"
+        "#define ps_oC0 gl_FragColor\n"
+        "void main() { ps_oC0 = texture2D(ps_s0, vTexCoord0.xy) * vFrontColor; }\n";
     char *s1 = sv_sanitize_glsl_for_gles(mg_frag, 1);
-    check(s1 != NULL && strstr(s1, "GL_FRAGMENT_PRECISION_HIGH") != NULL && strstr(s1, "precision highp float;") != NULL &&
-          strstr(s1, "varying vec4 vTexCoord0;") != NULL,
-          "MonoGame SpriteEffect GL_ES fragment shader promoted from FP16 mediump to FP32 highp float");
+    check(s1 != NULL &&
+          strncmp(s1, "#version 300 es\n", 16) == 0 &&
+          strstr(s1, "precision highp float;") != NULL &&
+          strstr(s1, "precision highp int;") != NULL &&
+          strstr(s1, "precision mediump float;") == NULL &&
+          strstr(s1, "precision mediump int;") == NULL &&
+          strstr(s1, "layout(location = 0) out vec4 sv_FragColor;") != NULL &&
+          strstr(s1, "in vec4 vFrontColor;") != NULL &&
+          strstr(s1, "in vec4 vTexCoord0;") != NULL &&
+          strstr(s1, "#define ps_oC0 sv_FragColor") != NULL &&
+          strstr(s1, "gl_FragColor") == NULL,
+          "MonoGame SpriteEffect FS unified to #version 300 es (highp float/int, in varyings, sv_FragColor)");
     free(s1);
 
-    const char *mg_vert = "#ifdef GL_ES\nprecision mediump float;\n#endif\nvoid main() { gl_Position = vec4(0.0); }\n";
+    const char *mg_vert =
+        "#ifdef GL_ES\nprecision mediump float;\n#endif\n"
+        "attribute vec4 vs_v0;\n"
+        "varying vec4 vTexCoord0;\n"
+        "void main() { vTexCoord0 = vs_v0; gl_Position = vs_v0; }\n";
     char *s1v = sv_sanitize_glsl_for_gles(mg_vert, 0);
-    check(s1v != NULL && strstr(s1v, "precision highp float;") != NULL && strstr(s1v, "precision mediump float;") == NULL,
-          "GL_ES vertex shader mediump float promoted cleanly to highp float");
+    check(s1v != NULL &&
+          strncmp(s1v, "#version 300 es\n", 16) == 0 &&
+          strstr(s1v, "in vec4 vs_v0;") != NULL &&
+          strstr(s1v, "out vec4 vTexCoord0;") != NULL &&
+          strstr(s1v, "precision mediump float;") == NULL &&
+          strstr(s1v, "sv_FragColor") == NULL,
+          "MonoGame SpriteEffect VS unified to #version 300 es (attribute->in, varying->out, no FragColor)");
     free(s1v);
 
-    // 5. GLSL sanitizer: Desktop #version 120 fragment shader stripped + highp precision injected
-    const char *desk120 = "#version 120\nuniform sampler2D tex;\nvoid main() { gl_FragColor = texture2D(tex, vec2(0.0)); }\n";
-    char *s2 = sv_sanitize_glsl_for_gles(desk120, 1);
-    check(s2 != NULL && strstr(s2, "#version 120") == NULL && strstr(s2, "precision highp float") != NULL,
-          "Desktop #version 120 fragment shader converted for GLES with highp float");
+    // 5. Desktop GLSL 120 / ps_3_0 lighting & Radiance shader:
+    //    strips #version 120 & #extension GL_ARB_*, strips noperspective, renames ES3 reserved word `sample`,
+    //    maps texture2DLod + MRT gl_FragData[0..1] -> layout(location=0/1) out vec4 sv_FragData_0/1!
+    const char *rad_mrt =
+        "#version 120\n"
+        "#extension GL_ARB_shader_texture_lod : enable\n"
+        "#extension GL_EXT_draw_buffers : require\n"
+        "uniform sampler2D ps_s0;\n"
+        "uniform int steps;\n"
+        "noperspective varying vec2 v_uv;\n"
+        "#define ps_oC0 gl_FragData[0]\n"
+        "#define ps_oC1 gl_FragData[1]\n"
+        "void main() {\n"
+        "  vec4 sample = vec4(0.0);\n"
+        "  for (int i = 0; i < steps; i++) { sample += texture2DLod(ps_s0, v_uv, float(i)); }\n"
+        "  ps_oC0 = sample;\n"
+        "  ps_oC1 = vec4(dFdx(v_uv.x), dFdy(v_uv.y), 0.0, 1.0);\n"
+        "}\n";
+    char *s2 = sv_sanitize_glsl_for_gles(rad_mrt, 1);
+    check(s2 != NULL &&
+          strncmp(s2, "#version 300 es\n", 16) == 0 &&
+          strstr(s2, "#version 120") == NULL &&
+          strstr(s2, "GL_ARB_shader_texture_lod") == NULL &&
+          strstr(s2, "GL_EXT_draw_buffers") == NULL &&
+          strstr(s2, "noperspective") == NULL &&
+          strstr(s2, "in vec2 v_uv;") != NULL &&
+          strstr(s2, "layout(location = 0) out vec4 sv_FragData_0;") != NULL &&
+          strstr(s2, "layout(location = 1) out vec4 sv_FragData_1;") != NULL &&
+          strstr(s2, "#define ps_oC0 sv_FragData_0") != NULL &&
+          strstr(s2, "#define ps_oC1 sv_FragData_1") != NULL &&
+          strstr(s2, "vec4 sv_id_sample = vec4(0.0);") != NULL &&
+          strstr(s2, "ps_oC0 = sv_id_sample;") != NULL &&
+          strstr(s2, "#define texture2DLod textureLod") != NULL,
+          "Desktop ps_3_0 / Radiance MRT shader cleanly translated to #version 300 es with reserved-word safety");
     free(s2);
 
-    // 6. GLSL sanitizer: Desktop #version 330 core -> #version 300 es + precision highp
-    const char *desk330 = "#version 330 core\nout vec4 fragColor;\nvoid main() { fragColor = vec4(1.0); }\n";
+    // 6. Desktop #version 330 core with explicit out vec4 + layout(origin_upper_left) gl_FragCoord
+    const char *desk330 =
+        "#version 330 core\n"
+        "layout(origin_upper_left) in vec4 gl_FragCoord;\n"
+        "out vec4 fragColor;\n"
+        "void main() { fragColor = vec4(1.0); }\n";
     char *s3 = sv_sanitize_glsl_for_gles(desk330, 1);
-    check(s3 != NULL && strncmp(s3, "#version 300 es", 15) == 0 && strstr(s3, "precision highp float") != NULL,
-          "Desktop #version 330 core upgraded to #version 300 es");
+    check(s3 != NULL &&
+          strncmp(s3, "#version 300 es\n", 16) == 0 &&
+          strstr(s3, "origin_upper_left") == NULL &&
+          strstr(s3, "sv_FragColor") == NULL &&
+          strstr(s3, "out vec4 fragColor;") != NULL,
+          "Desktop #version 330 core keeps explicit out vec4 and strips unsupported gl_FragCoord layout");
     free(s3);
+
+    // 6b. Rare `uniform sampler2D texture;` collision safely routes to ES 1.00 fallback (preserves uniform location!)
+    const char *uni_tex =
+        "#version 120\n"
+        "uniform sampler2D texture;\n"
+        "varying vec2 uv;\n"
+        "void main() { gl_FragColor = texture2D(texture, uv); }\n";
+    char *s4 = sv_sanitize_glsl_for_gles(uni_tex, 1);
+    check(s4 != NULL &&
+          strncmp(s4, "#version 100\n", 13) == 0 &&
+          strstr(s4, "uniform sampler2D texture;") != NULL &&
+          strstr(s4, "precision highp float;") != NULL,
+          "Rare `uniform sampler2D texture;` shader safely routes to GLSL ES 1.00 fallback");
+    free(s4);
+
+    // 6c. IEEE-754 float32 <-> binary16 (FP16) conversion codec (used for HalfVector4 readback fallback)
+    check(sv_f32_to_f16(0.0f) == 0x0000 &&
+          sv_f32_to_f16(1.0f) == 0x3C00 &&
+          sv_f32_to_f16(-1.0f) == 0xBC00 &&
+          sv_f32_to_f16(0.5f) == 0x3800 &&
+          sv_f32_to_f16(2.5f) == 0x4100 &&
+          sv_f16_to_f32(0x3C00) == 1.0f &&
+          sv_f16_to_f32(0xBC00) == -1.0f &&
+          sv_f16_to_f32(0x3800) == 0.5f &&
+          sv_f16_to_f32(sv_f32_to_f16(123.5f)) == 123.5f,
+          "IEEE-754 FP32 <-> FP16 codec round-trips exact HalfFloat values cleanly");
 
     // 7. RGBA8/BGRA8 -> RGBA4444 Bayer 2x2 dither packer (VRAM 50% compression)
     uint8_t src4[2 * 2 * 4] = {

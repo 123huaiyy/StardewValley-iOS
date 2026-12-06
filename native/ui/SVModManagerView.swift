@@ -588,7 +588,7 @@ struct SVModManagerView: View {
                     Spacer()
                 }
 
-                Toggle("自动兼容修复引擎 (AutoCompat)", isOn: Binding(
+                Toggle("自动兼容修复引擎 (AutoCompat v6)", isOn: Binding(
                     get: { store.config.autoCompatEnabled },
                     set: {
                         store.config.autoCompatEnabled = $0
@@ -596,6 +596,16 @@ struct SVModManagerView: View {
                         store.statusBanner = "AutoCompat 设置已保存，重启游戏后生效"
                     }
                 ))
+                Toggle("着色器与光影自动修复 (GLES 3.0 通用转译/自愈)", isOn: Binding(
+                    get: { store.config.autoRepairShaders },
+                    set: {
+                        store.config.autoRepairShaders = $0
+                        sv_gl_set_auto_repair_shaders($0 ? 1 : 0)
+                        store.saveControlConfig()
+                        store.statusBanner = "着色器自动修复设置已保存，新加载的着色器立即生效（完全生效建议重启）"
+                    }
+                ))
+                shaderCompatSummaryRow
                 HStack {
                     Button("同步刷新") { store.reload() }
                     Spacer()
@@ -648,6 +658,25 @@ struct SVModManagerView: View {
             } header: {
                 Text("已安装模组（切换开关后重启游戏生效）")
             }
+        }
+    }
+
+    @ViewBuilder
+    private var shaderCompatSummaryRow: some View {
+        let stats: (Int32, Int32, Int32, Int32) = {
+            var tr: Int32 = 0, rep: Int32 = 0, fail: Int32 = 0, rt: Int32 = 0
+            sv_gl_get_shader_compat_stats(&tr, &rep, &fail, &rt)
+            return (tr, rep, fail, rt)
+        }()
+        HStack(spacing: 8) {
+            Image(systemName: stats.2 == 0 ? "wand.and.stars" : "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundColor(stats.2 == 0 ? .green : .orange)
+            Text("GLES 3.0 引擎：已转译 \(stats.0) 个着色器 · 自愈 \(stats.1) 次 · 保护 \(stats.3) 个渲染目标" + (stats.2 > 0 ? " · 异常 \(stats.2)" : ""))
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .monospacedDigit()
+            Spacer()
         }
     }
 

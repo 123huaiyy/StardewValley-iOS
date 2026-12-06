@@ -562,8 +562,8 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             throw new InvalidOperationException($"Expected 1 RenderApi.GL constant in LoadPlatformEntryPoints, got {esPatched}");
         Console.WriteLine("  MonoGame.Framework.dll: BoundApi = RenderApi.ES (12448)");
 
-        // Unlock OpenGL ES 3.0 core HalfFloat (GL_RGBA16F) & Float textures/render targets on Apple GPUs
-        // (fixes SDV-Radiance HalfVector4 Radiance Cascades & any shader mod using HalfVector4/Vector4 RTs).
+        // Unlock OpenGL ES 3.0 core HalfFloat (GL_RGBA16F), Float, and Normalized textures/render targets on Apple GPUs
+        // (fixes SDV-Radiance HalfVector4 Radiance Cascades & any shader mod using HalfVector4/Vector4/Normalized RTs).
         TypeDefinition? capsType = mg.MainModule.GetType("Microsoft.Xna.Framework.Graphics.GraphicsCapabilities");
         MethodDefinition? capsInit = capsType?.Methods.FirstOrDefault(m => m.Name == "PlatformInitialize" && m.HasBody);
         if (capsInit != null)
@@ -573,7 +573,9 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             for (int i = 0; i < instrs.Count; i++)
             {
                 if (instrs[i].OpCode == OpCodes.Call && instrs[i].Operand is MethodReference mr
-                    && (mr.Name == "set_SupportsFloatTextures" || mr.Name == "set_SupportsHalfFloatTextures"))
+                    && (mr.Name == "set_SupportsFloatTextures"
+                        || mr.Name == "set_SupportsHalfFloatTextures"
+                        || mr.Name == "set_SupportsNormalized"))
                 {
                     for (int back = i - 1; back >= Math.Max(0, i - 16); back--)
                     {
@@ -587,7 +589,44 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
                 }
             }
             if (floatCapsPatched > 0)
-                Console.WriteLine($"  MonoGame.Framework.dll: GraphicsCapabilities Float/HalfFloat enabled for GLES 3.0 ({floatCapsPatched} sites)");
+                Console.WriteLine($"  MonoGame.Framework.dll: GraphicsCapabilities Float/HalfFloat/Normalized enabled for GLES 3.0 ({floatCapsPatched} sites)");
+        }
+
+        // Hook GraphicsDevice.PlatformCreateRenderTarget -> CompatGraphicsShims.OnRenderTargetCreated(rt.GLTexture)
+        // Guarantees gl_shim marks every RenderTarget2D/RenderTargetCube as non-compressible BEFORE any SetData/FBO use!
+        TypeDefinition? graphicsShimsType = fixes.MainModule.GetType("SVMono.GameFixes.CompatGraphicsShims");
+        TypeDefinition? gdType = mg.MainModule.GetType("Microsoft.Xna.Framework.Graphics.GraphicsDevice");
+        TypeDefinition? iRtType = mg.MainModule.GetType("Microsoft.Xna.Framework.Graphics.IRenderTarget");
+        MethodDefinition? createRt = gdType?.Methods.FirstOrDefault(m => m.Name == "PlatformCreateRenderTarget" && m.Parameters.Count == 8 && m.HasBody);
+        MethodDefinition? getGlTex = iRtType?.Methods.FirstOrDefault(m => m.Name == "get_GLTexture" && m.Parameters.Count == 0);
+        if (createRt != null && getGlTex != null && graphicsShimsType != null)
+        {
+            MethodReference onRtCreated = mg.MainModule.ImportReference(RequireMethod(graphicsShimsType, "OnRenderTargetCreated", 1));
+            createRt.Body.SimplifyMacros();
+            ILProcessor il = createRt.Body.GetILProcessor();
+            Instruction first = createRt.Body.Instructions[0];
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_1)); // IRenderTarget renderTarget
+            il.InsertBefore(first, il.Create(OpCodes.Callvirt, getGlTex));
+            il.InsertBefore(first, il.Create(OpCodes.Call, onRtCreated));
+            createRt.Body.OptimizeMacros();
+            Console.WriteLine("  MonoGame.Framework.dll: GraphicsDevice.PlatformCreateRenderTarget -> CompatGraphicsShims.OnRenderTargetCreated");
+        }
+
+        // Hook Effect..ctor(GraphicsDevice, byte[], int, int) -> CompatGraphicsShims.AuditEffectBytes(effectCode)
+        // Gives clear Chinese diagnostics if a mod bundles a DirectX11-only MGFX shader on iOS/OpenGL ES.
+        TypeDefinition? effectType = mg.MainModule.GetType("Microsoft.Xna.Framework.Graphics.Effect");
+        MethodDefinition? effectCtor = effectType?.Methods.FirstOrDefault(m =>
+            m.Name == ".ctor" && m.Parameters.Count == 4 && m.Parameters[1].ParameterType.FullName == "System.Byte[]" && m.HasBody);
+        if (effectCtor != null && graphicsShimsType != null)
+        {
+            MethodReference auditEff = mg.MainModule.ImportReference(RequireMethod(graphicsShimsType, "AuditEffectBytes", 1));
+            effectCtor.Body.SimplifyMacros();
+            ILProcessor il = effectCtor.Body.GetILProcessor();
+            Instruction first = effectCtor.Body.Instructions[0];
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_2)); // byte[] effectCode
+            il.InsertBefore(first, il.Create(OpCodes.Call, auditEff));
+            effectCtor.Body.OptimizeMacros();
+            Console.WriteLine("  MonoGame.Framework.dll: Effect..ctor(4) -> CompatGraphicsShims.AuditEffectBytes");
         }
 
         MethodDefinition? setIcon = mg.MainModule.GetType("Microsoft.Xna.Framework.SdlGameWindow")?.Methods.FirstOrDefault(m => m.Name == "SetIcon");

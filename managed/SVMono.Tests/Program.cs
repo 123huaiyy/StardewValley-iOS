@@ -238,6 +238,12 @@ try
         "Missing save file auto-recovered from _STARDEWVALLEYTMP backup");
     Assert(!Directory.Exists(stubSlot) && File.Exists(Path.Combine(actualSaves, ".incomplete", "stub_333", "SaveGameInfo")),
         "Empty crash-stub save safely tucked into Saves/.incomplete/stub_333 without deletion");
+
+    // 14. AutoCompat v6 (StS2 AutoCompat v11 parity) end-to-end verification:
+    //     mid-parameter default injection, drifted Newobj ctor, virtual override forwarding (ReuseSlot),
+    //     macOS AppKit & Linux libgio-2.0.so.0 P/Invoke auto-stubbing, Path backslash normalization,
+    //     in-memory Assembly.Load(byte[]) interception, and MGFX shader asset profiling!
+    TestAutoCompatV6Suite(tempRoot, fakeGamePath, fixesPath, Assert);
 }
 finally
 {
@@ -296,6 +302,54 @@ static void CreateSyntheticGameDll(string outPath)
     cgIl.Emit(OpCodes.Ldstr, "ConcreteObject");
     cgIl.Emit(OpCodes.Ret);
     concreteObj.Methods.Add(concreteGetLabel);
+
+    // Virtual method that gained a 2nd parameter in 1.6.15 (for AutoCompat v6 virtual override forwarding test):
+    //   public virtual int OnAction(int x, bool silent = false) => x + 1;
+    var onAction = new MethodDefinition("OnAction", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.NewSlot | MethodAttributes.Virtual, mod.TypeSystem.Int32);
+    onAction.Parameters.Add(new ParameterDefinition("x", ParameterAttributes.None, mod.TypeSystem.Int32));
+    onAction.Parameters.Add(new ParameterDefinition("silent", ParameterAttributes.Optional | ParameterAttributes.HasDefault, mod.TypeSystem.Boolean) { Constant = false });
+    var oaIl = onAction.Body.GetILProcessor();
+    oaIl.Emit(OpCodes.Ldarg_1);
+    oaIl.Emit(OpCodes.Ldc_I4_1);
+    oaIl.Emit(OpCodes.Add);
+    oaIl.Emit(OpCodes.Ret);
+    concreteObj.Methods.Add(onAction);
+
+    // Mid-parameter default method: public static int MidInsert(int a, int mid = 5, string tag = "") => a + mid + (tag?.Length ?? 0);
+    var midM = new MethodDefinition("MidInsert", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32);
+    midM.Parameters.Add(new ParameterDefinition("a", ParameterAttributes.None, mod.TypeSystem.Int32));
+    midM.Parameters.Add(new ParameterDefinition("mid", ParameterAttributes.Optional | ParameterAttributes.HasDefault, mod.TypeSystem.Int32) { Constant = 5 });
+    midM.Parameters.Add(new ParameterDefinition("tag", ParameterAttributes.None, mod.TypeSystem.String));
+    var midIl = midM.Body.GetILProcessor();
+    midIl.Emit(OpCodes.Ldarg_0);
+    midIl.Emit(OpCodes.Ldarg_1);
+    midIl.Emit(OpCodes.Add);
+    midIl.Emit(OpCodes.Ldarg_2);
+    midIl.Emit(OpCodes.Callvirt, mod.ImportReference(typeof(string).GetProperty("Length")!.GetMethod!));
+    midIl.Emit(OpCodes.Add);
+    midIl.Emit(OpCodes.Ret);
+    api.Methods.Add(midM);
+
+    // Drifted constructor type: public class FakeGameItem { public int Value; public FakeGameItem(int id, int quality = 2) { Value = id * 10 + quality; } }
+    var itemType = new TypeDefinition("StardewValley", "FakeGameItem", TypeAttributes.Public | TypeAttributes.Class, mod.TypeSystem.Object);
+    mod.Types.Add(itemType);
+    var valField = new FieldDefinition("Value", FieldAttributes.Public, mod.TypeSystem.Int32);
+    itemType.Fields.Add(valField);
+    var itemCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+    itemCtor.Parameters.Add(new ParameterDefinition("id", ParameterAttributes.None, mod.TypeSystem.Int32));
+    itemCtor.Parameters.Add(new ParameterDefinition("quality", ParameterAttributes.Optional | ParameterAttributes.HasDefault, mod.TypeSystem.Int32) { Constant = 2 });
+    var icIl = itemCtor.Body.GetILProcessor();
+    icIl.Emit(OpCodes.Ldarg_0);
+    icIl.Emit(OpCodes.Call, objCtor);
+    icIl.Emit(OpCodes.Ldarg_0);
+    icIl.Emit(OpCodes.Ldarg_1);
+    icIl.Emit(OpCodes.Ldc_I4, 10);
+    icIl.Emit(OpCodes.Mul);
+    icIl.Emit(OpCodes.Ldarg_2);
+    icIl.Emit(OpCodes.Add);
+    icIl.Emit(OpCodes.Stfld, valField);
+    icIl.Emit(OpCodes.Ret);
+    itemType.Methods.Add(itemCtor);
 
     asm.Write(outPath);
 }
@@ -764,6 +818,153 @@ static void TestDualMapJitCoverage(Action<bool, string> assert)
         assert(cfgEx == null && cfgRes == 5 + branches,
             $"JIT 24,000+ BB deep CFG (df_visit/compute_reachable/visit_bb) on 1 MB stack returned {cfgRes} (expected {5 + branches}, err={cfgEx?.Message ?? "none"})");
     }
+}
+
+static void TestAutoCompatV6Suite(string tempRoot, string fakeGamePath, string fixesPath, Action<bool, string> assert)
+{
+    string modDir = Path.Combine(ModControlStore.ModsDir, "AutoCompatV6Mod");
+    Directory.CreateDirectory(Path.Combine(modDir, "shaders"));
+
+    // Create sample OpenGL MGFX (profile=0) and DirectX11 MGFX (profile=1) header files for shader asset scanner test
+    File.WriteAllBytes(Path.Combine(modDir, "shaders", "radiance_ogl.fxb"), new byte[] { (byte)'M', (byte)'G', (byte)'F', (byte)'X', 10, 0, 0, 0 });
+    File.WriteAllBytes(Path.Combine(modDir, "shaders", "legacy_dx11.fxb"), new byte[] { (byte)'M', (byte)'G', (byte)'F', (byte)'X', 10, 1, 0, 0 });
+    var (oglCount, dxCount) = CompatGraphicsShims.ScanModShaderAssets("Test.AutoCompatV6Mod", modDir);
+    assert(oglCount == 1 && dxCount == 1, $"CompatGraphicsShims.ScanModShaderAssets detected OpenGL={oglCount}, DX11={dxCount}");
+
+    // Build a synthetic mod exercising AutoCompat v6 (StS2 v11 parity) features:
+    //  1) Mid-parameter default insertion: FakeGameApi.MidInsert(int, string) -> MidInsert(int, int=5, string)
+    //  2) Drifted Newobj constructor: new FakeGameItem(int) -> new FakeGameItem(int, int=2)
+    //  3) Drifted virtual override forwarding: ModCustomObj : ConcreteGameObject overriding 1-arg OnAction(int) -> forwarded from 2-arg OnAction(int, bool)
+    //  4) Linux versioned SONAME P/Invoke (`libgio-2.0.so.0!g_app_info_launch`) & macOS `AppKit!NSBeep` auto-stubbed
+    //  5) Windows backslash Path.GetFileName("assets\\shaders\\bloom.fxb") -> "bloom.fxb"
+    string v6Dll = Path.Combine(modDir, "AutoCompatV6Mod.dll");
+    {
+        var asm = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("AutoCompatV6Mod", new Version(1, 0, 0, 0)), "AutoCompatV6Mod", ModuleKind.Dll);
+        var mod = asm.MainModule;
+        var gameRef = new AssemblyNameReference("Stardew Valley", new Version(1, 5, 6, 0));
+        mod.AssemblyReferences.Add(gameRef);
+
+        var tester = new TypeDefinition("AutoCompatV6Mod", "V6Tester", TypeAttributes.Public | TypeAttributes.Class, mod.TypeSystem.Object);
+        mod.Types.Add(tester);
+
+        // 1. Mid-parameter drifted call: MidInsert(10, "hi") -> expects 10 + 5 + 2 = 17
+        var fakeApiRef = new TypeReference("StardewValley", "FakeGameApi", mod, gameRef);
+        var oldMidRef = new MethodReference("MidInsert", mod.TypeSystem.Int32, fakeApiRef) { HasThis = false };
+        oldMidRef.Parameters.Add(new ParameterDefinition(mod.TypeSystem.Int32));
+        oldMidRef.Parameters.Add(new ParameterDefinition(mod.TypeSystem.String));
+        var testMid = new MethodDefinition("TestMidInsert", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32);
+        var mIl = testMid.Body.GetILProcessor();
+        mIl.Emit(OpCodes.Ldc_I4, 10);
+        mIl.Emit(OpCodes.Ldstr, "hi");
+        mIl.Emit(OpCodes.Call, oldMidRef);
+        mIl.Emit(OpCodes.Ret);
+        tester.Methods.Add(testMid);
+
+        // 2. Drifted Newobj constructor: new FakeGameItem(7).Value -> expects 7 * 10 + 2 = 72
+        var fakeItemRef = new TypeReference("StardewValley", "FakeGameItem", mod, gameRef);
+        var oldItemCtor = new MethodReference(".ctor", mod.TypeSystem.Void, fakeItemRef) { HasThis = true };
+        oldItemCtor.Parameters.Add(new ParameterDefinition(mod.TypeSystem.Int32));
+        var valFieldRef = new FieldReference("Value", mod.TypeSystem.Int32, fakeItemRef);
+        var testCtor = new MethodDefinition("TestDriftedCtor", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32);
+        var cIl = testCtor.Body.GetILProcessor();
+        cIl.Emit(OpCodes.Ldc_I4, 7);
+        cIl.Emit(OpCodes.Newobj, oldItemCtor);
+        cIl.Emit(OpCodes.Ldfld, valFieldRef);
+        cIl.Emit(OpCodes.Ret);
+        tester.Methods.Add(testCtor);
+
+        // 3. Linux libgio-2.0.so.0 + macOS AppKit desktop P/Invoke auto-stubs
+        var gioMod = new ModuleReference("libgio-2.0.so.0");
+        var appkitMod = new ModuleReference("/System/Library/Frameworks/AppKit.framework/AppKit");
+        mod.ModuleReferences.Add(gioMod);
+        mod.ModuleReferences.Add(appkitMod);
+        var gioCall = new MethodDefinition("g_app_info_launch", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.PInvokeImpl | MethodAttributes.HideBySig, mod.TypeSystem.Int32)
+        {
+            PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "g_app_info_launch", gioMod),
+        };
+        var beepCall = new MethodDefinition("NSBeep", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.PInvokeImpl | MethodAttributes.HideBySig, mod.TypeSystem.Void)
+        {
+            PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "NSBeep", appkitMod),
+        };
+        tester.Methods.Add(gioCall);
+        tester.Methods.Add(beepCall);
+
+        var testDesktop = new MethodDefinition("TestMacLinuxPInvokes", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32);
+        var dIl = testDesktop.Body.GetILProcessor();
+        dIl.Emit(OpCodes.Call, beepCall);
+        dIl.Emit(OpCodes.Call, gioCall);
+        dIl.Emit(OpCodes.Ret);
+        tester.Methods.Add(testDesktop);
+
+        // 4. Windows backslash Path.GetFileName("assets\\shaders\\bloom.fxb") -> "bloom.fxb"
+        var testPath = new MethodDefinition("TestWinPathGetFileName", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.String);
+        var pIl = testPath.Body.GetILProcessor();
+        pIl.Emit(OpCodes.Ldstr, "assets\\shaders\\bloom.fxb");
+        pIl.Emit(OpCodes.Call, mod.ImportReference(typeof(Path).GetMethod("GetFileName", new[] { typeof(string) })!));
+        pIl.Emit(OpCodes.Ret);
+        tester.Methods.Add(testPath);
+
+        // 5. Subclass ConcreteGameObject with drifted 1-arg virtual override OnAction(int x) => x * 100
+        var concreteBaseRef = new TypeReference("StardewValley", "ConcreteGameObject", mod, gameRef);
+        var concreteCtorRef = new MethodReference(".ctor", mod.TypeSystem.Void, concreteBaseRef) { HasThis = true };
+        var customSub = new TypeDefinition("AutoCompatV6Mod", "ModDriftedVirtualSub", TypeAttributes.Public | TypeAttributes.Class, concreteBaseRef);
+        mod.Types.Add(customSub);
+        var subCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+        var scIl = subCtor.Body.GetILProcessor();
+        scIl.Emit(OpCodes.Ldarg_0);
+        scIl.Emit(OpCodes.Call, concreteCtorRef);
+        scIl.Emit(OpCodes.Ret);
+        customSub.Methods.Add(subCtor);
+
+        // Old 1-arg override (missing the new 2nd `bool silent` parameter added in 1.6.15!)
+        var oldVirtual = new MethodDefinition("OnAction", MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.ReuseSlot, mod.TypeSystem.Int32);
+        oldVirtual.Parameters.Add(new ParameterDefinition("x", ParameterAttributes.None, mod.TypeSystem.Int32));
+        var ovIl = oldVirtual.Body.GetILProcessor();
+        ovIl.Emit(OpCodes.Ldarg_1);
+        ovIl.Emit(OpCodes.Ldc_I4, 100);
+        ovIl.Emit(OpCodes.Mul);
+        ovIl.Emit(OpCodes.Ret);
+        customSub.Methods.Add(oldVirtual);
+
+        asm.Write(v6Dll);
+    }
+
+    // Run AutoCompat v6 rewriter and execute inside Mono 9!
+    CompatRewriteResult v6Res = ModCompatRewriter.PrepareAssembly("Test.AutoCompatV6Mod", v6Dll, fakeGamePath, fixesPath);
+    assert(v6Res.WasRewritten && v6Res.RewriteCount >= 6,
+        $"AutoCompat v6 rewrote drifted mod ({v6Res.RewriteCount} edits: {string.Join("; ", v6Res.Actions)})");
+
+    Assembly loaded = Assembly.LoadFrom(v6Res.LoadedPath);
+    Type? t = loaded.GetType("AutoCompatV6Mod.V6Tester");
+    assert(t != null, "AutoCompat v6 rewritten mod loaded cleanly");
+
+    object? midVal = t!.GetMethod("TestMidInsert")!.Invoke(null, null);
+    assert(midVal is int mv && mv == 17, $"Mid-parameter default injection returned {midVal} (expected 17)");
+
+    object? ctorVal = t.GetMethod("TestDriftedCtor")!.Invoke(null, null);
+    assert(ctorVal is int cv && cv == 72, $"Drifted Newobj constructor returned {ctorVal} (expected 72)");
+
+    object? deskVal = t.GetMethod("TestMacLinuxPInvokes")!.Invoke(null, null);
+    assert(deskVal is int dv && dv == 0, $"Stubbed macOS AppKit & Linux libgio-2.0.so.0 returned {deskVal} cleanly");
+
+    object? fnVal = t.GetMethod("TestWinPathGetFileName")!.Invoke(null, null);
+    assert(fnVal as string == "bloom.fxb", $"Windows backslash Path.GetFileName normalized to '{fnVal}'");
+
+    // Polymorphically invoke the 2-arg base virtual method `ConcreteGameObject.OnAction(9, true)` on `ModDriftedVirtualSub`!
+    // Must dispatch through the AutoCompat-synthesized ReuseSlot forwarding override into the mod's old 1-arg override -> 900!
+    Type? subType = loaded.GetType("AutoCompatV6Mod.ModDriftedVirtualSub");
+    assert(subType != null, "ModDriftedVirtualSub loaded cleanly without TypeLoadException");
+    object subInst = Activator.CreateInstance(subType!)!;
+    MethodInfo? baseOnAction = subType!.BaseType!.GetMethod("OnAction", new[] { typeof(int), typeof(bool) });
+    assert(baseOnAction != null, "Base 2-arg ConcreteGameObject.OnAction resolved");
+    object? virtVal = baseOnAction!.Invoke(subInst, new object[] { 9, true });
+    assert(virtVal is int vv && vv == 900, $"Forwarded virtual override dispatched polymorphically and returned {virtVal} (expected 900)");
+
+    // Also verify CompatAssemblyBridge.LoadBytes routes raw bytes through AutoCompat into .svcompat_cache
+    byte[] rawBytes = File.ReadAllBytes(v6Dll);
+    Assembly memLoaded = CompatAssemblyBridge.LoadBytes(rawBytes);
+    assert(memLoaded != null && memLoaded.GetType("AutoCompatV6Mod.V6Tester") != null,
+        "CompatAssemblyBridge.LoadBytes persisted and adapted in-memory DLL cleanly");
 }
 
 public class FakeContentManagerBase

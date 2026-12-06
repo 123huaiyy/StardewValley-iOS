@@ -77,9 +77,10 @@ extern const size_t sv_openal_syms_count;
 extern const sv_sym sv_skia_syms[];
 extern const size_t sv_skia_syms_count;
 
-// Sentinel handles returned by sv_dlopen for MonoGame's FuncLoader.
+// Sentinel handles returned by sv_dlopen for MonoGame's FuncLoader & direct OpenGL mods.
 #define SV_HANDLE_SDL2   ((void *)(uintptr_t)0x5D120001u)
 #define SV_HANDLE_OPENAL ((void *)(uintptr_t)0x0A100002u)
+#define SV_HANDLE_GL     ((void *)(uintptr_t)0x61E50003u)
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_log_file = NULL;
@@ -904,6 +905,11 @@ static void *sv_dlopen(const char *path, int mode) {
             sv_blog("FuncLoader dlopen('%s') -> SV_HANDLE_OPENAL", path);
             return SV_HANDLE_OPENAL;
         }
+        if (strcasestr(path, "opengl32") != NULL || strcasestr(path, "libGL.") != NULL ||
+            strcasestr(path, "OpenGL.framework") != NULL) {
+            sv_blog("FuncLoader dlopen('%s') -> SV_HANDLE_GL", path);
+            return SV_HANDLE_GL;
+        }
     }
     return dlopen(path, mode);
 }
@@ -925,6 +931,9 @@ static void *sv_dlsym(void *handle, const char *symbol) {
         void *rt = dlsym(RTLD_DEFAULT, symbol);
         if (!rt) sv_blog("FuncLoader OpenAL missing symbol: %s", symbol);
         return rt;
+    }
+    if (handle == SV_HANDLE_GL) {
+        return sv_gl_get_proc_address(symbol);
     }
     return dlsym(handle, symbol);
 }
@@ -1001,12 +1010,42 @@ static const void *pinvoke_override(const char *libraryName, const char *entrypo
         return fn;
     }
 
-    // 8. Safe desktop stubs (Imm32 / user32 / Steam / Galaxy)
+    // 7b. Direct OpenGL P/Invokes from advanced shader/graphics mods -> universal GLES 3.0 shim
+    if (!strcasecmp(libraryName, "opengl32") || !strcasecmp(libraryName, "opengl32.dll") ||
+        !strcasecmp(libraryName, "libGL") || !strncasecmp(libraryName, "libGL.so", 8) ||
+        strcasestr(libraryName, "OpenGL.framework") != NULL) {
+        void *gl_fn = sv_gl_get_proc_address(entrypointName);
+        if (gl_fn) return gl_fn;
+    }
+
+    // 8. Safe desktop stubs (Windows / macOS desktop / Linux desktop / Steam / Galaxy)
     if (!strcasecmp(libraryName, "Imm32.dll") || !strcasecmp(libraryName, "Imm32") ||
         !strcasecmp(libraryName, "user32.dll") || !strcasecmp(libraryName, "user32") ||
+        !strcasecmp(libraryName, "winmm.dll") || !strcasecmp(libraryName, "winmm") ||
+        !strcasecmp(libraryName, "shell32.dll") || !strcasecmp(libraryName, "shell32") ||
+        !strcasecmp(libraryName, "dwmapi.dll") || !strcasecmp(libraryName, "dwmapi") ||
+        !strcasecmp(libraryName, "gdi32.dll") || !strcasecmp(libraryName, "gdi32") ||
+        !strcasecmp(libraryName, "shcore.dll") || !strcasecmp(libraryName, "shcore") ||
+        !strcasecmp(libraryName, "uxtheme.dll") || !strcasecmp(libraryName, "uxtheme") ||
+        !strcasecmp(libraryName, "advapi32.dll") || !strcasecmp(libraryName, "advapi32") ||
+        !strcasecmp(libraryName, "ole32.dll") || !strcasecmp(libraryName, "ole32") ||
+        !strcasecmp(libraryName, "dxgi.dll") || !strcasecmp(libraryName, "dxgi") ||
+        !strcasecmp(libraryName, "d3d11.dll") || !strcasecmp(libraryName, "d3d11") ||
+        !strcasecmp(libraryName, "d3d9.dll") || !strcasecmp(libraryName, "d3d9") ||
         !strcasecmp(libraryName, "steam_api64") || !strcasecmp(libraryName, "steam_api64.dll") ||
+        !strcasecmp(libraryName, "steam_api") || !strcasecmp(libraryName, "steam_api.dll") ||
         !strcasecmp(libraryName, "Galaxy64") || !strcasecmp(libraryName, "Galaxy64.dll") ||
-        !strcasecmp(libraryName, "GalaxyCSharpGlue") || !strcasecmp(libraryName, "GalaxyCSharpGlue.dll")) {
+        !strcasecmp(libraryName, "GalaxyCSharpGlue") || !strcasecmp(libraryName, "GalaxyCSharpGlue.dll") ||
+        strcasestr(libraryName, "AppKit") != NULL ||
+        strcasestr(libraryName, "Carbon.framework") != NULL ||
+        strcasestr(libraryName, "ApplicationServices") != NULL ||
+        strcasestr(libraryName, "libX11") != NULL ||
+        strcasestr(libraryName, "libgtk-") != NULL ||
+        strcasestr(libraryName, "libgdk-") != NULL ||
+        strcasestr(libraryName, "libglib-") != NULL ||
+        strcasestr(libraryName, "libgio-") != NULL ||
+        strcasestr(libraryName, "libwayland-") != NULL ||
+        strcasestr(libraryName, "libdbus-") != NULL) {
         return (const void *)sv_noop_intptr;
     }
 
@@ -1272,6 +1311,21 @@ static void stage_runtime_directories(void) {
             }
         }
         sv_gl_set_texture_quality_mode(texQualityMode);
+
+        // Read saved autoRepairShaders toggle from Documents/mods_control.json (default ON) before any GL shader loads.
+        int autoRepairShaders = 1;
+        NSString *modCtrlPath = [docs stringByAppendingPathComponent:@"mods_control.json"];
+        NSData *modCtrlData = [NSData dataWithContentsOfFile:modCtrlPath];
+        if (modCtrlData) {
+            NSDictionary *ctrlDict = [NSJSONSerialization JSONObjectWithData:modCtrlData options:0 error:nil];
+            if ([ctrlDict isKindOfClass:[NSDictionary class]]) {
+                NSNumber *ars = ctrlDict[@"autoRepairShaders"];
+                if ([ars isKindOfClass:[NSNumber class]])
+                    autoRepairShaders = ars.boolValue ? 1 : 0;
+            }
+        }
+        sv_gl_set_auto_repair_shaders(autoRepairShaders);
+        sv_blog("gl_shim: autoRepairShaders=%d (universal GLES 3.0 translator + RT protection)", autoRepairShaders);
 
         // Configure persistent on-disk ETC2 texture pre-cache outside Documents/mods & Documents/dotnet
         // so SMAPI never scans it and IPA updates preserve warm compressed textures across launches.

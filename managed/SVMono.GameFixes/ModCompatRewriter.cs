@@ -31,18 +31,29 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 5;
+    public const int EngineVersion = 6;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
+    private static readonly List<ModuleDefinition> CachedHostModules = new();
     private static string cachedGameHash = "nogame";
     private static string? cachedGamePath;
 
     private static readonly HashSet<string> SafeDesktopPInvokeModules = new(StringComparer.OrdinalIgnoreCase)
     {
+        // Windows desktop / DirectX / store APIs
         "user32", "winmm", "shell32", "dwmapi", "gdi32", "uxtheme", "shlwapi",
         "advapi32", "comdlg32", "ole32", "oleaut32", "psapi", "dbghelp", "imm32",
-        "xinput1_4", "xinput1_3", "xinput9_1_0", "steam_api64", "galaxy64",
+        "shcore", "ntdll", "version", "wininet", "comctl32",
+        "dxgi", "d3d11", "d3d9", "d3dcompiler_47",
+        "xinput1_4", "xinput1_3", "xinput9_1_0",
+        "steam_api", "steam_api64", "galaxy", "galaxy64", "galaxycsharpglue",
+        // macOS desktop frameworks (iOS has no AppKit/Carbon/ApplicationServices)
+        "appkit", "carbon", "applicationservices", "coreservices", "cocoa",
+        // Linux desktop libraries (matched after stripping .so / .so.0 / .so.1 / .so.2 / .so.6)
+        "libx11", "libxext", "libxfixes", "libxi", "libxrandr", "libxcb",
+        "libwayland-client", "libgtk-3", "libgtk-4", "libgdk-3", "libgdk_pixbuf-2.0",
+        "libglib-2.0", "libgio-2.0", "libgobject-2.0", "libdbus-1", "libfontconfig",
     };
 
     private static readonly HashSet<string> SafeKernel32Stubs = new(StringComparer.OrdinalIgnoreCase)
@@ -50,15 +61,22 @@ public static class ModCompatRewriter
         "GetConsoleWindow", "AllocConsole", "FreeConsole", "AttachConsole",
         "SetConsoleTitleA", "SetConsoleTitleW", "SetConsoleOutputCP", "SetConsoleCP",
         "GetStdHandle", "SetConsoleMode", "GetConsoleMode",
+        "GetConsoleScreenBufferInfo", "SetConsoleTextAttribute",
         "OutputDebugStringA", "OutputDebugStringW", "SetProcessDpiAwareness",
         "SetProcessDpiAwarenessContext", "GetTickCount", "GetTickCount64",
         "SetDllDirectoryW", "SetDllDirectoryA",
+        "GetModuleHandleW", "GetModuleHandleA", "LoadLibraryW", "LoadLibraryA",
+        "FreeLibrary", "GetProcAddress", "GetCurrentThreadId",
+        "SetThreadExecutionState", "GlobalMemoryStatusEx", "SetErrorMode",
+        "QueryPerformanceCounter", "QueryPerformanceFrequency",
     };
 
     private static readonly HashSet<string> KnownGoodNativeModules = new(StringComparer.OrdinalIgnoreCase)
     {
         "__Internal", "SVMono", "libcoreclr", "c", "libc", "objc", "libobjc", "System", "libSystem",
-        "libdl", "libdl.so.2", "dl", "SDL2", "libSDL2-2.0.0.dylib", "openal", "soft_oal", "libopenal.1.dylib",
+        "libdl", "libdl.so.1", "libdl.so.2", "dl", "SDL2", "libSDL2-2.0.0.dylib",
+        "openal", "soft_oal", "libopenal.1.dylib",
+        "opengl32", "libGL", "OpenGL",
         "liblwjgl_lz4", "libSkiaSharp", "SkiaSharp",
         "libSystem.Native", "libSystem.IO.Compression.Native", "libSystem.Security.Cryptography.Native.Apple",
         "libmonosgen-2.0",
@@ -180,9 +198,11 @@ public static class ModCompatRewriter
             });
 
             ModuleDefinition? gameModule;
+            List<ModuleDefinition> hostModules;
             lock (GameModuleSync)
             {
                 gameModule = cachedGameModule;
+                hostModules = new List<ModuleDefinition>(CachedHostModules);
             }
 
             int edits = 0;
@@ -191,8 +211,8 @@ public static class ModCompatRewriter
             edits += RewriteCrossPlatformIoAndDesktop(modModule, fixesModule, result);
             if (gameModule != null)
             {
-                edits += AdaptInheritanceAndOverrides(modModule, gameModule, result);
-                edits += RewriteDriftedGameCalls(modModule, gameModule, result);
+                edits += AdaptInheritanceAndOverrides(modModule, gameModule, hostModules, result);
+                edits += RewriteDriftedGameCalls(modModule, gameModule, hostModules, result);
                 AuditMissingGameTypes(modModule, gameModule, result);
             }
 
@@ -274,7 +294,31 @@ public static class ModCompatRewriter
         return edits;
     }
 
-    // ---- Pass 2: Safe Windows desktop P/Invoke auto-stubbing -----------------
+    // ---- Pass 2: Safe Windows / macOS / Linux desktop P/Invoke auto-stubbing ---
+
+    private static string StripNativeLibExtension(string rawMod)
+    {
+        if (string.IsNullOrWhiteSpace(rawMod))
+            return "";
+        string name = rawMod.Replace('\\', '/').Trim();
+        int slash = name.LastIndexOf('/');
+        if (slash >= 0)
+            name = name[(slash + 1)..];
+        // Handle macOS framework paths like /System/Library/Frameworks/AppKit.framework/AppKit
+        if (name.EndsWith(".framework", StringComparison.OrdinalIgnoreCase))
+            name = name[..^10];
+        // Handle versioned Linux SONAMEs like libgio-2.0.so.0 / libX11.so.6 / libgtk-3.so.0
+        int soIdx = name.IndexOf(".so.", StringComparison.OrdinalIgnoreCase);
+        if (soIdx > 0)
+            return name[..soIdx];
+        if (name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            return name[..^4];
+        if (name.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase))
+            return name[..^6];
+        if (name.EndsWith(".so", StringComparison.OrdinalIgnoreCase))
+            return name[..^3];
+        return name;
+    }
 
     private static int RewritePInvokes(ModuleDefinition modModule, CompatRewriteResult result)
     {
@@ -287,7 +331,7 @@ public static class ModCompatRewriter
                     continue;
 
                 string rawMod = method.PInvokeInfo.Module.Name ?? "";
-                string cleanMod = Path.GetFileNameWithoutExtension(rawMod);
+                string cleanMod = StripNativeLibExtension(rawMod);
                 if (KnownGoodNativeModules.Contains(rawMod) || KnownGoodNativeModules.Contains(cleanMod))
                     continue;
 
@@ -297,7 +341,7 @@ public static class ModCompatRewriter
 
                 if (!canStub)
                 {
-                    AddUnique(result.Warnings, $"检测到未知原生库调用 {rawMod}!{method.Name}（非桌面已知安全库，未自动替身）");
+                    AddUnique(result.Warnings, $"检测到外部原生库调用 {rawMod}!{method.Name}（非已知安全桌面库，未自动替身）");
                     continue;
                 }
 
@@ -312,13 +356,13 @@ public static class ModCompatRewriter
                 EmitDefaultReturn(il, modModule, method.ReturnType);
                 il.Emit(OpCodes.Ret);
                 edits++;
-                AddUnique(result.Actions, $"Windows 原生调用 {rawMod}!{method.Name} 已自动替换为 iOS 安全垫片");
+                AddUnique(result.Actions, $"桌面原生调用 {rawMod}!{method.Name} 已自动替换为 iOS 安全垫片");
             }
         }
         return edits;
     }
 
-    // ---- Pass 3: Cross-platform IO, Process.Start, TextCopy, Dynamic Load ----
+    // ---- Pass 3: Cross-platform IO, Process, Registry, Mouse, Dynamic Load ----
 
     private static int RewriteCrossPlatformIoAndDesktop(
         ModuleDefinition modModule,
@@ -363,14 +407,31 @@ public static class ModCompatRewriter
                             replacement = FindMatchingDirectoryIo(fileIoType, mr.Name, mr.Parameters);
                             actionNote = "Windows 目录路径与大小写不敏感 IO 自动修复";
                         }
-                        else if (decl == "System.IO.Path" && mr.Name == "Combine")
+                        else if (decl == "System.IO.Path")
                         {
-                            if (mr.Parameters.Count == 2 && AllStrings(mr.Parameters))
-                                replacement = FindMethod(fileIoType, "Combine2", 2);
-                            else if (mr.Parameters.Count == 3 && AllStrings(mr.Parameters))
-                                replacement = FindMethod(fileIoType, "Combine3", 3);
-                            else if (mr.Parameters.Count == 4 && AllStrings(mr.Parameters))
-                                replacement = FindMethod(fileIoType, "Combine4", 4);
+                            if (mr.Name == "Combine")
+                            {
+                                if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String[]")
+                                    replacement = FindMethodBySig(fileIoType, "CombineArray", "System.String[]");
+                                else if (mr.Parameters.Count == 2 && AllStrings(mr.Parameters))
+                                    replacement = FindMethod(fileIoType, "Combine2", 2);
+                                else if (mr.Parameters.Count == 3 && AllStrings(mr.Parameters))
+                                    replacement = FindMethod(fileIoType, "Combine3", 3);
+                                else if (mr.Parameters.Count == 4 && AllStrings(mr.Parameters))
+                                    replacement = FindMethod(fileIoType, "Combine4", 4);
+                            }
+                            else if (mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
+                            {
+                                replacement = mr.Name switch
+                                {
+                                    "GetDirectoryName" => FindMethod(fileIoType, "PathGetDirectoryName", 1),
+                                    "GetFileName" => FindMethod(fileIoType, "PathGetFileName", 1),
+                                    "GetFileNameWithoutExtension" => FindMethod(fileIoType, "PathGetFileNameWithoutExtension", 1),
+                                    "GetExtension" => FindMethod(fileIoType, "PathGetExtension", 1),
+                                    "GetFullPath" => FindMethod(fileIoType, "PathGetFullPath", 1),
+                                    _ => null,
+                                };
+                            }
                             if (replacement != null)
                                 actionNote = "Windows 路径反斜杠自动归一化";
                         }
@@ -417,6 +478,46 @@ public static class ModCompatRewriter
                                 replacement = FindMethod(desktopType, "NoOpSetProcessAffinity", 2);
                                 actionNote = "Process 优先级/CPU 亲和度已替换为 iOS 安全垫片";
                             }
+                            else if (mr.Name == "get_MainWindowHandle" && mr.Parameters.Count == 0)
+                            {
+                                replacement = FindMethod(desktopType, "SafeGetMainWindowHandle", 1);
+                                actionNote = "Process 桌面窗口/进程列表查询已替换为 iOS 安全垫片";
+                            }
+                            else if (mr.Name == "get_MainWindowTitle" && mr.Parameters.Count == 0)
+                            {
+                                replacement = FindMethod(desktopType, "SafeGetMainWindowTitle", 1);
+                                actionNote = "Process 桌面窗口/进程列表查询已替换为 iOS 安全垫片";
+                            }
+                            else if (mr.Name == "GetProcessesByName" && mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
+                            {
+                                replacement = FindMethod(desktopType, "SafeGetProcessesByName", 1);
+                                actionNote = "Process 桌面窗口/进程列表查询已替换为 iOS 安全垫片";
+                            }
+                            else if (mr.Name == "GetProcesses" && mr.Parameters.Count == 0)
+                            {
+                                replacement = FindMethod(desktopType, "SafeGetProcesses", 0);
+                                actionNote = "Process 桌面窗口/进程列表查询已替换为 iOS 安全垫片";
+                            }
+                        }
+                        else if (decl == "System.Environment" && mr.Name == "SetEnvironmentVariable" && mr.Parameters.Count == 3)
+                        {
+                            replacement = FindMethod(desktopType, "SafeSetEnvironmentVariable", 3);
+                            actionNote = "Environment.SetEnvironmentVariable 已适配为 iOS 进程级作用域";
+                        }
+                        else if (decl == "Microsoft.Win32.Registry" && mr.Name == "GetValue" && mr.Parameters.Count == 3)
+                        {
+                            replacement = FindMethod(desktopType, "SafeRegistryGetValue", 3);
+                            actionNote = "Windows 注册表查询已替换为 iOS 安全回退";
+                        }
+                        else if (decl == "Microsoft.Xna.Framework.Input.Mouse" && mr.Name == "SetCursor" && mr.Parameters.Count == 1)
+                        {
+                            replacement = FindMethod(desktopType, "NoOpSetCursor", 1);
+                            actionNote = "桌面自定义鼠标指针调用已替换为 iOS 静默垫片";
+                        }
+                        else if (decl == "Microsoft.Xna.Framework.GameWindow" && mr.Name == "set_Title" && mr.Parameters.Count == 1)
+                        {
+                            replacement = FindMethod(desktopType, "NoOpSetWindowTitle", 2);
+                            actionNote = "桌面窗口标题/边框调用已替换为 iOS 静默垫片";
                         }
                         else if ((decl == "TextCopy.ClipboardService" || decl == "TextCopy.Clipboard") && mr.Name == "GetText" && mr.Parameters.Count == 0)
                         {
@@ -452,20 +553,46 @@ public static class ModCompatRewriter
                             replacement = FindMethod(desktopType, "NoOpSetApartmentState", 2);
                             actionNote = "Thread.SetApartmentState 已替换为 iOS 安全空桩";
                         }
-                        else if (decl == "System.Reflection.Assembly" && mr.Name == "LoadFrom" && mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
+                        else if (decl == "System.Reflection.Assembly")
                         {
-                            replacement = FindMethod(bridgeType, "LoadFrom", 1);
-                            actionNote = "动态加载子 DLL 已接入 AutoCompat 自动适配桥";
+                            if (mr.Name == "LoadFrom" && mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
+                            {
+                                replacement = FindMethod(bridgeType, "LoadFrom", 1);
+                                actionNote = "动态加载子 DLL 已接入 AutoCompat 自动适配桥";
+                            }
+                            else if (mr.Name == "LoadFile" && mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
+                            {
+                                replacement = FindMethod(bridgeType, "LoadFile", 1);
+                                actionNote = "动态加载子 DLL 已接入 AutoCompat 自动适配桥";
+                            }
+                            else if (mr.Name == "Load" && mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.Byte[]")
+                            {
+                                replacement = FindMethodBySig(bridgeType, "LoadBytes", "System.Byte[]");
+                                actionNote = "内存字节动态加载子 DLL 已接入 AutoCompat 自动适配桥";
+                            }
+                            else if (mr.Name == "Load" && mr.Parameters.Count == 2 && mr.Parameters[0].ParameterType.FullName == "System.Byte[]" && mr.Parameters[1].ParameterType.FullName == "System.Byte[]")
+                            {
+                                replacement = FindMethodBySig(bridgeType, "LoadBytes", "System.Byte[]", "System.Byte[]");
+                                actionNote = "内存字节动态加载子 DLL 已接入 AutoCompat 自动适配桥";
+                            }
                         }
-                        else if (decl == "System.Reflection.Assembly" && mr.Name == "LoadFile" && mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.FullName == "System.String")
+                        else if (decl == "System.Runtime.Loader.AssemblyLoadContext")
                         {
-                            replacement = FindMethod(bridgeType, "LoadFile", 1);
-                            actionNote = "动态加载子 DLL 已接入 AutoCompat 自动适配桥";
-                        }
-                        else if (decl == "System.Runtime.Loader.AssemblyLoadContext" && mr.Name == "LoadFromAssemblyPath" && mr.Parameters.Count == 1)
-                        {
-                            replacement = FindMethod(bridgeType, "LoadFromAssemblyPath", 2);
-                            actionNote = "AssemblyLoadContext 动态加载已接入 AutoCompat 自动适配桥";
+                            if (mr.Name == "LoadFromAssemblyPath" && mr.Parameters.Count == 1)
+                            {
+                                replacement = FindMethod(bridgeType, "LoadFromAssemblyPath", 2);
+                                actionNote = "AssemblyLoadContext 动态加载已接入 AutoCompat 自动适配桥";
+                            }
+                            else if (mr.Name == "LoadFromStream" && mr.Parameters.Count == 1)
+                            {
+                                replacement = FindMethod(bridgeType, "LoadFromStream", 2);
+                                actionNote = "流式动态加载子 DLL 已接入 AutoCompat 自动适配桥";
+                            }
+                            else if (mr.Name == "LoadFromStream" && mr.Parameters.Count == 2)
+                            {
+                                replacement = FindMethod(bridgeType, "LoadFromStream", 3);
+                                actionNote = "流式动态加载子 DLL 已接入 AutoCompat 自动适配桥";
+                            }
                         }
                     }
                     else if (ins.OpCode == OpCodes.Newobj)
@@ -479,6 +606,18 @@ public static class ModCompatRewriter
                         {
                             replacement = FindMethod(fileIoType, "NewDirectoryInfo", 1);
                             actionNote = "Windows DirectoryInfo 路径大小写不敏感适配";
+                        }
+                        else if (decl == "System.IO.StreamReader" && mr.Parameters.Count >= 1 && mr.Parameters.Count <= 2
+                            && mr.Parameters[0].ParameterType.FullName == "System.String")
+                        {
+                            replacement = FindMatchingByExactParams(fileIoType, "NewStreamReader", mr.Parameters);
+                            actionNote = "Windows StreamReader 路径大小写不敏感适配";
+                        }
+                        else if (decl == "System.IO.StreamWriter" && mr.Parameters.Count >= 1 && mr.Parameters.Count <= 3
+                            && mr.Parameters[0].ParameterType.FullName == "System.String")
+                        {
+                            replacement = FindMatchingByExactParams(fileIoType, "NewStreamWriter", mr.Parameters);
+                            actionNote = "Windows StreamWriter 路径大小写不敏感适配";
                         }
                         else if (decl == "System.IO.FileStream" && mr.Parameters.Count >= 2 && mr.Parameters.Count <= 4
                             && mr.Parameters[0].ParameterType.FullName == "System.String"
@@ -558,59 +697,69 @@ public static class ModCompatRewriter
         return edits;
     }
 
-    // ---- Pass 5: Inheritance / Override / Abstract Member Self-Healing -------
+    // ---- Pass 5: Inheritance / Override Forwarding / Abstract Member Self-Healing (StS2 v11 parity) ----
 
     private static int AdaptInheritanceAndOverrides(
         ModuleDefinition modModule,
         ModuleDefinition gameModule,
+        List<ModuleDefinition> hostModules,
         CompatRewriteResult result)
     {
         int edits = 0;
+        int forwardCounter = 0;
         foreach (TypeDefinition type in EnumerateAllTypes(modModule))
         {
             if (type.IsInterface || type.BaseType == null)
                 continue;
-            if (!IsGameScope(type.BaseType.Scope))
+
+            List<TypeDefinition> hostChain = CollectHostBaseChain(type, modModule, gameModule, hostModules);
+            if (hostChain.Count == 0)
                 continue;
 
-            TypeDefinition? gameBase = gameModule.GetType(type.BaseType.FullName);
-            if (gameBase == null)
-                continue;
+            // Collect methods already implemented by intermediate mod subclasses between `type` and the first host base.
+            List<TypeDefinition> modChain = CollectModBaseChain(type, modModule);
 
-            // 1. Convert orphaned overrides (base method removed or made non-virtual) to NewSlot so Mono doesn't crash building vtable.
-            foreach (MethodDefinition m in type.Methods)
+            // 1. Heal virtual overrides: first try forwarding to a drifted virtual base (ReuseSlot), else convert to NewSlot.
+            var snapshot = type.Methods.ToList();
+            foreach (MethodDefinition m in snapshot)
             {
                 if (!m.IsVirtual || m.IsNewSlot || m.IsAbstract)
                     continue;
+                if (m.HasGenericParameters)
+                    continue;
 
-                MethodDefinition? baseMethod = FindVirtualInHierarchy(gameBase, gameModule, m);
-                if (baseMethod == null)
+                if (FindExactVirtualInChain(hostChain, modChain, m) != null)
+                    continue;
+
+                if (TryAdaptVirtualOverride(type, m, hostChain, modModule, ref forwardCounter))
                 {
-                    m.IsNewSlot = true;
                     edits++;
-                    AddUnique(result.Actions, $"修复失效虚方法重写 {type.Name}.{m.Name}（已转为 NewSlot 避免类型加载崩溃）");
+                    AddUnique(result.Actions, $"自动桥接旧版虚方法重写 {type.Name}.{m.Name}（已生成转发重写适配 1.6.15 签名）");
+                    continue;
                 }
+
+                m.IsNewSlot = true;
+                edits++;
+                AddUnique(result.Actions, $"修复失效虚方法重写 {type.Name}.{m.Name}（已转为 NewSlot 避免类型加载崩溃）");
             }
 
-            // 2. Synthesize stub implementations for newly added abstract members on non-abstract mod subclasses.
+            // 2. Synthesize stub implementations for newly added abstract members across the full host base chain.
             if (!type.IsAbstract)
             {
-                foreach (MethodDefinition abs in CollectAbstractMethods(gameBase, gameModule))
+                foreach (MethodDefinition abs in CollectUnimplementedAbstracts(type, modChain, hostChain))
                 {
-                    bool implemented = type.Methods.Any(m =>
-                        !m.IsAbstract && m.Name == abs.Name && ParametersMatchRough(m.Parameters, abs.Parameters));
-                    if (implemented)
+                    if (abs.HasGenericParameters)
                         continue;
 
-                    var stub = new MethodDefinition(
-                        abs.Name,
-                        MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.ReuseSlot,
-                        modModule.ImportReference(abs.ReturnType));
+                    MethodAttributes attrs = MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.ReuseSlot;
+                    attrs |= abs.IsFamily ? MethodAttributes.Family : MethodAttributes.Public;
+
+                    var stub = new MethodDefinition(abs.Name, attrs, modModule.ImportReference(abs.ReturnType));
                     foreach (ParameterDefinition p in abs.Parameters)
                         stub.Parameters.Add(new ParameterDefinition(p.Name, p.Attributes, modModule.ImportReference(p.ParameterType)));
 
                     ILProcessor il = stub.Body.GetILProcessor();
-                    EmitDefaultReturn(il, modModule, stub.ReturnType);
+                    EmitSafeDefaultValue(il, modModule, stub.ReturnType);
                     il.Emit(OpCodes.Ret);
                     type.Methods.Add(stub);
                     edits++;
@@ -621,11 +770,82 @@ public static class ModCompatRewriter
         return edits;
     }
 
-    // ---- Pass 6: Drifted Game Method Call Rewriting --------------------------
+    private static bool TryAdaptVirtualOverride(
+        TypeDefinition modType,
+        MethodDefinition oldOverride,
+        List<TypeDefinition> hostChain,
+        ModuleDefinition modModule,
+        ref int forwardCounter)
+    {
+        MethodDefinition? bestBase = null;
+        int[]? bestMap = null;
+        int bestScore = int.MinValue;
+
+        foreach (TypeDefinition hostType in hostChain)
+        {
+            foreach (MethodDefinition cand in hostType.Methods)
+            {
+                if (!cand.IsVirtual || cand.IsFinal || cand.HasGenericParameters || cand.Name != oldOverride.Name)
+                    continue;
+                if (cand.Parameters.Count <= oldOverride.Parameters.Count)
+                    continue;
+                if (CanonicalTypeKey(cand.ReturnType) != CanonicalTypeKey(oldOverride.ReturnType))
+                    continue;
+                // Don't collide with an already existing exact override on modType.
+                if (modType.Methods.Any(x => x.Name == cand.Name && ParametersMatchCanonical(x.Parameters, cand.Parameters)))
+                    continue;
+
+                if (!MatchSubsequence(oldOverride.Parameters, cand.Parameters, out int[] map, out int matchScore))
+                    continue;
+
+                int score = matchScore - (cand.Parameters.Count - oldOverride.Parameters.Count) * 5;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestBase = cand;
+                    bestMap = map;
+                }
+            }
+        }
+
+        if (bestBase == null || bestMap == null)
+            return false;
+
+        // Rename mod's old override into a non-virtual helper and generate a real ReuseSlot forwarding override!
+        string origName = oldOverride.Name;
+        oldOverride.Name = $"__svcompat_orig_{origName}_{++forwardCounter}";
+        oldOverride.IsVirtual = false;
+        oldOverride.IsNewSlot = false;
+        oldOverride.IsFinal = false;
+        oldOverride.IsAbstract = false;
+
+        MethodAttributes fwdAttrs = MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.ReuseSlot;
+        fwdAttrs |= bestBase.IsFamily ? MethodAttributes.Family : MethodAttributes.Public;
+
+        var fwd = new MethodDefinition(origName, fwdAttrs, modModule.ImportReference(bestBase.ReturnType));
+        foreach (ParameterDefinition bp in bestBase.Parameters)
+            fwd.Parameters.Add(new ParameterDefinition(bp.Name, bp.Attributes, modModule.ImportReference(bp.ParameterType)));
+
+        ILProcessor il = fwd.Body.GetILProcessor();
+        il.Emit(OpCodes.Ldarg_0); // this
+        for (int k = 0; k < oldOverride.Parameters.Count; k++)
+        {
+            int baseParamIdx = bestMap[k];
+            il.Emit(OpCodes.Ldarg, fwd.Parameters[baseParamIdx]);
+        }
+        il.Emit(OpCodes.Call, oldOverride);
+        il.Emit(OpCodes.Ret);
+        fwd.Body.OptimizeMacros();
+        modType.Methods.Add(fwd);
+        return true;
+    }
+
+    // ---- Pass 6: Scored Subsequence Drifted Call & Constructor Rewriting (StS2 v11 parity) ----
 
     private static int RewriteDriftedGameCalls(
         ModuleDefinition modModule,
         ModuleDefinition gameModule,
+        List<ModuleDefinition> hostModules,
         CompatRewriteResult result)
     {
         int edits = 0;
@@ -641,24 +861,45 @@ public static class ModCompatRewriter
                 for (int i = 0; i < instrs.Count; i++)
                 {
                     Instruction ins = instrs[i];
-                    if ((ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) || ins.Operand is not MethodReference mr)
+                    bool isNewObj = (ins.OpCode == OpCodes.Newobj);
+                    if (!isNewObj && ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt)
+                        continue;
+                    if (ins.Operand is not MethodReference mr)
                         continue;
                     if (mr.HasGenericParameters || mr is GenericInstanceMethod)
                         continue;
-                    if (!IsGameScope(mr.DeclaringType?.Scope))
+                    if (mr.DeclaringType is GenericInstanceType)
+                        continue;
+                    if (!IsHostScope(mr.DeclaringType?.Scope))
                         continue;
 
-                    TypeDefinition? gameType = gameModule.GetType(mr.DeclaringType!.FullName);
-                    if (gameType == null)
+                    TypeDefinition? hostType = FindHostType(mr.DeclaringType!.FullName, gameModule, hostModules);
+                    if (hostType == null)
                         continue;
 
-                    // Exact match already exists?
-                    if (FindExactMethodInHierarchy(gameType, gameModule, mr) != null)
+                    List<TypeDefinition> chain = CollectHostHierarchyFromType(hostType, gameModule, hostModules);
+                    if (FindExactMethodInChain(chain, mr, isNewObj) != null)
                         continue;
 
-                    // Look for a drifted match (same name, compatible prefix args + optional default params).
-                    MethodDefinition? candidate = FindDriftedCandidate(gameType, gameModule, mr, out int extraDefaults, out bool popRet, out bool pushDefaultRet);
-                    if (candidate == null)
+                    MethodDefinition? candidate = FindBestDriftedCandidate(
+                        chain, mr, isNewObj,
+                        out int[]? argMap, out int extraDefaults, out bool popRet, out bool pushDefaultRet);
+                    if (candidate == null || argMap == null)
+                        continue;
+
+                    // Verify whether all inserted defaults are strictly trailing or require mid-stack spilling.
+                    bool isTrailingOnly = true;
+                    for (int k = 0; k < argMap.Length; k++)
+                    {
+                        if (argMap[k] != k)
+                        {
+                            isTrailingOnly = false;
+                            break;
+                        }
+                    }
+
+                    // Mid-argument insertion requires spilling caller args into temp locals; skip if any caller arg is ByRef.
+                    if (!isTrailingOnly && mr.Parameters.Any(p => p.ParameterType.IsByReference))
                         continue;
 
                     if (!modified)
@@ -667,27 +908,71 @@ public static class ModCompatRewriter
                         modified = true;
                     }
 
+                    var preInstrs = new List<Instruction>();
                     ILProcessor il = method.Body.GetILProcessor();
-                    for (int pIdx = mr.Parameters.Count; pIdx < candidate.Parameters.Count; pIdx++)
+
+                    if (isTrailingOnly)
                     {
-                        ParameterDefinition pd = candidate.Parameters[pIdx];
-                        InsertConstantBefore(il, ins, modModule, pd.ParameterType, pd.Constant);
-                        i++;
+                        for (int pIdx = mr.Parameters.Count; pIdx < candidate.Parameters.Count; pIdx++)
+                            AppendDefaultParamInstructions(preInstrs, method.Body, modModule, candidate.Parameters[pIdx]);
                     }
+                    else
+                    {
+                        int nArgs = mr.Parameters.Count;
+                        var temps = new VariableDefinition[nArgs];
+                        for (int k = 0; k < nArgs; k++)
+                        {
+                            temps[k] = new VariableDefinition(modModule.ImportReference(mr.Parameters[k].ParameterType));
+                            method.Body.Variables.Add(temps[k]);
+                        }
+                        method.Body.InitLocals = true;
+                        for (int k = nArgs - 1; k >= 0; k--)
+                            preInstrs.Add(il.Create(OpCodes.Stloc, temps[k]));
+
+                        int callerCursor = 0;
+                        for (int pIdx = 0; pIdx < candidate.Parameters.Count; pIdx++)
+                        {
+                            if (callerCursor < nArgs && argMap[callerCursor] == pIdx)
+                            {
+                                preInstrs.Add(il.Create(OpCodes.Ldloc, temps[callerCursor]));
+                                callerCursor++;
+                            }
+                            else
+                            {
+                                AppendDefaultParamInstructions(preInstrs, method.Body, modModule, candidate.Parameters[pIdx]);
+                            }
+                        }
+                    }
+
+                    if (preInstrs.Count > 0)
+                    {
+                        InsertBeforePreservingBranches(method.Body, ins, preInstrs);
+                        i += preInstrs.Count;
+                    }
+
                     ins.Operand = modModule.ImportReference(candidate);
-                    if (popRet)
+
+                    if (!isNewObj && popRet)
                     {
                         il.InsertAfter(ins, il.Create(OpCodes.Pop));
                         i++;
                     }
-                    else if (pushDefaultRet)
+                    else if (!isNewObj && pushDefaultRet)
                     {
-                        InsertDefaultAfter(il, ins, modModule, mr.ReturnType);
-                        i++;
+                        var retInstrs = new List<Instruction>();
+                        AppendDefaultValueInstructions(retInstrs, method.Body, modModule, mr.ReturnType);
+                        Instruction anchor = ins;
+                        foreach (Instruction ri in retInstrs)
+                        {
+                            il.InsertAfter(anchor, ri);
+                            anchor = ri;
+                            i++;
+                        }
                     }
 
                     edits++;
-                    AddUnique(result.Actions, $"自动适配版本漂移调用 {gameType.Name}.{mr.Name}（补齐 {extraDefaults} 个默认参数）");
+                    string kindLabel = isNewObj ? "构造" : "调用";
+                    AddUnique(result.Actions, $"自动适配版本漂移{kindLabel} {hostType.Name}.{mr.Name}（{mr.Parameters.Count}参 -> {candidate.Parameters.Count}参，补齐 {extraDefaults} 个默认参数）");
                 }
 
                 if (modified)
@@ -721,39 +1006,208 @@ public static class ModCompatRewriter
         scope != null && (string.Equals(scope.Name, "Stardew Valley", StringComparison.OrdinalIgnoreCase)
             || string.Equals(scope.Name, "StardewValley", StringComparison.OrdinalIgnoreCase));
 
-    private static MethodDefinition? FindExactMethodInHierarchy(TypeDefinition start, ModuleDefinition gameModule, MethodReference target)
+    private static bool IsHostScope(IMetadataScope? scope)
     {
+        if (scope == null) return false;
+        string n = scope.Name ?? "";
+        return string.Equals(n, "Stardew Valley", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(n, "StardewValley", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(n, "StardewValley.GameData", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(n, "MonoGame.Framework", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(n, "StardewModdingAPI", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static TypeDefinition? FindHostType(string fullName, ModuleDefinition gameModule, List<ModuleDefinition> hostModules)
+    {
+        TypeDefinition? td = gameModule.GetType(fullName);
+        if (td != null) return td;
+        foreach (ModuleDefinition hm in hostModules)
+        {
+            td = hm.GetType(fullName);
+            if (td != null) return td;
+        }
+        return null;
+    }
+
+    private static List<TypeDefinition> CollectModBaseChain(TypeDefinition start, ModuleDefinition modModule)
+    {
+        var chain = new List<TypeDefinition>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        TypeReference? bt = start.BaseType;
+        while (bt != null && seen.Add(bt.FullName))
+        {
+            if (bt.Scope == modModule || string.Equals(bt.Scope?.Name, modModule.Assembly?.Name?.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                TypeDefinition? modBase = modModule.GetType(bt.FullName);
+                if (modBase == null) break;
+                chain.Add(modBase);
+                bt = modBase.BaseType;
+            }
+            else
+            {
+                break;
+            }
+        }
+        return chain;
+    }
+
+    private static List<TypeDefinition> CollectHostBaseChain(
+        TypeDefinition start,
+        ModuleDefinition modModule,
+        ModuleDefinition gameModule,
+        List<ModuleDefinition> hostModules)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        TypeReference? bt = start.BaseType;
+        while (bt != null && seen.Add(bt.FullName))
+        {
+            if (bt.Scope == modModule || string.Equals(bt.Scope?.Name, modModule.Assembly?.Name?.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                TypeDefinition? modBase = modModule.GetType(bt.FullName);
+                if (modBase == null) break;
+                bt = modBase.BaseType;
+                continue;
+            }
+            if (IsHostScope(bt.Scope))
+            {
+                TypeDefinition? hostBase = FindHostType(bt.FullName, gameModule, hostModules);
+                if (hostBase != null)
+                    return CollectHostHierarchyFromType(hostBase, gameModule, hostModules);
+            }
+            break;
+        }
+        return new List<TypeDefinition>();
+    }
+
+    private static List<TypeDefinition> CollectHostHierarchyFromType(
+        TypeDefinition start,
+        ModuleDefinition gameModule,
+        List<ModuleDefinition> hostModules)
+    {
+        var list = new List<TypeDefinition>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         TypeDefinition? cur = start;
-        while (cur != null)
+        while (cur != null && seen.Add(cur.FullName))
+        {
+            list.Add(cur);
+            cur = cur.BaseType != null ? FindHostType(cur.BaseType.FullName, gameModule, hostModules) : null;
+        }
+        return list;
+    }
+
+    private static string CanonicalTypeKey(TypeReference tr)
+    {
+        while (tr is RequiredModifierType rmt) tr = rmt.ElementType;
+        while (tr is OptionalModifierType omt) tr = omt.ElementType;
+        return tr.FullName;
+    }
+
+    private static bool IsInt32OrEnum(TypeReference tr)
+    {
+        string key = CanonicalTypeKey(tr);
+        if (key == "System.Int32" || key == "System.UInt32" || key == "System.Byte" || key == "System.SByte" || key == "System.Int16" || key == "System.UInt16")
+            return true;
+        try
+        {
+            TypeDefinition? td = tr.Resolve();
+            if (td != null && td.IsEnum)
+                return true;
+        }
+        catch { }
+        return false;
+    }
+
+    private static int ParameterCompatScore(TypeReference callerType, TypeReference targetType)
+    {
+        string cKey = CanonicalTypeKey(callerType);
+        string tKey = CanonicalTypeKey(targetType);
+        if (cKey == tKey)
+            return 100;
+        if (tKey == "System.Object" && !callerType.IsValueType && !callerType.IsByReference)
+            return 40;
+        if (IsInt32OrEnum(callerType) && IsInt32OrEnum(targetType))
+            return 60;
+        return -1;
+    }
+
+    private static bool MatchSubsequence(
+        Mono.Collections.Generic.Collection<ParameterDefinition> callerParams,
+        Mono.Collections.Generic.Collection<ParameterDefinition> targetParams,
+        out int[] map,
+        out int totalScore)
+    {
+        int n = callerParams.Count;
+        int m = targetParams.Count;
+        map = new int[n];
+        totalScore = 0;
+        if (n > m) return false;
+
+        int j = 0;
+        for (int i = 0; i < n; i++)
+        {
+            bool matched = false;
+            while (j < m)
+            {
+                int sc = ParameterCompatScore(callerParams[i].ParameterType, targetParams[j].ParameterType);
+                if (sc > 0)
+                {
+                    map[i] = j;
+                    totalScore += sc;
+                    j++;
+                    matched = true;
+                    break;
+                }
+                j++;
+            }
+            if (!matched)
+                return false;
+        }
+        return true;
+    }
+
+    private static bool CanSupplyDefaultForParameter(ParameterDefinition p)
+    {
+        if (p.ParameterType.IsByReference)
+            return false;
+        return p.HasDefault || p.IsOptional;
+    }
+
+    private static MethodDefinition? FindExactMethodInChain(List<TypeDefinition> chain, MethodReference target, bool isNewObj)
+    {
+        foreach (TypeDefinition cur in chain)
         {
             foreach (MethodDefinition m in cur.Methods)
             {
                 if (m.Name == target.Name && m.HasThis == target.HasThis
                     && m.Parameters.Count == target.Parameters.Count
-                    && m.ReturnType.FullName == target.ReturnType.FullName
-                    && ParametersMatchExact(m.Parameters, target.Parameters))
+                    && CanonicalTypeKey(m.ReturnType) == CanonicalTypeKey(target.ReturnType)
+                    && ParametersMatchCanonical(m.Parameters, target.Parameters))
                     return m;
             }
-            cur = cur.BaseType != null ? gameModule.GetType(cur.BaseType.FullName) : null;
+            if (isNewObj) break; // Constructors are not inherited
         }
         return null;
     }
 
-    private static MethodDefinition? FindDriftedCandidate(
-        TypeDefinition start,
-        ModuleDefinition gameModule,
+    private static MethodDefinition? FindBestDriftedCandidate(
+        List<TypeDefinition> chain,
         MethodReference target,
-        out int extraDefaults,
-        out bool popRet,
-        out bool pushDefaultRet)
+        bool isNewObj,
+        out int[]? bestMap,
+        out int bestExtraDefaults,
+        out bool bestPopRet,
+        out bool bestPushDefaultRet)
     {
-        extraDefaults = 0;
-        popRet = false;
-        pushDefaultRet = false;
+        bestMap = null;
+        bestExtraDefaults = 0;
+        bestPopRet = false;
+        bestPushDefaultRet = false;
+        MethodDefinition? best = null;
+        int bestScore = int.MinValue;
 
-        TypeDefinition? cur = start;
-        while (cur != null)
+        for (int depth = 0; depth < chain.Count; depth++)
         {
+            TypeDefinition cur = chain[depth];
             foreach (MethodDefinition m in cur.Methods)
             {
                 if (m.Name != target.Name || m.HasThis != target.HasThis || m.HasGenericParameters)
@@ -761,22 +1215,14 @@ public static class ModCompatRewriter
                 if (m.Parameters.Count < target.Parameters.Count)
                     continue;
 
-                bool prefixOk = true;
-                for (int i = 0; i < target.Parameters.Count; i++)
-                {
-                    if (m.Parameters[i].ParameterType.FullName != target.Parameters[i].ParameterType.FullName)
-                    {
-                        prefixOk = false;
-                        break;
-                    }
-                }
-                if (!prefixOk)
+                if (!MatchSubsequence(target.Parameters, m.Parameters, out int[] map, out int matchScore))
                     continue;
 
+                var mappedSet = new HashSet<int>(map);
                 bool defaultsOk = true;
-                for (int i = target.Parameters.Count; i < m.Parameters.Count; i++)
+                for (int pIdx = 0; pIdx < m.Parameters.Count; pIdx++)
                 {
-                    if (!m.Parameters[i].HasDefault || m.Parameters[i].ParameterType.IsByReference)
+                    if (!mappedSet.Contains(pIdx) && !CanSupplyDefaultForParameter(m.Parameters[pIdx]))
                     {
                         defaultsOk = false;
                         break;
@@ -785,46 +1231,86 @@ public static class ModCompatRewriter
                 if (!defaultsOk)
                     continue;
 
-                bool targetVoid = target.ReturnType.FullName == "System.Void";
-                bool actualVoid = m.ReturnType.FullName == "System.Void";
-                if (targetVoid && !actualVoid)
+                bool popRet = false;
+                bool pushDef = false;
+                string targetRet = CanonicalTypeKey(target.ReturnType);
+                string actualRet = CanonicalTypeKey(m.ReturnType);
+                int retBonus = 0;
+                if (isNewObj)
+                {
+                    retBonus = 50;
+                }
+                else if (actualRet == targetRet)
+                {
+                    retBonus = 50;
+                }
+                else if (targetRet == "System.Void" && actualRet != "System.Void")
+                {
                     popRet = true;
-                else if (!targetVoid && actualVoid && !target.ReturnType.IsValueType)
-                    pushDefaultRet = true;
-                else if (m.ReturnType.FullName != target.ReturnType.FullName)
+                    retBonus = 10;
+                }
+                else if (targetRet != "System.Void" && actualRet == "System.Void")
+                {
+                    pushDef = true;
+                    retBonus = 5;
+                }
+                else
+                {
                     continue;
+                }
 
-                extraDefaults = m.Parameters.Count - target.Parameters.Count;
-                return m;
+                int extra = m.Parameters.Count - target.Parameters.Count;
+                int score = matchScore + retBonus - depth * 10 - extra * 8;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = m;
+                    bestMap = map;
+                    bestExtraDefaults = extra;
+                    bestPopRet = popRet;
+                    bestPushDefaultRet = pushDef;
+                }
             }
-            cur = cur.BaseType != null ? gameModule.GetType(cur.BaseType.FullName) : null;
+            if (isNewObj) break;
         }
-        return null;
+        return best;
     }
 
-    private static MethodDefinition? FindVirtualInHierarchy(TypeDefinition start, ModuleDefinition gameModule, MethodDefinition derived)
+    private static MethodDefinition? FindExactVirtualInChain(
+        List<TypeDefinition> hostChain,
+        List<TypeDefinition> modChain,
+        MethodDefinition derived)
     {
-        TypeDefinition? cur = start;
-        while (cur != null)
+        foreach (TypeDefinition mt in modChain)
         {
-            foreach (MethodDefinition m in cur.Methods)
+            foreach (MethodDefinition m in mt.Methods)
             {
-                if (m.IsVirtual && m.Name == derived.Name && ParametersMatchRough(m.Parameters, derived.Parameters))
+                if (m.IsVirtual && m.Name == derived.Name && ParametersMatchCanonical(m.Parameters, derived.Parameters))
                     return m;
             }
-            cur = cur.BaseType != null ? gameModule.GetType(cur.BaseType.FullName) : null;
+        }
+        foreach (TypeDefinition ht in hostChain)
+        {
+            foreach (MethodDefinition m in ht.Methods)
+            {
+                if (m.IsVirtual && m.Name == derived.Name && ParametersMatchCanonical(m.Parameters, derived.Parameters))
+                    return m;
+            }
         }
         return null;
     }
 
-    private static IEnumerable<MethodDefinition> CollectAbstractMethods(TypeDefinition start, ModuleDefinition gameModule)
+    private static IEnumerable<MethodDefinition> CollectUnimplementedAbstracts(
+        TypeDefinition modType,
+        List<TypeDefinition> modChain,
+        List<TypeDefinition> hostChain)
     {
         var implemented = new List<MethodDefinition>();
         var result = new List<MethodDefinition>();
-        TypeDefinition? cur = start;
-        while (cur != null)
+
+        void RecordFrom(TypeDefinition t)
         {
-            foreach (MethodDefinition m in cur.Methods)
+            foreach (MethodDefinition m in t.Methods)
             {
                 if (!m.IsAbstract)
                 {
@@ -833,66 +1319,147 @@ public static class ModCompatRewriter
                 }
                 else
                 {
-                    bool alreadyImpl = implemented.Any(impl => impl.Name == m.Name && ParametersMatchRough(impl.Parameters, m.Parameters));
-                    bool alreadyAdded = result.Any(r => r.Name == m.Name && ParametersMatchRough(r.Parameters, m.Parameters));
+                    bool alreadyImpl = implemented.Any(impl => impl.Name == m.Name && ParametersMatchCanonical(impl.Parameters, m.Parameters));
+                    bool alreadyAdded = result.Any(r => r.Name == m.Name && ParametersMatchCanonical(r.Parameters, m.Parameters));
                     if (!alreadyImpl && !alreadyAdded)
                         result.Add(m);
                 }
             }
-            cur = cur.BaseType != null ? gameModule.GetType(cur.BaseType.FullName) : null;
         }
+
+        RecordFrom(modType);
+        foreach (TypeDefinition mt in modChain) RecordFrom(mt);
+        foreach (TypeDefinition ht in hostChain) RecordFrom(ht);
         return result;
     }
 
-    private static bool ParametersMatchExact(Mono.Collections.Generic.Collection<ParameterDefinition> a, Mono.Collections.Generic.Collection<ParameterDefinition> b)
+    private static bool ParametersMatchCanonical(Mono.Collections.Generic.Collection<ParameterDefinition> a, Mono.Collections.Generic.Collection<ParameterDefinition> b)
     {
         if (a.Count != b.Count) return false;
         for (int i = 0; i < a.Count; i++)
-            if (a[i].ParameterType.FullName != b[i].ParameterType.FullName) return false;
+            if (CanonicalTypeKey(a[i].ParameterType) != CanonicalTypeKey(b[i].ParameterType)) return false;
         return true;
     }
 
-    private static bool ParametersMatchRough(Mono.Collections.Generic.Collection<ParameterDefinition> a, Mono.Collections.Generic.Collection<ParameterDefinition> b) =>
-        ParametersMatchExact(a, b);
-
-    private static void InsertConstantBefore(ILProcessor il, Instruction target, ModuleDefinition mod, TypeReference paramType, object? constant)
+    private static void InsertBeforePreservingBranches(MethodBody body, Instruction target, List<Instruction> toInsert)
     {
-        if (constant == null)
-        {
-            if (paramType.IsValueType)
-            {
-                if (paramType.FullName == "System.Single") il.InsertBefore(target, il.Create(OpCodes.Ldc_R4, 0f));
-                else if (paramType.FullName == "System.Double") il.InsertBefore(target, il.Create(OpCodes.Ldc_R8, 0d));
-                else if (paramType.FullName == "System.Int64" || paramType.FullName == "System.UInt64") il.InsertBefore(target, il.Create(OpCodes.Ldc_I8, 0L));
-                else il.InsertBefore(target, il.Create(OpCodes.Ldc_I4_0));
-            }
-            else
-            {
-                il.InsertBefore(target, il.Create(OpCodes.Ldnull));
-            }
-            return;
-        }
+        if (toInsert.Count == 0) return;
+        ILProcessor il = body.GetILProcessor();
+        Instruction first = toInsert[0];
+        foreach (Instruction ins in toInsert)
+            il.InsertBefore(target, ins);
 
-        switch (constant)
+        foreach (Instruction ins in body.Instructions)
         {
-            case bool b: il.InsertBefore(target, il.Create(b ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0)); break;
-            case byte u1: il.InsertBefore(target, il.Create(OpCodes.Ldc_I4, (int)u1)); break;
-            case sbyte i1: il.InsertBefore(target, il.Create(OpCodes.Ldc_I4, (int)i1)); break;
-            case short i2: il.InsertBefore(target, il.Create(OpCodes.Ldc_I4, (int)i2)); break;
-            case ushort u2: il.InsertBefore(target, il.Create(OpCodes.Ldc_I4, (int)u2)); break;
-            case int i4: il.InsertBefore(target, il.Create(OpCodes.Ldc_I4, i4)); break;
-            case uint u4: il.InsertBefore(target, il.Create(OpCodes.Ldc_I4, unchecked((int)u4))); break;
-            case long i8: il.InsertBefore(target, il.Create(OpCodes.Ldc_I8, i8)); break;
-            case float r4: il.InsertBefore(target, il.Create(OpCodes.Ldc_R4, r4)); break;
-            case double r8: il.InsertBefore(target, il.Create(OpCodes.Ldc_R8, r8)); break;
-            case string s: il.InsertBefore(target, il.Create(OpCodes.Ldstr, s)); break;
-            default: il.InsertBefore(target, il.Create(OpCodes.Ldnull)); break;
+            if (ReferenceEquals(ins.Operand, target))
+            {
+                ins.Operand = first;
+            }
+            else if (ins.Operand is Instruction[] switchTargets)
+            {
+                for (int s = 0; s < switchTargets.Length; s++)
+                {
+                    if (ReferenceEquals(switchTargets[s], target))
+                        switchTargets[s] = first;
+                }
+            }
+        }
+        foreach (ExceptionHandler eh in body.ExceptionHandlers)
+        {
+            if (ReferenceEquals(eh.TryStart, target)) eh.TryStart = first;
+            if (ReferenceEquals(eh.TryEnd, target)) eh.TryEnd = first;
+            if (ReferenceEquals(eh.HandlerStart, target)) eh.HandlerStart = first;
+            if (ReferenceEquals(eh.HandlerEnd, target)) eh.HandlerEnd = first;
+            if (ReferenceEquals(eh.FilterStart, target)) eh.FilterStart = first;
         }
     }
 
-    private static void InsertDefaultAfter(ILProcessor il, Instruction target, ModuleDefinition mod, TypeReference returnType)
+    private static void AppendDefaultParamInstructions(List<Instruction> list, MethodBody body, ModuleDefinition mod, ParameterDefinition pd)
     {
-        il.InsertAfter(target, il.Create(OpCodes.Ldnull));
+        if (pd.HasConstant && pd.Constant != null)
+        {
+            switch (pd.Constant)
+            {
+                case bool b: list.Add(Instruction.Create(b ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0)); return;
+                case byte u1: list.Add(Instruction.Create(OpCodes.Ldc_I4, (int)u1)); return;
+                case sbyte i1: list.Add(Instruction.Create(OpCodes.Ldc_I4, (int)i1)); return;
+                case short i2: list.Add(Instruction.Create(OpCodes.Ldc_I4, (int)i2)); return;
+                case ushort u2: list.Add(Instruction.Create(OpCodes.Ldc_I4, (int)u2)); return;
+                case int i4: list.Add(Instruction.Create(OpCodes.Ldc_I4, i4)); return;
+                case uint u4: list.Add(Instruction.Create(OpCodes.Ldc_I4, unchecked((int)u4))); return;
+                case long i8: list.Add(Instruction.Create(OpCodes.Ldc_I8, i8)); return;
+                case float r4: list.Add(Instruction.Create(OpCodes.Ldc_R4, r4)); return;
+                case double r8: list.Add(Instruction.Create(OpCodes.Ldc_R8, r8)); return;
+                case string s: list.Add(Instruction.Create(OpCodes.Ldstr, s)); return;
+            }
+        }
+        AppendDefaultValueInstructions(list, body, mod, pd.ParameterType);
+    }
+
+    private static void AppendDefaultValueInstructions(List<Instruction> list, MethodBody body, ModuleDefinition mod, TypeReference tr)
+    {
+        string key = CanonicalTypeKey(tr);
+        if (key == "System.Void")
+            return;
+        if (!tr.IsValueType)
+        {
+            list.Add(Instruction.Create(OpCodes.Ldnull));
+            return;
+        }
+        switch (key)
+        {
+            case "System.Boolean":
+            case "System.Byte":
+            case "System.SByte":
+            case "System.Int16":
+            case "System.UInt16":
+            case "System.Char":
+            case "System.Int32":
+            case "System.UInt32":
+                list.Add(Instruction.Create(OpCodes.Ldc_I4_0));
+                break;
+            case "System.Int64":
+            case "System.UInt64":
+                list.Add(Instruction.Create(OpCodes.Ldc_I8, 0L));
+                break;
+            case "System.Single":
+                list.Add(Instruction.Create(OpCodes.Ldc_R4, 0f));
+                break;
+            case "System.Double":
+                list.Add(Instruction.Create(OpCodes.Ldc_R8, 0d));
+                break;
+            case "System.IntPtr":
+                list.Add(Instruction.Create(OpCodes.Ldc_I4_0));
+                list.Add(Instruction.Create(OpCodes.Conv_I));
+                break;
+            case "System.UIntPtr":
+                list.Add(Instruction.Create(OpCodes.Ldc_I4_0));
+                list.Add(Instruction.Create(OpCodes.Conv_U));
+                break;
+            default:
+                TypeReference imported = mod.ImportReference(tr);
+                var local = new VariableDefinition(imported);
+                body.Variables.Add(local);
+                body.InitLocals = true;
+                list.Add(Instruction.Create(OpCodes.Ldloca, local));
+                list.Add(Instruction.Create(OpCodes.Initobj, imported));
+                list.Add(Instruction.Create(OpCodes.Ldloc, local));
+                break;
+        }
+    }
+
+    private static void EmitSafeDefaultValue(ILProcessor il, ModuleDefinition mod, TypeReference returnType)
+    {
+        if (CanonicalTypeKey(returnType) == "System.Threading.Tasks.Task")
+        {
+            var completedProp = typeof(Task).GetProperty("CompletedTask", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+            if (completedProp?.GetMethod != null)
+            {
+                il.Emit(OpCodes.Call, mod.ImportReference(completedProp.GetMethod));
+                return;
+            }
+        }
+        EmitDefaultReturn(il, mod, returnType);
     }
 
     private static void EmitDefaultReturn(ILProcessor il, ModuleDefinition mod, TypeReference returnType)
@@ -945,20 +1512,36 @@ public static class ModCompatRewriter
         }
     }
 
-    private static MethodDefinition? FindMatchingFileIo(TypeDefinition fileIoType, string methodName, Mono.Collections.Generic.Collection<ParameterDefinition> ps)
+    private static MethodDefinition? FindMatchingByExactParams(TypeDefinition targetType, string targetName, Mono.Collections.Generic.Collection<ParameterDefinition> ps)
     {
-        string targetName = methodName == "Exists" ? "FileExists" : methodName;
-        return fileIoType.Methods.FirstOrDefault(m =>
+        return targetType.Methods.FirstOrDefault(m =>
             m.Name == targetName && m.Parameters.Count == ps.Count
             && m.Parameters.Select(p => p.ParameterType.FullName).SequenceEqual(ps.Select(p => p.ParameterType.FullName)));
     }
 
+    private static MethodDefinition? FindMatchingFileIo(TypeDefinition fileIoType, string methodName, Mono.Collections.Generic.Collection<ParameterDefinition> ps)
+    {
+        string targetName = methodName switch
+        {
+            "Exists" => "FileExists",
+            "Copy" => "FileCopy",
+            "Move" => "FileMove",
+            "Delete" => "FileDelete",
+            _ => methodName,
+        };
+        return FindMatchingByExactParams(fileIoType, targetName, ps);
+    }
+
     private static MethodDefinition? FindMatchingDirectoryIo(TypeDefinition fileIoType, string methodName, Mono.Collections.Generic.Collection<ParameterDefinition> ps)
     {
-        string targetName = methodName == "Exists" ? "DirectoryExists" : methodName;
-        return fileIoType.Methods.FirstOrDefault(m =>
-            m.Name == targetName && m.Parameters.Count == ps.Count
-            && m.Parameters.Select(p => p.ParameterType.FullName).SequenceEqual(ps.Select(p => p.ParameterType.FullName)));
+        string targetName = methodName switch
+        {
+            "Exists" => "DirectoryExists",
+            "Delete" => "DirectoryDelete",
+            "Move" => "DirectoryMove",
+            _ => methodName,
+        };
+        return FindMatchingByExactParams(fileIoType, targetName, ps);
     }
 
     private static MethodDefinition? FindMethod(TypeDefinition type, string name, int paramCount) =>
@@ -1028,6 +1611,10 @@ public static class ModCompatRewriter
                 return;
 
             cachedGameModule?.Dispose();
+            foreach (ModuleDefinition hm in CachedHostModules)
+                hm.Dispose();
+            CachedHostModules.Clear();
+
             cachedGamePath = gamePath;
             cachedGameHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(gamePath))).Substring(0, 12).ToLowerInvariant();
             cachedGameModule = ModuleDefinition.ReadModule(gamePath, new ReaderParameters
@@ -1035,11 +1622,30 @@ public static class ModCompatRewriter
                 InMemory = true,
                 ReadingMode = ReadingMode.Deferred,
             });
+
+            string? dir = Path.GetDirectoryName(gamePath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                foreach (string sibling in new[] { "StardewValley.GameData.dll", "MonoGame.Framework.dll", "StardewModdingAPI.dll" })
+                {
+                    string sp = Path.Combine(dir!, sibling);
+                    if (!File.Exists(sp)) continue;
+                    try
+                    {
+                        CachedHostModules.Add(ModuleDefinition.ReadModule(sp, new ReaderParameters
+                        {
+                            InMemory = true,
+                            ReadingMode = ReadingMode.Deferred,
+                        }));
+                    }
+                    catch { }
+                }
+            }
         }
     }
 
     /// <summary>
-    /// Releases the in-memory Stardew Valley.dll Mono.Cecil AST (plus embedded PDB metadata)
+    /// Releases the in-memory Stardew Valley.dll + sibling host Mono.Cecil ASTs
     /// after mod loading finishes, saving ~60-100 MB of RAM on iOS devices.
     /// </summary>
     public static void ReleaseCachedGameModule()
@@ -1049,6 +1655,9 @@ public static class ModCompatRewriter
             cachedGameModule?.Dispose();
             cachedGameModule = null;
             cachedGamePath = null;
+            foreach (ModuleDefinition hm in CachedHostModules)
+                hm.Dispose();
+            CachedHostModules.Clear();
         }
     }
 

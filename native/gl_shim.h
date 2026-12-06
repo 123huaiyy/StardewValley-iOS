@@ -23,6 +23,12 @@ void sv_gl_set_etc2_cache_dir(const char *dir_path);
 void sv_gl_clear_etc2_cache(void);
 void sv_gl_get_vram_stats_mb(int *out_compressed_mb, int *out_uncompressed_mb);
 
+// Universal GLES 3.0 Shader & RenderTarget compatibility controls & telemetry.
+void sv_gl_set_auto_repair_shaders(int enabled);
+int sv_gl_get_auto_repair_shaders(void);
+void sv_gl_mark_render_target(uint32_t tex_id);
+void sv_gl_get_shader_compat_stats(int *out_translated, int *out_repaired, int *out_failed, int *out_rt_protected);
+
 // Intercepted SDL_GL_GetProcAddress entry point for MonoGame DesktopGL -> iOS OpenGL ES 3.0.
 void *sv_gl_get_proc_address(const char *proc_name);
 
@@ -70,8 +76,15 @@ int sv_etc2_cache_decode_header(const uint8_t hdr[32], int expected_orig_w, int 
                                 uint8_t expected_scale, int *out_enc_w, int *out_enc_h,
                                 int *out_with_alpha, uint32_t *out_data_size);
 
-// Returns a newly malloc'd sanitized GLSL ES shader string (caller frees).
+// IEEE-754 binary32 <-> binary16 (FP16) helpers used for bulletproof HalfFloat/Float readback & uploads.
+uint16_t sv_f32_to_f16(float value);
+float sv_f16_to_f32(uint16_t bits);
+
+// Returns a newly malloc'd sanitized GLSL ES 3.00 shader string (caller frees).
 char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader);
+
+// Returns a newly malloc'd GLSL ES 1.00 fallback shader string (caller frees).
+char *sv_sanitize_glsl_for_gles100(const char *src, int is_fragment_shader);
 
 #ifdef __cplusplus
 }
