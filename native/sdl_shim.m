@@ -108,6 +108,7 @@ static int g_joy_w = 0, g_joy_a = 0, g_joy_s = 0, g_joy_d = 0;
 static _Atomic int g_wasd_key_mask = 0;
 static uint32_t g_key_down_frame[SDL_NUM_SCANCODES];
 static uint8_t g_key_is_held[SDL_NUM_SCANCODES];
+static int32_t g_key_held_sym[SDL_NUM_SCANCODES];
 #define DEFERRED_KEYUP_CAP 32
 static SDL_Event g_deferred_keyups[DEFERRED_KEYUP_CAP];
 static int g_deferred_keyup_count = 0;
@@ -197,6 +198,7 @@ void sv_input_push_key(int sdl_scancode, int sdl_keycode, int pressed) {
             }
             g_key_down_frame[sdl_scancode] = g_logic_frame_counter;
             g_key_is_held[sdl_scancode] = 1;
+            g_key_held_sym[sdl_scancode] = sdl_keycode;
             synth_push_locked(&ev);
         } else {
             int same_frame = g_key_is_held[sdl_scancode] && (g_key_down_frame[sdl_scancode] == g_logic_frame_counter);
@@ -913,10 +915,35 @@ static void sv_reset_touch_state(void) {
     memset(g_fingers, 0, sizeof(g_fingers));
     g_pinch_active = 0;
     g_two_finger_tap_candidate = 0;
+    sv_input_set_joystick(0.0f, 0.0f);
+    atomic_store_explicit(&g_wasd_key_mask, 0, memory_order_release);
+
     pthread_mutex_lock(&g_input_lock);
     g_mouse_buttons = 0;
     g_mouse_latch_mask = 0;
     g_mouse_latch_swaps = 0;
+    for (int i = 0; i < g_deferred_keyup_count; i++) {
+        synth_push_locked(&g_deferred_keyups[i]);
+    }
+    g_deferred_keyup_count = 0;
+    uint32_t now_ts = SDL_GetTicks();
+    uint32_t win_id = main_window_id();
+    for (int sc = 0; sc < SDL_NUM_SCANCODES; sc++) {
+        if (g_key_is_held[sc]) {
+            g_key_is_held[sc] = 0;
+            SDL_Event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = SDL_KEYUP;
+            ev.key.timestamp = now_ts;
+            ev.key.windowID = win_id;
+            ev.key.state = SDL_RELEASED;
+            ev.key.repeat = 0;
+            ev.key.keysym.scancode = (SDL_Scancode)sc;
+            ev.key.keysym.sym = (SDL_Keycode)g_key_held_sym[sc];
+            ev.key.keysym.mod = KMOD_NONE;
+            synth_push_locked(&ev);
+        }
+    }
     pthread_mutex_unlock(&g_input_lock);
 }
 

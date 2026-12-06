@@ -231,9 +231,132 @@ private struct SVLiveControlNode: View {
     }
 }
 
+// ---- Direct UIKit Multi-Touch Pad (Immune to SwiftUI DragGesture Stuck-Touch Bug) ---
+
+/// Direct UIKit touch receiver (`touchesBegan/Moved/Ended/Cancelled`) pinned to one `UITouch`.
+/// Unlike SwiftUI `DragGesture`:
+/// 1. ALWAYS fires `onTouchEnd` on `touchesCancelled` (Home Bar edge swipe, notifications, modals) -> NEVER sticks!
+/// 2. Tracks one specific `UITouch` by identity -> 100% simultaneous multi-touch across Joystick + ABXY + World!
+/// 3. Auto-evicts stale touches if a previous touch ended outside UIKit delivery -> NEVER locks out!
+final class SVDirectTouchUIView: UIView {
+    private static let registry = NSHashTable<SVDirectTouchUIView>.weakObjects()
+
+    var onTouchUpdate: ((CGPoint, CGSize) -> Void)?
+    var onTouchEnd: (() -> Void)?
+    var circularHitArea: Bool = false
+    private weak var activeTouch: UITouch?
+    private var isTracking = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = true
+        isExclusiveTouch = false
+        SVDirectTouchUIView.registry.add(self)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard super.point(inside: point, with: event) else { return false }
+        if !circularHitArea { return true }
+        let rx = bounds.width * 0.5
+        let ry = bounds.height * 0.5
+        guard rx > 0 && ry > 0 else { return true }
+        let dx = (point.x - rx) / rx
+        let dy = (point.y - ry) / ry
+        return (dx * dx + dy * dy) <= 1.04
+    }
+
+    static func resetAll() {
+        let doReset = {
+            for view in registry.allObjects {
+                view.forceRelease()
+            }
+        }
+        if Thread.isMainThread {
+            doReset()
+        } else {
+            DispatchQueue.main.async(execute: doReset)
+        }
+    }
+
+    func forceRelease() {
+        if activeTouch != nil || isTracking {
+            activeTouch = nil
+            isTracking = false
+            onTouchEnd?()
+        }
+    }
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden { forceRelease() }
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            forceRelease()
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let prev = activeTouch {
+            let stillLive = (prev.phase != .ended && prev.phase != .cancelled)
+                && (event?.allTouches?.contains(prev) ?? false)
+            if !stillLive {
+                forceRelease()
+            }
+        }
+        guard activeTouch == nil, let t = touches.first else { return }
+        activeTouch = t
+        isTracking = true
+        onTouchUpdate?(t.location(in: self), bounds.size)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = activeTouch, touches.contains(t) else { return }
+        onTouchUpdate?(t.location(in: self), bounds.size)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = activeTouch, touches.contains(t) else { return }
+        forceRelease()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = activeTouch, touches.contains(t) else { return }
+        forceRelease()
+    }
+}
+
+private struct SVDirectTouchPad: UIViewRepresentable {
+    var circular: Bool = false
+    let onUpdate: (CGPoint, CGSize) -> Void
+    let onEnd: () -> Void
+
+    func makeUIView(context: Context) -> SVDirectTouchUIView {
+        let v = SVDirectTouchUIView(frame: .zero)
+        v.circularHitArea = circular
+        v.onTouchUpdate = onUpdate
+        v.onTouchEnd = onEnd
+        return v
+    }
+
+    func updateUIView(_ uiView: SVDirectTouchUIView, context: Context) {
+        uiView.circularHitArea = circular
+        uiView.onTouchUpdate = onUpdate
+        uiView.onTouchEnd = onEnd
+    }
+}
+
 // ---- Minimalist Stardew Valley Styled Controls -----------------------------
 
-/// Minimalist Stardew wood-compass analog stick (maps smoothly to WASD)
+/// Minimalist Stardew wood-compass analog stick (maps smoothly to WASD via direct UIKit touch)
 private struct SVStardewJoystickView: View {
     let diameter: CGFloat
     let theme: SVHudTheme
@@ -243,7 +366,6 @@ private struct SVStardewJoystickView: View {
 
     var body: some View {
         let radius = diameter * 0.5
-        let maxTravel = radius * 0.58
         let knobDia = diameter * 0.40
 
         ZStack {
@@ -294,34 +416,40 @@ private struct SVStardewJoystickView: View {
                 .offset(knobOffset)
         }
         .frame(width: diameter, height: diameter)
-        .contentShape(Circle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    guard isInteractive else { return }
-                    isActive = true
-                    let dx = value.location.x - radius
-                    let dy = value.location.y - radius
-                    let dist = hypot(dx, dy)
-                    let clamped = min(dist, maxTravel)
-                    let angle = atan2(dy, dx)
-                    let ox = cos(angle) * clamped
-                    let oy = sin(angle) * clamped
-                    knobOffset = CGSize(width: ox, height: oy)
-                    sv_input_set_joystick(Float(ox / maxTravel), Float(oy / maxTravel))
-                }
-                .onEnded { _ in
-                    guard isInteractive else { return }
-                    withAnimation(.spring(response: 0.16, dampingFraction: 0.72)) {
-                        knobOffset = .zero
-                        isActive = false
+        .allowsHitTesting(false)
+        .overlay {
+            if isInteractive {
+                SVDirectTouchPad(
+                    circular: true,
+                    onUpdate: { loc, size in
+                        let cx = size.width > 0 ? size.width * 0.5 : radius
+                        let cy = size.height > 0 ? size.height * 0.5 : radius
+                        let travel = max(1, min(cx, cy) * 0.58)
+                        isActive = true
+                        let dx = loc.x - cx
+                        let dy = loc.y - cy
+                        let dist = hypot(dx, dy)
+                        let clamped = min(dist, travel)
+                        let angle = atan2(dy, dx)
+                        let ox = cos(angle) * clamped
+                        let oy = sin(angle) * clamped
+                        knobOffset = CGSize(width: ox, height: oy)
+                        sv_input_set_joystick(Float(ox / travel), Float(oy / travel))
+                    },
+                    onEnd: {
+                        withAnimation(.spring(response: 0.14, dampingFraction: 0.74)) {
+                            knobOffset = .zero
+                            isActive = false
+                        }
+                        sv_input_set_joystick(0, 0)
                     }
-                    sv_input_set_joystick(0, 0)
-                },
-            including: isInteractive ? .all : .none
-        )
+                )
+            }
+        }
         .onDisappear {
             if isInteractive {
+                knobOffset = .zero
+                isActive = false
                 sv_input_set_joystick(0, 0)
             }
         }
@@ -418,26 +546,28 @@ private struct SVStardewDPadView: View {
                 .offset(x: chevronOffset)
         }
         .frame(width: size, height: size)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    guard isInteractive else { return }
-                    let dx = value.location.x - center
-                    let dy = value.location.y - center
-                    let dead = size * 0.10
-                    let u = dy < -dead && abs(dy) > abs(dx) * 0.42
-                    let d = dy > dead && abs(dy) > abs(dx) * 0.42
-                    let l = dx < -dead && abs(dx) > abs(dy) * 0.42
-                    let r = dx > dead && abs(dx) > abs(dy) * 0.42
-                    applyDirections(u: u, d: d, l: l, r: r)
-                }
-                .onEnded { _ in
-                    guard isInteractive else { return }
-                    applyDirections(u: false, d: false, l: false, r: false)
-                },
-            including: isInteractive ? .all : .none
-        )
+        .allowsHitTesting(false)
+        .overlay {
+            if isInteractive {
+                SVDirectTouchPad(
+                    onUpdate: { loc, boundsSize in
+                        let cx = boundsSize.width > 0 ? boundsSize.width * 0.5 : center
+                        let cy = boundsSize.height > 0 ? boundsSize.height * 0.5 : center
+                        let dx = loc.x - cx
+                        let dy = loc.y - cy
+                        let dead = min(cx, cy) * 0.20
+                        let u = dy < -dead && abs(dy) > abs(dx) * 0.42
+                        let d = dy > dead && abs(dy) > abs(dx) * 0.42
+                        let l = dx < -dead && abs(dx) > abs(dy) * 0.42
+                        let r = dx > dead && abs(dx) > abs(dy) * 0.42
+                        applyDirections(u: u, d: d, l: l, r: r)
+                    },
+                    onEnd: {
+                        applyDirections(u: false, d: false, l: false, r: false)
+                    }
+                )
+            }
+        }
         .onDisappear {
             if isInteractive {
                 applyDirections(u: false, d: false, l: false, r: false)
@@ -467,25 +597,27 @@ private struct SVStardewButtonView: View {
         buttonContent(w: w, h: h)
             .scaleEffect(isPressed ? 0.91 : 1.0)
             .animation(.easeOut(duration: 0.08), value: isPressed)
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        guard isInteractive else { return }
-                        if !isPressed {
-                            isPressed = true
-                            layoutStore.fireLightHaptic()
-                            item.action.trigger(pressed: true)
+            .allowsHitTesting(false)
+            .overlay {
+                if isInteractive {
+                    SVDirectTouchPad(
+                        circular: item.kind == .faceButton,
+                        onUpdate: { _, _ in
+                            if !isPressed {
+                                isPressed = true
+                                layoutStore.fireLightHaptic()
+                                item.action.trigger(pressed: true)
+                            }
+                        },
+                        onEnd: {
+                            if isPressed {
+                                isPressed = false
+                                item.action.trigger(pressed: false)
+                            }
                         }
-                    }
-                    .onEnded { _ in
-                        guard isInteractive else { return }
-                        if isPressed {
-                            isPressed = false
-                            item.action.trigger(pressed: false)
-                        }
-                    },
-                including: isInteractive ? .all : .none
-            )
+                    )
+                }
+            }
             .onDisappear {
                 if isInteractive && isPressed {
                     isPressed = false

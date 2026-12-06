@@ -70,7 +70,14 @@ final class SVOverlayState: ObservableObject {
 
     @Published var isModManagerPresented: Bool = false
     @Published var isEditingLayout: Bool = false
-    @Published var isHudHidden: Bool = false
+    @Published var isHudHidden: Bool = false {
+        didSet {
+            if isHudHidden {
+                SVDirectTouchUIView.resetAll()
+                sv_sdl_reset_touches()
+            }
+        }
+    }
     @Published var controllerConnected: Bool = false
     @Published var showModHotkeys: Bool = true
     @Published var controlMode: Int = 0 { // 0=Hybrid, 1=VirtualPad, 2=TapToMove
@@ -140,6 +147,14 @@ final class SVOverlayState: ObservableObject {
         sv_touch_set_auto_attack(autoAttackEnabled ? 1 : 0)
         sv_touch_set_target_fps_mode(Int32(targetFpsMode))
         sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            SVDirectTouchUIView.resetAll()
+            sv_sdl_reset_touches()
+        }
         DispatchQueue.main.async {
             if !self.loadingStatus.isEmpty {
                 self.startLoadingTimerLocked()
@@ -513,6 +528,7 @@ final class SVOverlayHost {
             }
             guard let presenter = self.topPresenter() else { return }
             SVOverlayState.shared.isModManagerPresented = true
+            SVDirectTouchUIView.resetAll()
             self.overlayContainer?.isHidden = true
             sv_sdl_reset_touches()
             let modal = SVLandscapeHostingController(rootView: SVModManagerView(state: SVOverlayState.shared))
@@ -533,6 +549,7 @@ final class SVOverlayHost {
     func openLayoutEditor() {
         DispatchQueue.main.async {
             let enterEdit = {
+                SVDirectTouchUIView.resetAll()
                 SVOverlayState.shared.isHudHidden = false
                 SVOverlayState.shared.isEditingLayout = true
                 sv_sdl_reset_touches()
@@ -558,6 +575,7 @@ final class SVOverlayHost {
                 return
             }
             guard let presenter = self.topPresenter() else { return }
+            SVDirectTouchUIView.resetAll()
             self.overlayContainer?.isHidden = true
             sv_sdl_reset_touches()
             let modal = SVLandscapeHostingController(rootView: content)
