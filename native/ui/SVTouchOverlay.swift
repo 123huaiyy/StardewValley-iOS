@@ -450,166 +450,164 @@ private struct SVStardewButtonView: View {
         let w = base.width * scale
         let h = base.height * scale
 
-        Group {
-            switch item.kind {
-            case .faceButton:
-                ZStack {
-                    Circle()
-                        .fill(
-                            isPressed
-                            ? LinearGradient(colors: [theme.pressedFill, theme.pressedFill], startPoint: .top, endPoint: .bottom)
-                            : LinearGradient(colors: [theme.fillTop, theme.fillBottom], startPoint: .topLeading, endPoint: .bottomTrailing)
-                        )
-                        .overlay(
-                            Circle().stroke(theme.outerBorder, lineWidth: 2.0)
-                        )
-                        .overlay(
-                            Circle()
-                                .inset(by: 2.2)
-                                .stroke(
-                                    (item.accent == .wood ? theme.innerRim : accentColor.opacity(theme == .parchmentLight ? 0.72 : 0.68)),
-                                    lineWidth: 1.35
-                                )
-                        )
-                        .shadow(color: .black.opacity(0.30), radius: 3, x: 0, y: 1.5)
-
-                    VStack(spacing: 0) {
-                        if let sym = item.symbolName, !sym.isEmpty {
-                            Image(systemName: sym)
-                                .font(.system(size: max(13, h * 0.34), weight: .bold))
-                                .foregroundColor(theme.primaryText)
-                        } else {
-                            Text(item.label)
-                                .font(.system(size: max(13, h * (item.sublabel.isEmpty ? 0.34 : 0.31)), weight: .heavy, design: .rounded))
-                                .foregroundColor(item.accent == .wood || theme == .parchmentLight ? theme.primaryText : accentColor.opacity(0.96))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.65)
-                        }
-                        if !item.sublabel.isEmpty {
-                            Text(item.sublabel)
-                                .font(.system(size: max(8.5, h * 0.165), weight: .semibold))
-                                .foregroundColor(theme.secondaryText)
-                                .lineLimit(1)
+        buttonContent(w: w, h: h)
+            .scaleEffect(isPressed ? 0.91 : 1.0)
+            .animation(.easeOut(duration: 0.08), value: isPressed)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard isInteractive else { return }
+                        if !isPressed {
+                            isPressed = true
+                            layoutStore.fireLightHaptic()
+                            item.action.trigger(pressed: true)
                         }
                     }
-                    .padding(.horizontal, 4)
+                    .onEnded { _ in
+                        guard isInteractive else { return }
+                        if isPressed {
+                            isPressed = false
+                            item.action.trigger(pressed: false)
+                        }
+                    }
+            )
+            .onDisappear {
+                if isInteractive && isPressed {
+                    isPressed = false
+                    item.action.trigger(pressed: false)
                 }
-                .frame(width: w, height: h)
-                .contentShape(Circle())
+            }
+    }
 
-            case .shoulderButton:
-                let corner = max(7, h * 0.32)
-                ZStack {
+    @ViewBuilder
+    private func buttonContent(w: CGFloat, h: CGFloat) -> some View {
+        switch item.kind {
+        case .faceButton:
+            faceButtonView(w: w, h: h)
+        case .shoulderButton:
+            shoulderButtonView(w: w, h: h)
+        case .miniButton, .joystick, .dpad:
+            miniButtonView(w: w, h: h)
+        }
+    }
+
+    private func faceButtonView(w: CGFloat, h: CGFloat) -> some View {
+        let rimColor = (item.accent == .wood ? theme.innerRim : accentColor.opacity(theme == .parchmentLight ? 0.72 : 0.68))
+        let fillGrad = isPressed
+            ? LinearGradient(colors: [theme.pressedFill, theme.pressedFill], startPoint: .top, endPoint: .bottom)
+            : LinearGradient(colors: [theme.fillTop, theme.fillBottom], startPoint: .topLeading, endPoint: .bottomTrailing)
+        return ZStack {
+            Circle()
+                .fill(fillGrad)
+                .overlay(Circle().stroke(theme.outerBorder, lineWidth: 2.0))
+                .overlay(Circle().inset(by: 2.2).stroke(rimColor, lineWidth: 1.35))
+                .shadow(color: .black.opacity(0.30), radius: 3, x: 0, y: 1.5)
+
+            VStack(spacing: 0) {
+                if let sym = item.symbolName, !sym.isEmpty {
+                    Image(systemName: sym)
+                        .font(.system(size: max(13, h * 0.34), weight: .bold))
+                        .foregroundColor(theme.primaryText)
+                } else {
+                    Text(item.label)
+                        .font(.system(size: max(13, h * (item.sublabel.isEmpty ? 0.34 : 0.31)), weight: .heavy, design: .rounded))
+                        .foregroundColor(item.accent == .wood || theme == .parchmentLight ? theme.primaryText : accentColor.opacity(0.96))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                }
+                if !item.sublabel.isEmpty {
+                    Text(item.sublabel)
+                        .font(.system(size: max(8.5, h * 0.165), weight: .semibold))
+                        .foregroundColor(theme.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .frame(width: w, height: h)
+        .contentShape(Circle())
+    }
+
+    private func shoulderButtonView(w: CGFloat, h: CGFloat) -> some View {
+        let corner = max(7, h * 0.32)
+        let rimColor = (item.accent == .wood ? theme.innerRim : accentColor.opacity(0.62))
+        let fillGrad = isPressed
+            ? LinearGradient(colors: [theme.pressedFill, theme.pressedFill], startPoint: .top, endPoint: .bottom)
+            : LinearGradient(colors: [theme.fillTop, theme.fillBottom], startPoint: .top, endPoint: .bottom)
+        return ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(fillGrad)
+                .overlay(
                     RoundedRectangle(cornerRadius: corner, style: .continuous)
-                        .fill(
-                            isPressed
-                            ? LinearGradient(colors: [theme.pressedFill, theme.pressedFill], startPoint: .top, endPoint: .bottom)
-                            : LinearGradient(colors: [theme.fillTop, theme.fillBottom], startPoint: .top, endPoint: .bottom)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                                .stroke(theme.outerBorder, lineWidth: 1.8)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: max(5, corner - 1.8), style: .continuous)
-                                .inset(by: 1.8)
-                                .stroke(
-                                    (item.accent == .wood ? theme.innerRim : accentColor.opacity(0.62)),
-                                    lineWidth: 1.0
-                                )
-                        )
-                        .shadow(color: .black.opacity(0.28), radius: 2.5, x: 0, y: 1.2)
+                        .stroke(theme.outerBorder, lineWidth: 1.8)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: max(5, corner - 1.8), style: .continuous)
+                        .inset(by: 1.8)
+                        .stroke(rimColor, lineWidth: 1.0)
+                )
+                .shadow(color: .black.opacity(0.28), radius: 2.5, x: 0, y: 1.2)
 
-                    HStack(spacing: 4) {
-                        if let sym = item.symbolName, !sym.isEmpty {
-                            Image(systemName: sym)
-                                .font(.system(size: max(11, h * 0.38), weight: .bold))
-                                .foregroundColor(theme.primaryText)
-                        }
-                        Text(item.label)
-                            .font(.system(size: max(11, h * 0.38), weight: .heavy, design: .rounded))
-                            .foregroundColor(theme.primaryText)
-                            .lineLimit(1)
-                        if !item.sublabel.isEmpty {
-                            Text(item.sublabel)
-                                .font(.system(size: max(9, h * 0.28), weight: .medium))
-                                .foregroundColor(theme.secondaryText)
-                                .lineLimit(1)
-                        }
-                    }
+            HStack(spacing: 4) {
+                if let sym = item.symbolName, !sym.isEmpty {
+                    Image(systemName: sym)
+                        .font(.system(size: max(11, h * 0.38), weight: .bold))
+                        .foregroundColor(theme.primaryText)
+                }
+                Text(item.label)
+                    .font(.system(size: max(11, h * 0.38), weight: .heavy, design: .rounded))
+                    .foregroundColor(theme.primaryText)
+                    .lineLimit(1)
+                if !item.sublabel.isEmpty {
+                    Text(item.sublabel)
+                        .font(.system(size: max(9, h * 0.28), weight: .medium))
+                        .foregroundColor(theme.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+        .frame(minWidth: w, height: h)
+        .fixedSize(horizontal: true, vertical: false)
+        .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+    }
+
+    private func miniButtonView(w: CGFloat, h: CGFloat) -> some View {
+        let corner = max(6, h * 0.28)
+        let rimColor = (item.accent == .wood ? theme.innerRim : accentColor.opacity(0.58))
+        let fillGrad = isPressed
+            ? LinearGradient(colors: [theme.pressedFill, theme.pressedFill], startPoint: .top, endPoint: .bottom)
+            : LinearGradient(colors: [theme.fillTop, theme.fillBottom], startPoint: .top, endPoint: .bottom)
+        return ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(fillGrad)
+                .overlay(
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .stroke(theme.outerBorder, lineWidth: 1.5)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: max(4, corner - 1.5), style: .continuous)
+                        .inset(by: 1.5)
+                        .stroke(rimColor, lineWidth: 0.9)
+                )
+                .shadow(color: .black.opacity(0.26), radius: 2, x: 0, y: 1)
+
+            if let sym = item.symbolName, !sym.isEmpty {
+                Image(systemName: sym)
+                    .font(.system(size: max(11, h * 0.42), weight: .bold))
+                    .foregroundColor(theme.primaryText)
                     .padding(.horizontal, 8)
-                }
-                .frame(minWidth: w, height: h)
-                .fixedSize(horizontal: true, vertical: false)
-                .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-
-            case .miniButton, .joystick, .dpad:
-                let corner = max(6, h * 0.28)
-                ZStack {
-                    RoundedRectangle(cornerRadius: corner, style: .continuous)
-                        .fill(
-                            isPressed
-                            ? LinearGradient(colors: [theme.pressedFill, theme.pressedFill], startPoint: .top, endPoint: .bottom)
-                            : LinearGradient(colors: [theme.fillTop, theme.fillBottom], startPoint: .top, endPoint: .bottom)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                                .stroke(theme.outerBorder, lineWidth: 1.5)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: max(4, corner - 1.5), style: .continuous)
-                                .inset(by: 1.5)
-                                .stroke(
-                                    (item.accent == .wood ? theme.innerRim : accentColor.opacity(0.58)),
-                                    lineWidth: 0.9
-                                )
-                        )
-                        .shadow(color: .black.opacity(0.26), radius: 2, x: 0, y: 1)
-
-                    if let sym = item.symbolName, !sym.isEmpty {
-                        Image(systemName: sym)
-                            .font(.system(size: max(11, h * 0.42), weight: .bold))
-                            .foregroundColor(theme.primaryText)
-                            .padding(.horizontal, 8)
-                    } else {
-                        Text(item.label)
-                            .font(.system(size: max(10.5, h * 0.38), weight: .bold, design: .rounded))
-                            .foregroundColor(theme.primaryText)
-                            .lineLimit(1)
-                            .padding(.horizontal, 8)
-                    }
-                }
-                .frame(minWidth: w, height: h)
-                .fixedSize(horizontal: true, vertical: false)
-                .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            } else {
+                Text(item.label)
+                    .font(.system(size: max(10.5, h * 0.38), weight: .bold, design: .rounded))
+                    .foregroundColor(theme.primaryText)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
             }
         }
-        .scaleEffect(isPressed ? 0.91 : 1.0)
-        .animation(.easeOut(duration: 0.08), value: isPressed)
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard isInteractive else { return }
-                    if !isPressed {
-                        isPressed = true
-                        layoutStore.fireLightHaptic()
-                        item.action.trigger(pressed: true)
-                    }
-                }
-                .onEnded { _ in
-                    guard isInteractive else { return }
-                    if isPressed {
-                        isPressed = false
-                        item.action.trigger(pressed: false)
-                    }
-                }
-        )
-        .onDisappear {
-            if isInteractive && isPressed {
-                isPressed = false
-                item.action.trigger(pressed: false)
-            }
-        }
+        .frame(minWidth: w, height: h)
+        .fixedSize(horizontal: true, vertical: false)
+        .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
     }
 }
 
