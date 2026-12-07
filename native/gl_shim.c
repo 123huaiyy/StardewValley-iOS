@@ -1745,10 +1745,11 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
 #define SV_TEX_MODE_ETC2_RGB  2
 #define SV_TEX_MODE_ETC2_RGBA 3
 
-#define SV_TEX_FLAG_RENDER_TARGET 0x01u
-#define SV_TEX_FLAG_DYNAMIC       0x02u
-#define SV_TEX_FLAG_NO_COMPRESS   0x04u
+#define SV_TEX_FLAG_RENDER_TARGET  0x01u
+#define SV_TEX_FLAG_DYNAMIC        0x02u
+#define SV_TEX_FLAG_NO_COMPRESS    0x04u
 #define SV_TEX_FLAG_FLOAT_PROMOTED 0x08u
+#define SV_TEX_FLAG_FLOAT32        0x10u
 
 static GLuint g_default_fbo = 0;
 static GLuint g_resolve_fbo = 0;
@@ -1818,6 +1819,7 @@ static _Atomic uint64_t g_live_uncompressed_bytes = 0;
 
 // Hardware float render-target capability probe (lazily initialized on active EAGL GLES 3.0 context).
 static int g_float_caps_probed = 0;
+static int g_has_float_linear = 0;
 static int g_rgba32f_rt_ok = 0;
 static int g_rg32f_rt_ok = 0;
 static int g_r32f_rt_ok = 0;
@@ -2226,8 +2228,18 @@ static void sv_glActiveTexture(GLenum texture) {
     glActiveTexture(texture);
 }
 
+static GLuint sv_get_current_bound_tex_2d(void) {
+    if (g_active_tex_unit_valid && g_active_tex_unit >= 0 && g_active_tex_unit < 32 &&
+        g_bound_tex_2d_valid[g_active_tex_unit]) {
+        return g_bound_tex_2d[g_active_tex_unit];
+    }
+    GLint b = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
+    return (GLuint)b;
+}
+
 static void sv_glBindTexture(GLenum target, GLuint texture) {
-    if (target == GL_TEXTURE_2D && g_active_tex_unit >= 0 && g_active_tex_unit < 32) {
+    if (target == GL_TEXTURE_2D && g_active_tex_unit_valid && g_active_tex_unit >= 0 && g_active_tex_unit < 32) {
         if (g_bound_tex_2d_valid[g_active_tex_unit] && g_bound_tex_2d[g_active_tex_unit] == texture)
             return;
         g_bound_tex_2d[g_active_tex_unit] = texture;
@@ -2470,12 +2482,30 @@ static void sv_glInvalidateFramebuffer(GLenum target, GLsizei numAttachments, co
     glInvalidateFramebuffer(target, count, tmp);
 }
 
+static GLint sv_clamp_float32_filter(GLenum target, GLenum pname, GLint param) {
+    if (g_has_float_linear || target != GL_TEXTURE_2D)
+        return param;
+    if (pname != GL_TEXTURE_MIN_FILTER && pname != GL_TEXTURE_MAG_FILTER)
+        return param;
+    if (param != GL_LINEAR && param != GL_LINEAR_MIPMAP_NEAREST && param != GL_LINEAR_MIPMAP_LINEAR &&
+        param != GL_NEAREST_MIPMAP_LINEAR)
+        return param;
+    GLuint bound = sv_get_current_bound_tex_2d();
+    SvTexInfo *e = bound ? tex_table_find_entry(bound) : NULL;
+    if (!e || (e->flags & SV_TEX_FLAG_FLOAT32) == 0)
+        return param;
+    if (param == GL_LINEAR)
+        return GL_NEAREST;
+    return GL_NEAREST_MIPMAP_NEAREST;
+}
+
 static void sv_glTexParameteri(GLenum target, GLenum pname, GLint param) {
     if (pname == GL_DESKTOP_TEXTURE_LOD_BIAS || pname == GL_DESKTOP_TEXTURE_BORDER_COLOR)
         return;
     if ((pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) &&
         (param == GL_DESKTOP_CLAMP || param == GL_DESKTOP_CLAMP_TO_BORDER))
         param = GL_CLAMP_TO_EDGE;
+    param = sv_clamp_float32_filter(target, pname, param);
     sv_trace_gl_op("glTexParameteri", (uint32_t)target, (uint32_t)pname, (uint32_t)param);
     glTexParameteri(target, pname, param);
 }
@@ -2486,6 +2516,8 @@ static void sv_glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
     if ((pname == GL_TEXTURE_WRAP_S || pname == GL_TEXTURE_WRAP_T || pname == GL_TEXTURE_WRAP_R) &&
         ((GLint)param == GL_DESKTOP_CLAMP || (GLint)param == GL_DESKTOP_CLAMP_TO_BORDER))
         param = (GLfloat)GL_CLAMP_TO_EDGE;
+    if (pname == GL_TEXTURE_MIN_FILTER || pname == GL_TEXTURE_MAG_FILTER)
+        param = (GLfloat)sv_clamp_float32_filter(target, pname, (GLint)param);
     sv_trace_gl_op("glTexParameterf", (uint32_t)target, (uint32_t)pname, (uint32_t)(GLint)param);
     glTexParameterf(target, pname, param);
 }
@@ -2513,6 +2545,13 @@ static void sv_glTexParameteriv(GLenum target, GLenum pname, const GLint *params
         GLint mapped = GL_CLAMP_TO_EDGE;
         glTexParameteriv(target, pname, &mapped);
         return;
+    }
+    if (params && (pname == GL_TEXTURE_MIN_FILTER || pname == GL_TEXTURE_MAG_FILTER)) {
+        GLint mapped = sv_clamp_float32_filter(target, pname, *params);
+        if (mapped != *params) {
+            glTexParameteriv(target, pname, &mapped);
+            return;
+        }
     }
     sv_trace_gl_op("glTexParameteriv", (uint32_t)target, (uint32_t)pname, params ? (uint32_t)*params : 0);
     glTexParameteriv(target, pname, params);
@@ -2823,22 +2862,82 @@ static int probe_single_fbo_format(GLenum internalfmt, GLenum fmt, GLenum type) 
     return complete;
 }
 
+static int probe_r32f_max_blend(void) {
+    if (!ensure_blit_pipeline())
+        return -1;
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 4, 4, 0, GL_RED, GL_FLOAT, NULL);
+    int ok = 0;
+    if (glGetError() == GL_NO_ERROR) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+            GLint prev_prog = 0, prev_vao = 0, prev_vp[4] = {0}, prev_eq_rgb = GL_FUNC_ADD, prev_eq_a = GL_FUNC_ADD;
+            GLboolean prev_blend = glIsEnabled(GL_BLEND);
+            GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+            GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
+            GLboolean prev_stencil = glIsEnabled(GL_STENCIL_TEST);
+            GLboolean prev_cull = glIsEnabled(GL_CULL_FACE);
+            glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+            glGetIntegerv(GL_VIEWPORT, prev_vp);
+            glGetIntegerv(GL_BLEND_EQUATION_RGB, &prev_eq_rgb);
+            glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &prev_eq_a);
+
+            if (prev_scissor) glDisable(GL_SCISSOR_TEST);
+            if (prev_depth) glDisable(GL_DEPTH_TEST);
+            if (prev_stencil) glDisable(GL_STENCIL_TEST);
+            if (prev_cull) glDisable(GL_CULL_FACE);
+            glViewport(0, 0, 4, 4);
+            glEnable(GL_BLEND);
+            glBlendEquation(GL_MAX);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glUseProgram(g_blit_prog);
+            glBindVertexArray(g_blit_vao);
+            while (glGetError() != GL_NO_ERROR) {}
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            ok = (glGetError() == GL_NO_ERROR) ? 1 : 0;
+
+            glBlendEquationSeparate((GLenum)prev_eq_rgb, (GLenum)prev_eq_a);
+            if (!prev_blend) glDisable(GL_BLEND);
+            if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+            if (prev_depth) glEnable(GL_DEPTH_TEST);
+            if (prev_stencil) glEnable(GL_STENCIL_TEST);
+            if (prev_cull) glEnable(GL_CULL_FACE);
+            glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+            glBindVertexArray((GLuint)prev_vao);
+            glUseProgram((GLuint)prev_prog);
+            g_bound_elem_buf_valid = 0;
+            g_attrib_divisor_valid = 0;
+        }
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    }
+    glDeleteTextures(1, &tex);
+    while (glGetError() != GL_NO_ERROR) {}
+    return ok;
+}
+
 static void ensure_float_rt_caps_probed(void) {
     if (g_float_caps_probed)
         return;
     g_float_caps_probed = 1;
 
-    // Check whether true 32-bit float linear filtering is advertised by this GLES 3.0 driver.
-    int has_float_linear = 0;
+    // Inspect real GLES 3.0 extensions for 32-bit float filtering, renderability, and blending.
+    int has_float_linear = 0, has_cbf = 0, has_cbhf = 0, has_float_blend = 0;
     GLint num = 0;
     glGetIntegerv(GL_NUM_EXTENSIONS, &num);
     for (GLint i = 0; i < num; i++) {
         const char *e = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
-        if (e && strcmp(e, "GL_OES_texture_float_linear") == 0) {
-            has_float_linear = 1;
-            break;
-        }
+        if (!e) continue;
+        if (strcmp(e, "GL_OES_texture_float_linear") == 0) has_float_linear = 1;
+        else if (strcmp(e, "GL_EXT_color_buffer_float") == 0) has_cbf = 1;
+        else if (strcmp(e, "GL_EXT_color_buffer_half_float") == 0) has_cbhf = 1;
+        else if (strcmp(e, "GL_EXT_float_blend") == 0) has_float_blend = 1;
     }
+    g_has_float_linear = has_float_linear;
     while (glGetError() != GL_NO_ERROR) {}
 
     if (!g_readback_fbo)
@@ -2850,9 +2949,14 @@ static void ensure_float_rt_caps_probed(void) {
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_i);
 
     glBindFramebuffer(GL_FRAMEBUFFER, g_readback_fbo);
-    g_rgba32f_rt_ok = has_float_linear && probe_single_fbo_format(GL_RGBA32F, GL_RGBA, GL_FLOAT);
-    g_rg32f_rt_ok = has_float_linear && probe_single_fbo_format(GL_RG32F, GL_RG, GL_FLOAT);
-    g_r32f_rt_ok = has_float_linear && probe_single_fbo_format(GL_R32F, GL_RED, GL_FLOAT);
+    // CRITICAL: Probe 32F FBO renderability INDEPENDENTLY of OES_texture_float_linear!
+    // Shaders like DynamicShader DepthOfField pack 24-bit integer values (> 2,000,000) into
+    // point-sampled GL_R32F targets; downgrading R32F -> R16F (max 65,504) overflows to +Inf/NaN!
+    // When float_linear==0, sv_glTexImage2D + sv_glTexParameter* clamp 32F filters to GL_NEAREST.
+    g_rgba32f_rt_ok = probe_single_fbo_format(GL_RGBA32F, GL_RGBA, GL_FLOAT);
+    g_rg32f_rt_ok = probe_single_fbo_format(GL_RG32F, GL_RG, GL_FLOAT);
+    g_r32f_rt_ok = probe_single_fbo_format(GL_R32F, GL_RED, GL_FLOAT);
+    int r32f_blend_ok = g_r32f_rt_ok ? probe_r32f_max_blend() : 0;
     int rgba16f_ok = probe_single_fbo_format(GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT);
     int rg16f_ok = probe_single_fbo_format(GL_RG16F, GL_RG, GL_HALF_FLOAT);
     int r16f_ok = probe_single_fbo_format(GL_R16F, GL_RED, GL_HALF_FLOAT);
@@ -2862,13 +2966,13 @@ static void ensure_float_rt_caps_probed(void) {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_draw_i);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_read_i);
     g_fbo_shadow_valid = 0;
-    if (g_active_tex_unit >= 0 && g_active_tex_unit < 32)
-        g_bound_tex_2d_valid[g_active_tex_unit] = 0;
+    memset(g_bound_tex_2d_valid, 0, sizeof(g_bound_tex_2d_valid));
 
-    char msg[240];
+    char msg[280];
     snprintf(msg, sizeof(msg),
-             "gl_shim: GLES 3.0 RT probe: float_lin=%d 32F(RGBA=%d,RG=%d,R=%d) 16F(RGBA=%d,RG=%d,R=%d) R8=%d",
-             has_float_linear, g_rgba32f_rt_ok, g_rg32f_rt_ok, g_r32f_rt_ok,
+             "gl_shim: GLES 3.0 RT probe: float_lin=%d ext(cbf=%d,cbhf=%d,fblend=%d) 32F(RGBA=%d,RG=%d,R=%d,blend=%d) 16F(RGBA=%d,RG=%d,R=%d) R8=%d",
+             has_float_linear, has_cbf, has_cbhf, has_float_blend,
+             g_rgba32f_rt_ok, g_rg32f_rt_ok, g_r32f_rt_ok, r32f_blend_ok,
              rgba16f_ok, rg16f_ok, r16f_ok, r8_ok);
     sv_bridge_log_line(msg);
 }
@@ -2886,12 +2990,7 @@ static void sv_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum t
 
 static void sv_glGenerateMipmap(GLenum target) {
     if (target == GL_TEXTURE_2D) {
-        GLuint bound = (g_active_tex_unit >= 0 && g_active_tex_unit < 32) ? g_bound_tex_2d[g_active_tex_unit] : 0;
-        if (!bound) {
-            GLint b = 0;
-            glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
-            bound = (GLuint)b;
-        }
+        GLuint bound = sv_get_current_bound_tex_2d();
         if (bound)
             sv_ensure_texture_uncompressed_rgba8(bound, SV_TEX_FLAG_NO_COMPRESS);
     }
@@ -2902,12 +3001,7 @@ static void sv_glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname
     if (!params) return;
     *params = 0;
     if (target != GL_TEXTURE_2D) return;
-    GLuint texId = (g_active_tex_unit >= 0 && g_active_tex_unit < 32) ? g_bound_tex_2d[g_active_tex_unit] : 0;
-    if (!texId) {
-        GLint b = 0;
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
-        texId = (GLuint)b;
-    }
+    GLuint texId = sv_get_current_bound_tex_2d();
     SvTexInfo *e = tex_table_find_entry(texId);
     if (!e) return;
     int lw = e->width >> level; if (lw < 1) lw = 1;
@@ -2935,13 +3029,7 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
     uint8_t target_mode = SV_TEX_MODE_RGBA8;
     uint8_t target_scale = 1;
     uint8_t extra_flags = 0;
-    GLuint bound_tex = (target == GL_TEXTURE_2D && g_active_tex_unit >= 0 && g_active_tex_unit < 32)
-        ? g_bound_tex_2d[g_active_tex_unit] : 0;
-    if (target == GL_TEXTURE_2D && !bound_tex) {
-        GLint b = 0;
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
-        bound_tex = (GLuint)b;
-    }
+    GLuint bound_tex = (target == GL_TEXTURE_2D) ? sv_get_current_bound_tex_2d() : 0;
 
     if (internalformat == GL_DESKTOP_ALPHA8)
         internalformat = GL_ALPHA;
@@ -2992,20 +3080,26 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         extra_flags |= SV_TEX_FLAG_NO_COMPRESS;
     }
 
-    // Auto-adapt 32-bit float textures/RTs to native color-renderable & linear-filterable 16-bit float
-    // whenever the iOS GLES 3.0 driver lacks RGBA32F/RG32F/R32F FBO completeness or float linear filtering!
-    if (atomic_load(&g_auto_repair_shaders) &&
-        (internalformat == GL_RGBA32F || internalformat == GL_RG32F || internalformat == GL_R32F)) {
+    // Preserve true 32-bit float textures/RTs whenever hardware FBO renderability is supported
+    // (critical for packed 24-bit integer-in-float targets like DynamicShader DepthTexture > 2,000,000!).
+    // Only downgrade 32F -> 16F if the hardware genuinely fails 32F FBO completeness.
+    if (internalformat == GL_RGBA32F || internalformat == GL_RG32F || internalformat == GL_R32F || internalformat == GL_RGB32F) {
         ensure_float_rt_caps_probed();
-        if (internalformat == GL_RGBA32F && !g_rgba32f_rt_ok) {
-            internalformat = GL_RGBA16F;
-            extra_flags |= SV_TEX_FLAG_FLOAT_PROMOTED | SV_TEX_FLAG_NO_COMPRESS;
-        } else if (internalformat == GL_RG32F && !g_rg32f_rt_ok) {
-            internalformat = GL_RG16F;
-            extra_flags |= SV_TEX_FLAG_FLOAT_PROMOTED | SV_TEX_FLAG_NO_COMPRESS;
-        } else if (internalformat == GL_R32F && !g_r32f_rt_ok) {
-            internalformat = GL_R16F;
-            extra_flags |= SV_TEX_FLAG_FLOAT_PROMOTED | SV_TEX_FLAG_NO_COMPRESS;
+        if (atomic_load(&g_auto_repair_shaders)) {
+            if (internalformat == GL_RGBA32F && !g_rgba32f_rt_ok) {
+                internalformat = GL_RGBA16F;
+                extra_flags |= SV_TEX_FLAG_FLOAT_PROMOTED | SV_TEX_FLAG_NO_COMPRESS;
+            } else if (internalformat == GL_RG32F && !g_rg32f_rt_ok) {
+                internalformat = GL_RG16F;
+                extra_flags |= SV_TEX_FLAG_FLOAT_PROMOTED | SV_TEX_FLAG_NO_COMPRESS;
+            } else if (internalformat == GL_R32F && !g_r32f_rt_ok) {
+                internalformat = GL_R16F;
+                extra_flags |= SV_TEX_FLAG_FLOAT_PROMOTED | SV_TEX_FLAG_NO_COMPRESS;
+            } else {
+                extra_flags |= SV_TEX_FLAG_FLOAT32 | SV_TEX_FLAG_NO_COMPRESS;
+            }
+        } else {
+            extra_flags |= SV_TEX_FLAG_FLOAT32 | SV_TEX_FLAG_NO_COMPRESS;
         }
     }
 
@@ -3170,6 +3264,13 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
 
     sv_trace_gl_op("glTexImage2D", (uint32_t)internalformat, (uint32_t)format, (uint32_t)type);
     glTexImage2D(target, level, internalformat, width, height, 0, format, type, upload_ptr);
+    // OpenGL ES 3.0 without OES_texture_float_linear marks any 32-bit float texture with GL_LINEAR
+    // filtering as INCOMPLETE (sampling solid black!). MonoGame's GenerateGLTextureIfRequired sets
+    // GL_LINEAR BEFORE glTexImage2D, so clamp 32F textures to GL_NEAREST right after allocation.
+    if (target == GL_TEXTURE_2D && (extra_flags & SV_TEX_FLAG_FLOAT32) != 0 && !g_has_float_linear) {
+        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
     if (swizzled)
         free(swizzled);
     if (norm16_fp16)
@@ -3179,7 +3280,8 @@ static void sv_glTexImage2D(GLenum target, GLint level, GLint internalformat,
         uint32_t bpp = 4u;
         if (internalformat == GL_RGBA32F) bpp = 16u;
         else if (internalformat == GL_RGBA16F || internalformat == GL_RG32F) bpp = 8u;
-        else if (internalformat == GL_R16F) bpp = 2u;
+        else if (internalformat == GL_R16F || internalformat == GL_RG8) bpp = 2u;
+        else if (internalformat == GL_R8) bpp = 1u;
         uint32_t raw_bytes = (width > 0 && height > 0) ? (uint32_t)((size_t)width * (size_t)height * bpp) : 0;
         tex_table_set_ex(bound_tex, width, height, format, (GLenum)internalformat,
                          SV_TEX_MODE_RGBA8, 1, raw_bytes, extra_flags, 1);
@@ -3201,14 +3303,8 @@ static void sv_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
     int orig_is_bgra = (format == GL_DESKTOP_BGRA);
 
     if (target == GL_TEXTURE_2D && pixels != NULL && width > 0 && height > 0 &&
-        type == GL_UNSIGNED_BYTE && (format == GL_RGBA || orig_is_bgra) &&
-        g_active_tex_unit >= 0 && g_active_tex_unit < 32) {
-        GLuint bound_tex = g_bound_tex_2d[g_active_tex_unit];
-        if (!bound_tex) {
-            GLint b = 0;
-            glGetIntegerv(GL_TEXTURE_BINDING_2D, &b);
-            bound_tex = (GLuint)b;
-        }
+        type == GL_UNSIGNED_BYTE && (format == GL_RGBA || orig_is_bgra)) {
+        GLuint bound_tex = sv_get_current_bound_tex_2d();
         SvTexInfo *tinfo = bound_tex ? tex_table_find_entry(bound_tex) : NULL;
         if (tinfo && tinfo->width > 0 && tinfo->height > 0) {
             int tex_w = tinfo->width;
@@ -3474,12 +3570,7 @@ static void sv_glGetTexImage(GLenum target, GLint level, GLenum format, GLenum t
         sv_sdl_wait_until_active();
     if (!pixels || target != GL_TEXTURE_2D)
         return;
-    GLuint texId = (g_active_tex_unit >= 0 && g_active_tex_unit < 32) ? g_bound_tex_2d[g_active_tex_unit] : 0;
-    if (!texId) {
-        GLint bound = 0;
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-        texId = (GLuint)bound;
-    }
+    GLuint texId = sv_get_current_bound_tex_2d();
     int w = 0, h = 0;
     GLenum fmt = GL_RGBA;
     uint8_t tex_mode = SV_TEX_MODE_RGBA8;
