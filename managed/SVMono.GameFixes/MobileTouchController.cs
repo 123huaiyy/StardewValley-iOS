@@ -46,6 +46,21 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "sv_touch_get_target_fps_mode")]
     private static extern int NativeGetTargetFpsMode();
 
+    [DllImport("__Internal", EntryPoint = "sv_touch_get_active_finger_count")]
+    private static extern int NativeGetActiveFingerCount();
+
+    [DllImport("__Internal", EntryPoint = "sv_touch_get_down_generation")]
+    private static extern int NativeGetTouchDownGeneration();
+
+    [DllImport("__Internal", EntryPoint = "sv_touch_get_up_generation")]
+    private static extern int NativeGetTouchUpGeneration();
+
+    [DllImport("__Internal", EntryPoint = "sv_touch_get_mouse_pos")]
+    private static extern void NativeGetMousePos(out int x, out int y);
+
+    [DllImport("__Internal", EntryPoint = "sv_input_park_mouse_cursor")]
+    private static extern void NativeParkMouseCursor();
+
     private const long Ticks60Hz = 166_667L;
     private const long Ticks120Hz = 83_333L;
 
@@ -78,6 +93,14 @@ public static class MobileTouchController
     private static FieldInfo? forceSnapViewportField;
     private static FieldInfo? onScreenMenusField;
     private static MethodInfo? isWithinBoundsMethod;
+    private static MethodInfo? performHoverActionMethod;
+    private static FieldInfo? gamepadControlsField;
+    private static PropertyInfo? gamepadControlsProp;
+    private static FieldInfo? lastCursorMotionWasMouseField;
+    private static PropertyInfo? lastCursorMotionWasMouseProp;
+    private static int lastSeenTouchDownGen;
+    private static int lastSeenTouchUpGen;
+    private static int pendingToolbarUnhoverTicks;
     private static FieldInfo? windowedBorderlessField;
     private static FieldInfo? fullscreenField;
     private static FieldInfo? optionsVsyncField;
@@ -520,6 +543,11 @@ public static class MobileTouchController
             if ((frameTickCounter & 7) == 2)
                 CheckTextInputSubscriber();
 
+            // 3b. Ensure touch taps immediately exit gamepadControls mode (so the very first tap on Toolbar/UI
+            //     always registers cleanly) and auto-unhover on-screen HUD (Toolbar) after finger lift so tooltips
+            //     and toolbar hit-state never stay stuck requiring a second tap on blank space.
+            SyncTouchCursorLifecycle();
+
             // 4. Instant joystick override over stale Tap-to-Move + optional Tap-to-Move
             CancelTapToMoveIfJoystickActive();
             bool hasTap = NativePopTap(out float tx, out float ty, out int fingers) != 0;
@@ -578,8 +606,11 @@ public static class MobileTouchController
         forceSnapViewportField = game1Type.GetField("forceSnapOnNextViewportUpdate", BindingFlags.Public | BindingFlags.Static);
         onScreenMenusField = game1Type.GetField("onScreenMenus", BindingFlags.Public | BindingFlags.Static);
         takingMapScreenshotField = game1Type.GetField("takingMapScreenshot", BindingFlags.Public | BindingFlags.Instance);
+        lastCursorMotionWasMouseField = game1Type.GetField("lastCursorMotionWasMouse", BindingFlags.Public | BindingFlags.Static);
+        lastCursorMotionWasMouseProp = game1Type.GetProperty("lastCursorMotionWasMouse", BindingFlags.Public | BindingFlags.Static);
         Type? clickableMenuType = svAsm.GetType("StardewValley.Menus.IClickableMenu");
         isWithinBoundsMethod = clickableMenuType?.GetMethod("isWithinBounds", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
+        performHoverActionMethod = clickableMenuType?.GetMethod("performHoverAction", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
 
         Type? gdmType = graphicsField?.FieldType;
         if (gdmType != null)
@@ -638,6 +669,8 @@ public static class MobileTouchController
             windowedBorderlessField = optsType.GetField("windowedBorderlessFullscreen", BindingFlags.Public | BindingFlags.Instance);
             fullscreenField = optsType.GetField("fullscreen", BindingFlags.Public | BindingFlags.Instance);
             optionsVsyncField = optsType.GetField("vsyncEnabled", BindingFlags.Public | BindingFlags.Instance);
+            gamepadControlsField = optsType.GetField("gamepadControls", BindingFlags.Public | BindingFlags.Instance);
+            gamepadControlsProp = optsType.GetProperty("gamepadControls", BindingFlags.Public | BindingFlags.Instance);
         }
 
         Type? kbType = svAsm.GetType("StardewValley.KeyboardDispatcher");
@@ -1081,6 +1114,104 @@ public static class MobileTouchController
                 break;
             }
         }
+    }
+
+    private static void SyncTouchCursorLifecycle()
+    {
+        int downGen = NativeGetTouchDownGeneration();
+        if (downGen != lastSeenTouchDownGen)
+        {
+            lastSeenTouchDownGen = downGen;
+            pendingToolbarUnhoverTicks = 0;
+
+            object? opts = GetGameOptions();
+            if (opts != null && GetBool(opts, gamepadControlsProp, gamepadControlsField))
+            {
+                SetBool(opts, gamepadControlsProp, gamepadControlsField, false);
+            }
+            SetStaticBool(lastCursorMotionWasMouseProp, lastCursorMotionWasMouseField, true);
+        }
+
+        int upGen = NativeGetTouchUpGeneration();
+        if (upGen != lastSeenTouchUpGen)
+        {
+            lastSeenTouchUpGen = upGen;
+            // Wait 1 full logic tick after finger lift so Game1.Update sees the clean ButtonState.Released
+            // transition at the exact tap location before parking the cursor off the Toolbar.
+            pendingToolbarUnhoverTicks = 2;
+        }
+
+        if (pendingToolbarUnhoverTicks > 0)
+        {
+            pendingToolbarUnhoverTicks--;
+            if (pendingToolbarUnhoverTicks == 0 && NativeGetActiveFingerCount() == 0)
+            {
+                TryUnhoverOnScreenMenusAfterTouch();
+            }
+        }
+    }
+
+    private static void TryUnhoverOnScreenMenusAfterTouch()
+    {
+        if (activeMenuProp?.GetValue(null) != null)
+            return;
+        int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
+        if (curMode != 3)
+            return;
+        object? options = GetGameOptions();
+        if (options == null || GetBool(options, gamepadControlsProp, gamepadControlsField))
+            return;
+        if (onScreenMenusField?.GetValue(null) is not System.Collections.IEnumerable hudMenus || isWithinBoundsMethod == null)
+            return;
+
+        NativeGetMousePos(out int mx, out int my);
+        float uiScale = GetFloat(options, effectiveUiScaleProp, uiScaleField, 1.0f);
+        if (uiScale <= 0.1f) uiScale = 1.0f;
+        int uiX = (int)(mx / uiScale);
+        int uiY = (int)(my / uiScale);
+
+        bool overHud = false;
+        foreach (object? menu in hudMenus)
+        {
+            if (menu != null && isWithinBoundsMethod.Invoke(menu, new object[] { uiX, uiY }) is true)
+            {
+                overHud = true;
+                break;
+            }
+        }
+        if (!overHud)
+            return;
+
+        NativeParkMouseCursor();
+        if (performHoverActionMethod != null)
+        {
+            foreach (object? menu in hudMenus)
+            {
+                if (menu != null)
+                {
+                    try { performHoverActionMethod.Invoke(menu, new object[] { -100, -100 }); }
+                    catch { }
+                }
+            }
+        }
+    }
+
+    private static bool GetBool(object obj, PropertyInfo? prop, FieldInfo? field)
+    {
+        object? val = prop != null ? prop.GetValue(obj) : field?.GetValue(obj);
+        return val is bool b && b;
+    }
+
+    private static void SetBool(object obj, PropertyInfo? prop, FieldInfo? field, bool val)
+    {
+        if (prop != null && prop.CanWrite) prop.SetValue(obj, val);
+        else field?.SetValue(obj, val);
+    }
+
+    private static void SetStaticBool(PropertyInfo? prop, FieldInfo? field, bool val)
+    {
+        if (prop != null && prop.CanWrite) prop.SetValue(null, val);
+        else field?.SetValue(null, val);
     }
 
     private static float GetFloat(object obj, PropertyInfo? prop, FieldInfo? field, float fallback)

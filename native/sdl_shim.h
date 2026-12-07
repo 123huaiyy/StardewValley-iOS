@@ -27,6 +27,11 @@ void sv_touch_get_drawable_size(int *out_w, int *out_h);
 int sv_touch_get_drawable_generation(void);
 int sv_touch_has_controller(void);
 int sv_touch_is_movement_active(void);
+int sv_touch_get_active_finger_count(void);
+int sv_touch_get_down_generation(void);
+int sv_touch_get_up_generation(void);
+void sv_touch_get_mouse_pos(int *out_x, int *out_y);
+void sv_input_park_mouse_cursor(void);
 int sv_touch_get_control_mode(void); // 0=Hybrid, 1=VirtualPad, 2=TapToMove
 void sv_touch_set_control_mode(int mode);
 int sv_touch_get_auto_attack(void);

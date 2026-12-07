@@ -636,12 +636,9 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             Console.WriteLine("  MonoGame.Framework.dll: SdlGameWindow.SetIcon -> no-op");
         }
 
-        MethodDefinition? setMousePos = mg.MainModule.GetType("Microsoft.Xna.Framework.Input.Mouse")?.Methods.FirstOrDefault(m => m.Name == "SetPosition");
-        if (setMousePos != null && setMousePos.HasBody)
-        {
-            MakeVoidNoOp(setMousePos);
-            Console.WriteLine("  MonoGame.Framework.dll: Mouse.SetPosition -> no-op");
-        }
+        // Keep Mouse.SetPosition active so hardware gamepads can move the virtual cursor
+        // and snap D-pad selections in menus via our shimmed SDL_WarpMouseInWindow.
+        Console.WriteLine("  MonoGame.Framework.dll: Mouse.SetPosition preserved for controller cursor");
 
         // Hook Texture2D.PlatformConstruct(width, height, ...) -> MemoryPressureGuard.OnTextureAllocating(width, height)
         // Reclaims Mono SGen Large Object Space buffers between giant HD/animated mod textures on iOS!

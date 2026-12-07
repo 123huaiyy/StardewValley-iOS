@@ -71,14 +71,23 @@ typedef struct {
     float cur_y;
     uint32_t down_ticks;
     uint32_t last_ticks;
+    int moved_beyond_deadzone;
 } FingerSlot;
 
 #define MAX_FINGERS 4
 static FingerSlot g_fingers[MAX_FINGERS];
 static int g_pinch_active = 0;
 static float g_pinch_last_dist = 0.0f;
+static float g_two_finger_last_mid_y = 0.0f;
+static float g_two_finger_scroll_accum = 0.0f;
 static int g_two_finger_tap_candidate = 0;
 static uint32_t g_two_finger_start_ticks = 0;
+static _Atomic int g_active_finger_count = 0;
+static _Atomic int g_touch_down_gen = 0;
+static _Atomic int g_touch_up_gen = 0;
+static _Atomic int g_controller_move_active = 0;
+static int g_controller_left_x = 0;
+static int g_controller_left_y = 0;
 
 // Ring buffer for synthetic SDL events (from SwiftUI virtual controls / text input)
 #define SYNTH_QUEUE_CAP 256
@@ -372,7 +381,34 @@ int sv_touch_get_drawable_generation(void) {
 
 int sv_touch_has_controller(void) { return g_has_controller; }
 int sv_touch_is_movement_active(void) {
-    return (g_joy_w || g_joy_a || g_joy_s || g_joy_d || atomic_load_explicit(&g_wasd_key_mask, memory_order_acquire) != 0) ? 1 : 0;
+    return (g_joy_w || g_joy_a || g_joy_s || g_joy_d
+            || atomic_load_explicit(&g_wasd_key_mask, memory_order_acquire) != 0
+            || atomic_load_explicit(&g_controller_move_active, memory_order_acquire) != 0) ? 1 : 0;
+}
+int sv_touch_get_active_finger_count(void) {
+    return atomic_load_explicit(&g_active_finger_count, memory_order_acquire);
+}
+int sv_touch_get_down_generation(void) {
+    return atomic_load_explicit(&g_touch_down_gen, memory_order_acquire);
+}
+int sv_touch_get_up_generation(void) {
+    return atomic_load_explicit(&g_touch_up_gen, memory_order_acquire);
+}
+void sv_touch_get_mouse_pos(int *out_x, int *out_y) {
+    pthread_mutex_lock(&g_input_lock);
+    int mx = g_mouse_x;
+    int my = g_mouse_y;
+    pthread_mutex_unlock(&g_input_lock);
+    if (out_x) *out_x = mx;
+    if (out_y) *out_y = my;
+}
+void sv_input_park_mouse_cursor(void) {
+    pthread_mutex_lock(&g_input_lock);
+    if (g_mouse_buttons == 0 && g_mouse_latch_mask == 0) {
+        g_mouse_x = 0;
+        g_mouse_y = 0;
+    }
+    pthread_mutex_unlock(&g_input_lock);
 }
 int sv_touch_get_control_mode(void) { return g_control_mode; }
 void sv_touch_set_control_mode(int mode) { g_control_mode = mode; }
@@ -913,7 +949,9 @@ void sv_sdl_wait_until_active(void) {
 
 static void sv_reset_touch_state(void) {
     memset(g_fingers, 0, sizeof(g_fingers));
+    atomic_store_explicit(&g_active_finger_count, 0, memory_order_release);
     g_pinch_active = 0;
+    g_two_finger_scroll_accum = 0.0f;
     g_two_finger_tap_candidate = 0;
     sv_input_set_joystick(0.0f, 0.0f);
     atomic_store_explicit(&g_wasd_key_mask, 0, memory_order_release);
@@ -982,9 +1020,14 @@ static void prune_stale_fingers(SDL_TouchID touch_id, SDL_FingerID ignore_id, ui
             pruned = 1;
         }
     }
-    if (pruned && count_active_fingers() < 2) {
-        g_pinch_active = 0;
-        g_two_finger_tap_candidate = 0;
+    if (pruned) {
+        int remaining = count_active_fingers();
+        atomic_store_explicit(&g_active_finger_count, remaining, memory_order_release);
+        if (remaining < 2) {
+            g_pinch_active = 0;
+            g_two_finger_scroll_accum = 0.0f;
+            g_two_finger_tap_candidate = 0;
+        }
     }
 }
 
@@ -1017,6 +1060,15 @@ static float two_finger_dist(void) {
     return sqrtf(dx * dx + dy * dy);
 }
 
+static float two_finger_mid_y(void) {
+    int idx[2] = {-1, -1};
+    int k = 0;
+    for (int i = 0; i < MAX_FINGERS && k < 2; i++)
+        if (g_fingers[i].active) idx[k++] = i;
+    if (k < 2) return 0.0f;
+    return 0.5f * (g_fingers[idx[0]].cur_y + g_fingers[idx[1]].cur_y);
+}
+
 static void handle_finger_event(const SDL_Event *ev) {
     uint32_t now = SDL_GetTicks();
     if (ev->type == SDL_FINGERDOWN) {
@@ -1031,10 +1083,14 @@ static void handle_finger_event(const SDL_Event *ev) {
         g_fingers[slot].cur_y = ev->tfinger.y;
         g_fingers[slot].down_ticks = now;
         g_fingers[slot].last_ticks = now;
+        g_fingers[slot].moved_beyond_deadzone = 0;
 
         int active = count_active_fingers();
+        atomic_store_explicit(&g_active_finger_count, active, memory_order_release);
+        atomic_fetch_add_explicit(&g_touch_down_gen, 1, memory_order_release);
         if (active == 1) {
             g_pinch_active = 0;
+            g_two_finger_scroll_accum = 0.0f;
             g_two_finger_tap_candidate = 0;
             // Direct single-finger mouse down for universal UI / menu / toolbar interaction.
             sv_input_push_mouse_button(SDL_BUTTON_LEFT, 1, 0, ev->tfinger.x, ev->tfinger.y);
@@ -1053,11 +1109,13 @@ static void handle_finger_event(const SDL_Event *ev) {
                         scene ? (long)scene.interfaceOrientation : -1L);
             }
         } else if (active == 2) {
-            // Release left button so two-finger pinch or two-finger right-click doesn't drag.
+            // Release left button so two-finger pinch/scroll or two-finger right-click doesn't drag.
             if (g_mouse_buttons & SDL_BUTTON_LMASK)
                 sv_input_push_mouse_button(SDL_BUTTON_LEFT, 0, 1, 0, 0);
             g_pinch_active = 1;
             g_pinch_last_dist = two_finger_dist();
+            g_two_finger_last_mid_y = two_finger_mid_y();
+            g_two_finger_scroll_accum = 0.0f;
             g_two_finger_tap_candidate = 1;
             g_two_finger_start_ticks = now;
         }
@@ -1070,14 +1128,39 @@ static void handle_finger_event(const SDL_Event *ev) {
 
         int active = count_active_fingers();
         if (active == 1 && !g_pinch_active) {
-            sv_input_push_mouse_move(ev->tfinger.x, ev->tfinger.y);
+            // Filter fingertip micro-jitter during quick taps (< 160ms & < 0.008 normalized)
+            // so tapping small Toolbar / Inventory / Menu buttons never drifts off-target.
+            if (!g_fingers[slot].moved_beyond_deadzone) {
+                float move_dist = hypotf(ev->tfinger.x - g_fingers[slot].start_x, ev->tfinger.y - g_fingers[slot].start_y);
+                uint32_t held_ms = now - g_fingers[slot].down_ticks;
+                if (move_dist >= 0.008f || held_ms >= 160u) {
+                    g_fingers[slot].moved_beyond_deadzone = 1;
+                }
+            }
+            if (g_fingers[slot].moved_beyond_deadzone) {
+                sv_input_push_mouse_move(ev->tfinger.x, ev->tfinger.y);
+            }
         } else if (active >= 2 && g_pinch_active) {
             float d = two_finger_dist();
-            float delta = d - g_pinch_last_dist;
-            if (fabsf(delta) > 0.012f) {
+            float mid_y = two_finger_mid_y();
+            float delta_d = d - g_pinch_last_dist;
+            float delta_y = mid_y - g_two_finger_last_mid_y;
+            if (fabsf(delta_d) > 0.014f && fabsf(delta_d) > fabsf(delta_y) * 1.15f) {
                 g_two_finger_tap_candidate = 0;
-                sv_input_add_zoom_delta(delta * 2.2f);
+                sv_input_add_zoom_delta(delta_d * 2.2f);
                 g_pinch_last_dist = d;
+                g_two_finger_last_mid_y = mid_y;
+                g_two_finger_scroll_accum = 0.0f;
+            } else if (fabsf(delta_y) > 0.004f) {
+                g_two_finger_scroll_accum += delta_y;
+                g_two_finger_last_mid_y = mid_y;
+                const float scroll_step = 0.042f;
+                while (fabsf(g_two_finger_scroll_accum) >= scroll_step) {
+                    g_two_finger_tap_candidate = 0;
+                    int dir = (g_two_finger_scroll_accum > 0.0f) ? 1 : -1;
+                    sv_input_push_mouse_wheel(dir);
+                    g_two_finger_scroll_accum -= (float)dir * scroll_step;
+                }
             }
         }
     } else if (ev->type == SDL_FINGERUP) {
@@ -1087,10 +1170,12 @@ static void handle_finger_event(const SDL_Event *ev) {
         float sy = g_fingers[slot].start_y;
         float cx = ev->tfinger.x;
         float cy = ev->tfinger.y;
+        int moved = g_fingers[slot].moved_beyond_deadzone;
         uint32_t dt = now - g_fingers[slot].down_ticks;
         g_fingers[slot].active = 0;
 
         int remaining = count_active_fingers();
+        atomic_store_explicit(&g_active_finger_count, remaining, memory_order_release);
         if (g_two_finger_tap_candidate && remaining == 1) {
             uint32_t two_dt = now - g_two_finger_start_ticks;
             if (two_dt < 260) {
@@ -1106,17 +1191,23 @@ static void handle_finger_event(const SDL_Event *ev) {
             }
             g_two_finger_tap_candidate = 0;
         } else if (!g_pinch_active && remaining == 0) {
-            sv_input_push_mouse_move(cx, cy);
+            if (moved) {
+                sv_input_push_mouse_move(cx, cy);
+            }
             if (g_mouse_buttons & SDL_BUTTON_LMASK)
                 sv_input_push_mouse_button(SDL_BUTTON_LEFT, 0, 1, 0, 0);
             float move_dist = hypotf(cx - sx, cy - sy);
             if (dt < 320 && move_dist < 0.045f) {
-                tap_push(cx * (float)g_drawable_w, cy * (float)g_drawable_h, 1);
+                float tap_x = moved ? cx : sx;
+                float tap_y = moved ? cy : sy;
+                tap_push(tap_x * (float)g_drawable_w, tap_y * (float)g_drawable_h, 1);
             }
         }
         if (remaining == 0) {
             g_pinch_active = 0;
+            g_two_finger_scroll_accum = 0.0f;
             g_two_finger_tap_candidate = 0;
+            atomic_fetch_add_explicit(&g_touch_up_gen, 1, memory_order_release);
         }
     }
 }
@@ -1419,10 +1510,29 @@ static int sv_SDL_ShowCursor(int toggle) {
     return SDL_DISABLE;
 }
 
-static void sv_SDL_WarpMouseInWindow(SDL_Window *window, int x, int y) {
-    (void)window;
+static void sv_warp_mouse_pixels(int x, int y) {
+    pthread_mutex_lock(&g_input_lock);
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (g_drawable_w > 0 && x >= g_drawable_w) x = g_drawable_w - 1;
+    if (g_drawable_h > 0 && y >= g_drawable_h) y = g_drawable_h - 1;
     g_mouse_x = x;
     g_mouse_y = y;
+    if (g_mouse_latch_mask == 0) {
+        g_mouse_latch_x = x;
+        g_mouse_latch_y = y;
+    }
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+static void sv_SDL_WarpMouseInWindow(SDL_Window *window, int x, int y) {
+    (void)window;
+    sv_warp_mouse_pixels(x, y);
+}
+
+static int sv_SDL_WarpMouseGlobal(int x, int y) {
+    sv_warp_mouse_pixels(x, y);
+    return 0;
 }
 
 static void sv_SDL_StartTextInput(void) {
@@ -1495,7 +1605,26 @@ static int sv_SDL_PollEvent(SDL_Event *event) {
 
             case SDL_CONTROLLERDEVICEREMOVED:
                 g_has_controller = SDL_NumJoysticks() > 0 ? 1 : 0;
+                if (!g_has_controller) {
+                    g_controller_left_x = 0;
+                    g_controller_left_y = 0;
+                    atomic_store_explicit(&g_controller_move_active, 0, memory_order_release);
+                }
                 sv_overlay_notify_controller_changed(g_has_controller);
+                return 1;
+
+            case SDL_CONTROLLERAXISMOTION:
+                if (event->caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) {
+                    g_controller_left_x = event->caxis.value;
+                    atomic_store_explicit(&g_controller_move_active,
+                        (abs(g_controller_left_x) > 8000 || abs(g_controller_left_y) > 8000) ? 1 : 0,
+                        memory_order_release);
+                } else if (event->caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) {
+                    g_controller_left_y = event->caxis.value;
+                    atomic_store_explicit(&g_controller_move_active,
+                        (abs(g_controller_left_x) > 8000 || abs(g_controller_left_y) > 8000) ? 1 : 0,
+                        memory_order_release);
+                }
                 return 1;
 
             default:
@@ -1546,6 +1675,7 @@ static const SdlShimEntry g_sdl_shims[] = {
     { "SDL_ShowCursor", (void *)sv_SDL_ShowCursor },
     { "SDL_StartTextInput", (void *)sv_SDL_StartTextInput },
     { "SDL_StopTextInput", (void *)sv_SDL_StopTextInput },
+    { "SDL_WarpMouseGlobal", (void *)sv_SDL_WarpMouseGlobal },
     { "SDL_WarpMouseInWindow", (void *)sv_SDL_WarpMouseInWindow },
 };
 
