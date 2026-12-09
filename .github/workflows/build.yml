@@ -58,7 +58,7 @@ jobs:
 
   desktop-test:
     needs: [harmony, managed]
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -99,7 +99,7 @@ jobs:
 
   ios-build:
     needs: [harmony, managed]
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -110,10 +110,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: mono-out
-          key: mono-ios-arm64-${{ env.DOTNET_RUNTIME_TAG }}-${{ hashFiles('mono/**') }}
+          key: mono-ios-arm64-${{ runner.arch }}-${{ env.DOTNET_RUNTIME_TAG }}-${{ hashFiles('mono/**') }}
       - name: Try prebuilt iOS Mono asset
         id: prebuilt-ios
-        if: steps.mono-ios-cache.outputs.cache-hit != 'true'
+        if: runner.arch == 'ARM64' && steps.mono-ios-cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
