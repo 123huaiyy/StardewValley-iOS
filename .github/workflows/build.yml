@@ -18,93 +18,6 @@ env:
   DOTNET_NOLOGO: 1
 
 jobs:
-  # Reuses prebuilt patched Mono 9.0.22 from this repo's mono-v9.0.22-prebuilt release when present,
-  # otherwise builds from dotnet/runtime source using mono/build-mono.sh + mono/patch-mono.ps1.
-  mono-ios:
-    runs-on: macos-15
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
-      - id: cache
-        uses: actions/cache@v4
-        with:
-          path: mono-out
-          key: mono-ios-arm64-${{ env.DOTNET_RUNTIME_TAG }}-${{ hashFiles('mono/**') }}
-      - name: Try prebuilt release asset
-        id: prebuilt
-        if: steps.cache.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release download mono-v9.0.22-jit-prebuilt -p "mono-ios-arm64.tar.gz" -D /tmp 2>/dev/null; then
-            mkdir -p mono-out
-            tar -xzf /tmp/mono-ios-arm64.tar.gz -C mono-out
-            echo "hit=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "hit=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Build Mono for iOS from source
-        if: steps.cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.hit != 'true'
-        run: bash mono/build-mono.sh ios mono-out
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mono-ios-arm64
-          path: mono-out/
-          retention-days: 7
-
-  mono-osx:
-    runs-on: macos-15
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
-      - id: cache
-        uses: actions/cache@v4
-        with:
-          path: mono-out
-          key: mono-osx-arm64-${{ env.DOTNET_RUNTIME_TAG }}-${{ hashFiles('mono/**') }}
-      - name: Try prebuilt release asset
-        id: prebuilt
-        if: steps.cache.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release download mono-v9.0.22-jit-prebuilt -p "mono-osx-arm64.tar.gz" -D /tmp 2>/dev/null; then
-            mkdir -p mono-out
-            tar -xzf /tmp/mono-osx-arm64.tar.gz -C mono-out
-            echo "hit=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "hit=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Build Mono for macOS from source
-        if: steps.cache.outputs.cache-hit != 'true' && steps.prebuilt.outputs.hit != 'true'
-        run: bash mono/build-mono.sh osx mono-out
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mono-osx-arm64
-          path: mono-out/
-          retention-days: 7
-
-  deps-ios:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - id: cache
-        uses: actions/cache@v4
-        with:
-          path: deps-ios
-          key: deps-ios-arm64-v1-${{ hashFiles('scripts/build_deps_ios.sh') }}
-      - name: Install ninja
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: brew install ninja
-      - name: Build SDL2 + OpenAL-Soft + fetch LZ4
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: bash scripts/build_deps_ios.sh deps-ios
-      - uses: actions/upload-artifact@v4
-        with:
-          name: deps-ios-arm64
-          path: deps-ios/
-          retention-days: 7
-
   harmony:
     runs-on: ubuntu-latest
     steps:
@@ -144,17 +57,35 @@ jobs:
           path: out-managed/
 
   desktop-test:
-    needs: [mono-osx, harmony, managed]
-    runs-on: macos-15
+    needs: [harmony, managed]
+    runs-on: macos-14
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 9.0.x
-      - uses: actions/download-artifact@v4
+      - id: mono-osx-cache
+        uses: actions/cache@v4
         with:
-          name: mono-osx-arm64
-          path: mono-osx
+          path: mono-out
+          key: mono-osx-arm64-${{ env.DOTNET_RUNTIME_TAG }}-${{ hashFiles('mono/**') }}
+      - name: Try prebuilt macOS Mono asset
+        id: prebuilt-osx
+        if: steps.mono-osx-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download mono-v9.0.22-prebuilt -p "mono-osx-arm64.tar.gz" -D /tmp 2>/dev/null; then
+            mkdir -p mono-out
+            tar -xzf /tmp/mono-osx-arm64.tar.gz -C mono-out
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build Mono for macOS from source
+        if: steps.mono-osx-cache.outputs.cache-hit != 'true' && steps.prebuilt-osx.outputs.hit != 'true'
+        run: bash mono/build-mono.sh osx mono-out
       - uses: actions/download-artifact@v4
         with:
           name: harmony
@@ -164,24 +95,49 @@ jobs:
           name: managed
           path: out-managed
       - name: Run C gl_shim tests + Mono 9 Interpreter AutoCompat/Harmony tests
-        run: bash scripts/test_desktop.sh mono-osx work/harmony out-managed
+        run: bash scripts/test_desktop.sh mono-out work/harmony out-managed
 
   ios-build:
-    needs: [mono-ios, deps-ios, harmony, managed]
-    runs-on: macos-15
+    needs: [harmony, managed]
+    runs-on: macos-14
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 9.0.x
-      - uses: actions/download-artifact@v4
+      - id: mono-ios-cache
+        uses: actions/cache@v4
         with:
-          name: mono-ios-arm64
-          path: mono-ios
-      - uses: actions/download-artifact@v4
+          path: mono-out
+          key: mono-ios-arm64-${{ env.DOTNET_RUNTIME_TAG }}-${{ hashFiles('mono/**') }}
+      - name: Try prebuilt iOS Mono asset
+        id: prebuilt-ios
+        if: steps.mono-ios-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download mono-v9.0.22-prebuilt -p "mono-ios-arm64.tar.gz" -D /tmp 2>/dev/null; then
+            mkdir -p mono-out
+            tar -xzf /tmp/mono-ios-arm64.tar.gz -C mono-out
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build Mono for iOS from source
+        if: steps.mono-ios-cache.outputs.cache-hit != 'true' && steps.prebuilt-ios.outputs.hit != 'true'
+        run: bash mono/build-mono.sh ios mono-out
+      - id: deps-ios-cache
+        uses: actions/cache@v4
         with:
-          name: deps-ios-arm64
           path: deps-ios
+          key: deps-ios-arm64-v1-${{ hashFiles('scripts/build_deps_ios.sh') }}
+      - name: Install ninja
+        if: steps.deps-ios-cache.outputs.cache-hit != 'true'
+        run: brew install ninja
+      - name: Build SDL2 + OpenAL-Soft + fetch LZ4
+        if: steps.deps-ios-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build_deps_ios.sh deps-ios
       - uses: actions/download-artifact@v4
         with:
           name: harmony
@@ -194,7 +150,7 @@ jobs:
         run: bash scripts/build_ios.sh
         env:
           BRIDGE_VERSION: ${{ github.run_number }}
-          MONO_BUILD: mono-ios
+          MONO_BUILD: mono-out
           DEPS_DIR: deps-ios
           HARMONY_OUT: out-harmony
           MANAGED_OUT: out-managed
