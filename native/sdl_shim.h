@@ -37,10 +37,25 @@ void sv_touch_set_control_mode(int mode);
 int sv_touch_get_auto_attack(void);
 void sv_touch_set_auto_attack(int enabled);
 
-// Live target FPS mode: 0 = 60 FPS standard, 1 = 120 FPS ProMotion smooth (60Hz logic + 120Hz draw/input).
+// Live target FPS mode:
+//   0 = 60 FPS standard (60Hz logic + 60Hz VSync draw)
+//   1 = 120 FPS ProMotion smooth (60Hz logic + 120Hz interpolated draw)
+//   2 = 40 FPS power-save (60Hz logic + 40Hz draw, ~33% less GPU/draw work)
+//   3 = 30 FPS ultra-cool (60Hz logic + 30Hz draw, ~50% less GPU/draw work)
 void sv_touch_set_target_fps_mode(int mode);
 int sv_touch_get_target_fps_mode(void);
 int sv_sdl_get_max_display_fps(void);
+int sv_sdl_get_effective_target_fps(void);
+
+// Auto thermal guard (caps FPS smoothly to 40/30 FPS when NSProcessInfo.thermalState >= Serious/Critical).
+void sv_touch_set_auto_thermal_guard(int enabled);
+int sv_touch_get_auto_thermal_guard(void);
+int sv_sdl_get_thermal_state(void);
+
+// Lock-free view-scale version check & native sleep/VSync pacing helpers for MonoGame Game.Tick().
+int sv_touch_get_view_scale_version(void);
+void sv_sdl_sleep_us(int microseconds);
+int sv_sdl_consume_frame_paced(void);
 
 // Live view-zoom & UI-scale presets (applied immediately without restarting).
 // preset: 0=Auto, 1=Large/Close, 2=Handheld, 3=Wide, 4=UltraWide/PC, 5=Custom sliders

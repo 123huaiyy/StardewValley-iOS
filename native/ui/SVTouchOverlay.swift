@@ -177,9 +177,10 @@ private struct SVTelemetryPillView: View {
     let onTap: () -> Void
 
     var body: some View {
-        let memColor: Color = telemetry.liveMemoryRatio >= 0.85
+        let hot = telemetry.thermalState >= 2
+        let memColor: Color = (telemetry.liveMemoryRatio >= 0.85 || telemetry.thermalState >= 3)
             ? Color(red: 1.0, green: 0.42, blue: 0.38)
-            : (telemetry.liveMemoryRatio >= 0.72
+            : ((telemetry.liveMemoryRatio >= 0.72 || hot)
                 ? Color(red: 1.0, green: 0.80, blue: 0.36)
                 : Color(red: 0.65, green: 0.94, blue: 0.68))
         let pillText: String = {
@@ -191,7 +192,7 @@ private struct SVTelemetryPillView: View {
         }()
         Button(action: onTap) {
             HStack(spacing: 3) {
-                Image(systemName: telemetry.isJitEnabled ? "bolt.fill" : "sparkles")
+                Image(systemName: hot ? "flame.fill" : (telemetry.isJitEnabled ? "bolt.fill" : "sparkles"))
                     .font(.system(size: 10, weight: .bold))
                 Text(pillText)
                     .font(.system(size: 10, weight: .bold, design: .monospaced))

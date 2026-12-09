@@ -2215,6 +2215,30 @@ void sv_gl_invalidate_state_cache(void) {
     g_scissor_valid = 0;
 }
 
+// Invalidate depth & stencil attachments on the iOS EAGL default framebuffer right before
+// presentRenderbuffer so Apple's TBDR GPU does not flush unused Depth24/Stencil8 tiles to DRAM.
+void sv_gl_discard_default_depth_stencil(void) {
+    if (g_default_fbo == 0)
+        return;
+    GLuint prev_draw = g_bound_draw_fbo;
+    GLuint prev_read = g_bound_read_fbo;
+    int had_shadow = g_fbo_shadow_valid;
+    if (!had_shadow || prev_draw != g_default_fbo) {
+        glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
+        g_bound_draw_fbo = g_default_fbo;
+        g_bound_read_fbo = g_default_fbo;
+        g_fbo_shadow_valid = 1;
+    }
+    static const GLenum kDiscardAttachments[2] = { GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT };
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, kDiscardAttachments);
+    if (had_shadow && prev_draw != g_default_fbo) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read);
+        g_bound_draw_fbo = prev_draw;
+        g_bound_read_fbo = prev_read;
+    }
+}
+
 static void sv_glActiveTexture(GLenum texture) {
     int unit = (int)(texture - GL_TEXTURE0);
     if (unit >= 0 && unit < 32) {

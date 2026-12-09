@@ -685,6 +685,16 @@ void sv_bridge_get_fps_snapshot(int *out_fps, int *out_frame_ms) {
 }
 
 __attribute__((visibility("default")))
+int sv_bridge_get_thermal_state(void) {
+    return sv_sdl_get_thermal_state();
+}
+
+__attribute__((visibility("default")))
+int sv_bridge_get_effective_target_fps(void) {
+    return sv_sdl_get_effective_target_fps();
+}
+
+__attribute__((visibility("default")))
 void sv_bridge_request_memory_purge(void) {
     atomic_store(&g_mem_purge_requested, 1);
 }
@@ -1295,9 +1305,10 @@ static void stage_runtime_directories(void) {
             }
         }
 
-        // Load user's saved texture quality mode (0=HD 1x default, 1=Ultra Lossless, 2=Memory Saver)
-        // before initializing the ETC2 disk cache or uploading any GL textures.
+        // Load user's saved texture quality & FPS/thermal options before graphics & DisplayLink init.
         int texQualityMode = 0;
+        int targetFpsMode = 0;
+        int autoThermalGuard = 1;
         NSString *touchCfgPath = [docs stringByAppendingPathComponent:@"sv_touch_config.json"];
         NSData *touchCfgData = [NSData dataWithContentsOfFile:touchCfgPath];
         if (touchCfgData) {
@@ -1308,9 +1319,20 @@ static void stage_runtime_directories(void) {
                     int v = tm.intValue;
                     if (v >= 0 && v <= 2) texQualityMode = v;
                 }
+                NSNumber *fm = cfgDict[@"targetFpsMode"];
+                if ([fm isKindOfClass:[NSNumber class]]) {
+                    int v = fm.intValue;
+                    if (v >= 0 && v <= 3) targetFpsMode = v;
+                }
+                NSNumber *ag = cfgDict[@"autoThermalGuard"];
+                if ([ag isKindOfClass:[NSNumber class]]) {
+                    autoThermalGuard = ag.boolValue ? 1 : 0;
+                }
             }
         }
         sv_gl_set_texture_quality_mode(texQualityMode);
+        sv_touch_set_target_fps_mode(targetFpsMode);
+        sv_touch_set_auto_thermal_guard(autoThermalGuard);
 
         // Read saved autoRepairShaders toggle from Documents/mods_control.json (default ON) before any GL shader loads.
         int autoRepairShaders = 1;

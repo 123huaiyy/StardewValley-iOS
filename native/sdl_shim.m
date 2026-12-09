@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <OpenGLES/ES3/gl.h>
 #import <objc/runtime.h>
 
@@ -54,12 +55,16 @@ static volatile int g_has_controller = 0;
 static volatile int g_resigning_active = 0;
 static volatile int g_control_mode = 0; // 0=Hybrid, 1=VirtualPad, 2=TapToMove
 static volatile int g_auto_attack = 1;
-static _Atomic int g_target_fps_mode = 0; // 0=60 FPS, 1=120 FPS (60Hz logic + 120Hz interpolated draw)
+static _Atomic int g_target_fps_mode = 0; // 0=60 FPS, 1=120 FPS, 2=40 FPS, 3=30 FPS
+static _Atomic int g_auto_thermal_guard = 1; // 1=Auto cap FPS on Serious/Critical thermal state
+static _Atomic int g_thermal_state = 0;      // 0=Nominal, 1=Fair, 2=Serious, 3=Critical
+static uint64_t g_last_thermal_poll_ns = 0;
 static int g_max_display_fps = 60;
 static int g_view_scale_preset = 0;     // 0=Auto, 1=Large, 2=Handheld, 3=Wide, 4=UltraWide, 5=Custom
 static float g_custom_zoom_level = 1.15f;
 static float g_custom_ui_scale = 1.00f;
 static int g_view_scale_version = 1;
+static _Atomic int g_view_scale_version_atomic = 1;
 
 // Multi-touch gesture tracking
 typedef struct {
@@ -414,14 +419,88 @@ int sv_touch_get_control_mode(void) { return g_control_mode; }
 void sv_touch_set_control_mode(int mode) { g_control_mode = mode; }
 int sv_touch_get_auto_attack(void) { return g_auto_attack; }
 void sv_touch_set_auto_attack(int enabled) { g_auto_attack = enabled ? 1 : 0; }
+static uint64_t sv_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int sv_refresh_thermal_state(void) {
+    NSProcessInfoThermalState state = [[NSProcessInfo processInfo] thermalState];
+    int s = (int)state;
+    if (s < 0) s = 0;
+    if (s > 3) s = 3;
+    atomic_store_explicit(&g_thermal_state, s, memory_order_release);
+    return s;
+}
+
+static CFRunLoopRef g_pacer_runloop = NULL;
+static pthread_mutex_t g_pace_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_pace_cond  = PTHREAD_COND_INITIALIZER;
+static uint64_t        g_vsync_seq = 0;
+static uint64_t        g_served_vsync_seq = 0;
+static uint64_t        g_last_pace_wake_ns = 0;
+static _Atomic int     g_pacer_started = 0;
+static _Atomic int     g_pacer_ready = 0;
+static _Atomic int     g_last_frame_paced = 0;
+static _Atomic int     g_swap_interval = 1;
+static int             g_pacer_applied_fps = 0;
+
+static void sv_wake_display_pacer_runloop(void) {
+    CFRunLoopRef rl = g_pacer_runloop;
+    if (rl) {
+        CFRunLoopWakeUp(rl);
+    }
+}
+
+static void sv_wake_display_pacer_waiters(void) {
+    pthread_mutex_lock(&g_pace_mutex);
+    pthread_cond_broadcast(&g_pace_cond);
+    pthread_mutex_unlock(&g_pace_mutex);
+    sv_wake_display_pacer_runloop();
+}
+
 void sv_touch_set_target_fps_mode(int mode) {
-    atomic_store_explicit(&g_target_fps_mode, (mode == 1) ? 1 : 0, memory_order_release);
+    if (mode < 0 || mode > 3) mode = 0;
+    atomic_store_explicit(&g_target_fps_mode, mode, memory_order_release);
+    sv_wake_display_pacer_runloop();
 }
 int sv_touch_get_target_fps_mode(void) {
     return atomic_load_explicit(&g_target_fps_mode, memory_order_acquire);
 }
 int sv_sdl_get_max_display_fps(void) {
     return g_max_display_fps > 0 ? g_max_display_fps : 60;
+}
+void sv_touch_set_auto_thermal_guard(int enabled) {
+    atomic_store_explicit(&g_auto_thermal_guard, enabled ? 1 : 0, memory_order_release);
+    sv_wake_display_pacer_runloop();
+}
+int sv_touch_get_auto_thermal_guard(void) {
+    return atomic_load_explicit(&g_auto_thermal_guard, memory_order_acquire);
+}
+int sv_sdl_get_thermal_state(void) {
+    return atomic_load_explicit(&g_thermal_state, memory_order_acquire);
+}
+int sv_sdl_get_effective_target_fps(void) {
+    int mode = atomic_load_explicit(&g_target_fps_mode, memory_order_acquire);
+    int fps = 60;
+    if (mode == 1) fps = 120;
+    else if (mode == 2) fps = 40;
+    else if (mode == 3) fps = 30;
+    int max_disp = g_max_display_fps > 0 ? g_max_display_fps : 60;
+    if (fps > max_disp) fps = max_disp;
+    if (atomic_load_explicit(&g_auto_thermal_guard, memory_order_acquire)) {
+        int th = atomic_load_explicit(&g_thermal_state, memory_order_acquire);
+        if (th >= 3 && fps > 30) {
+            fps = 30;
+        } else if (th == 2 && fps > 40) {
+            fps = 40;
+        }
+    }
+    return fps;
+}
+int sv_touch_get_view_scale_version(void) {
+    return atomic_load_explicit(&g_view_scale_version_atomic, memory_order_acquire);
 }
 
 void sv_touch_set_view_scale_preset(int preset, float custom_zoom, float custom_ui) {
@@ -435,6 +514,7 @@ void sv_touch_set_view_scale_preset(int preset, float custom_zoom, float custom_
     g_custom_zoom_level = custom_zoom;
     g_custom_ui_scale = custom_ui;
     g_view_scale_version++;
+    atomic_store_explicit(&g_view_scale_version_atomic, g_view_scale_version, memory_order_release);
     pthread_mutex_unlock(&g_input_lock);
 }
 
@@ -656,6 +736,7 @@ void sv_sdl_reset_touches(void) {
 void sv_sdl_notify_app_resign_active(int resigning) {
     if (resigning) {
         g_resigning_active = 1;
+        sv_wake_display_pacer_waiters();
         sv_sdl_reset_touches();
         // Drain any pending OpenGL ES work immediately on the main thread while GPU access is still allowed.
         if (pthread_main_np() && SDL_GL_GetCurrentContext() != NULL) {
@@ -663,7 +744,9 @@ void sv_sdl_notify_app_resign_active(int resigning) {
         }
     } else {
         g_resigning_active = 0;
+        sv_refresh_thermal_state();
         atomic_store_explicit(&g_bounds_dirty, 1, memory_order_release);
+        sv_wake_display_pacer_waiters();
         if (pthread_main_np()) {
             [UIApplication sharedApplication].idleTimerDisabled = YES;
             UIWindow *uiWin = sv_get_uikit_window(g_main_window);
@@ -1346,14 +1429,181 @@ static SDL_GLContext sv_SDL_GL_CreateContext(SDL_Window *window) {
     return ctx;
 }
 
+@interface SVDisplayPacerTarget : NSObject
+- (void)threadMain:(id)unused;
+- (void)onDisplayLink:(CADisplayLink *)link;
+@end
+
+@implementation SVDisplayPacerTarget
+
+static void sv_apply_link_fps(CADisplayLink *link, int fps) {
+    if (@available(iOS 15.0, *)) {
+        if (fps >= 120) {
+            link.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
+        } else if (fps == 40 && g_max_display_fps < 90) {
+            link.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 60.0f, 40.0f);
+        } else {
+            link.preferredFrameRateRange = CAFrameRateRangeMake((float)fps, (float)fps, (float)fps);
+        }
+    } else {
+        link.preferredFramesPerSecond = fps;
+    }
+}
+
+- (void)threadMain:(id)unused {
+    (void)unused;
+    @autoreleasepool {
+        NSRunLoop *rl = [NSRunLoop currentRunLoop];
+        g_pacer_runloop = [rl getCFRunLoop];
+        CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+        int initFps = sv_sdl_get_effective_target_fps();
+        g_pacer_applied_fps = initFps;
+        sv_apply_link_fps(link, initFps);
+        [link addToRunLoop:rl forMode:NSRunLoopCommonModes];
+        atomic_store_explicit(&g_pacer_ready, 1, memory_order_release);
+
+        while (1) {
+            @autoreleasepool {
+                BOOL paused = (g_resigning_active != 0);
+                if (link.paused != paused) {
+                    link.paused = paused;
+                }
+                if (!paused) {
+                    int wantedFps = sv_sdl_get_effective_target_fps();
+                    if (wantedFps != g_pacer_applied_fps) {
+                        g_pacer_applied_fps = wantedFps;
+                        sv_apply_link_fps(link, wantedFps);
+                    }
+                }
+                [rl runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:(paused ? 0.5 : 0.25)]];
+            }
+        }
+    }
+}
+
+- (void)onDisplayLink:(CADisplayLink *)link {
+    int wantedFps = sv_sdl_get_effective_target_fps();
+    if (wantedFps != g_pacer_applied_fps) {
+        g_pacer_applied_fps = wantedFps;
+        sv_apply_link_fps(link, wantedFps);
+    }
+    if (g_resigning_active) {
+        link.paused = YES;
+    }
+    pthread_mutex_lock(&g_pace_mutex);
+    g_vsync_seq++;
+    pthread_cond_broadcast(&g_pace_cond);
+    pthread_mutex_unlock(&g_pace_mutex);
+}
+
+@end
+
+static void sv_ensure_display_pacer(void) {
+    if (atomic_exchange_explicit(&g_pacer_started, 1, memory_order_acq_rel) == 0) {
+        sv_refresh_thermal_state();
+        SVDisplayPacerTarget *target = [[SVDisplayPacerTarget alloc] init];
+        NSThread *thread = [[NSThread alloc] initWithTarget:target selector:@selector(threadMain:) object:nil];
+        thread.name = @"SVDisplayLinkPacer";
+        thread.threadPriority = 0.85;
+        [thread start];
+    }
+}
+
+void sv_sdl_sleep_us(int microseconds) {
+    if (microseconds <= 0)
+        return;
+    if (microseconds > 250000)
+        microseconds = 250000;
+    struct timespec req;
+    req.tv_sec = microseconds / 1000000;
+    req.tv_nsec = (long)(microseconds % 1000000) * 1000L;
+    nanosleep(&req, NULL);
+}
+
+int sv_sdl_consume_frame_paced(void) {
+    return atomic_exchange_explicit(&g_last_frame_paced, 0, memory_order_acq_rel);
+}
+
+static void sv_sdl_pace_frame(void) {
+    sv_ensure_display_pacer();
+    if (g_resigning_active)
+        return;
+
+    int target_fps = sv_sdl_get_effective_target_fps();
+    uint64_t period_ns = 1000000000ULL / (uint64_t)(target_fps > 0 ? target_fps : 60);
+    uint64_t min_wait_ns = (period_ns > 1500000ULL) ? (period_ns - 1500000ULL) : 0ULL;
+
+    uint64_t now_ns = sv_monotonic_ns();
+    if (g_last_pace_wake_ns == 0) {
+        g_last_pace_wake_ns = now_ns;
+        atomic_store_explicit(&g_last_frame_paced, 1, memory_order_release);
+        return;
+    }
+
+    int pacer_ok = atomic_load_explicit(&g_pacer_ready, memory_order_acquire);
+    if (pacer_ok) {
+        pthread_mutex_lock(&g_pace_mutex);
+        int waited = 0;
+        uint64_t deadline_mono = g_last_pace_wake_ns + period_ns + 40000000ULL;
+        while (!g_resigning_active) {
+            now_ns = sv_monotonic_ns();
+            uint64_t elapsed = (now_ns >= g_last_pace_wake_ns) ? (now_ns - g_last_pace_wake_ns) : period_ns;
+            if (elapsed >= period_ns + 2000000ULL)
+                break;
+            if (elapsed >= min_wait_ns && (g_vsync_seq != g_served_vsync_seq || waited > 0))
+                break;
+            if (now_ns >= deadline_mono || waited >= 4)
+                break;
+
+            struct timespec abs_rt;
+            clock_gettime(CLOCK_REALTIME, &abs_rt);
+            uint64_t rem_ns = (elapsed < period_ns) ? (period_ns - elapsed + 20000000ULL) : 20000000ULL;
+            if (rem_ns > 45000000ULL) rem_ns = 45000000ULL;
+            abs_rt.tv_nsec += (long)(rem_ns % 1000000000ULL);
+            abs_rt.tv_sec  += (time_t)(rem_ns / 1000000000ULL);
+            if (abs_rt.tv_nsec >= 1000000000L) {
+                abs_rt.tv_sec += 1;
+                abs_rt.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&g_pace_cond, &g_pace_mutex, &abs_rt);
+            waited++;
+        }
+        g_served_vsync_seq = g_vsync_seq;
+        pthread_mutex_unlock(&g_pace_mutex);
+    } else {
+        uint64_t elapsed = (now_ns >= g_last_pace_wake_ns) ? (now_ns - g_last_pace_wake_ns) : period_ns;
+        if (elapsed < min_wait_ns) {
+            sv_sdl_sleep_us((int)((min_wait_ns - elapsed) / 1000ULL));
+        }
+    }
+
+    g_last_pace_wake_ns = sv_monotonic_ns();
+    atomic_store_explicit(&g_last_frame_paced, 1, memory_order_release);
+}
+
+static int sv_SDL_GL_SetSwapInterval(int interval) {
+    atomic_store_explicit(&g_swap_interval, interval, memory_order_release);
+    return 0;
+}
+
+static int sv_SDL_GL_GetSwapInterval(void) {
+    return atomic_load_explicit(&g_swap_interval, memory_order_acquire);
+}
+
 static void sv_SDL_GL_SwapWindow(SDL_Window *window) {
     if (g_resigning_active) {
         sv_sdl_wait_until_active();
         return;
     }
+    // Discard depth & stencil on EAGL default framebuffer before present so Apple's TBDR GPU
+    // never stores unused Depth24/Stencil8 tile memory back out to DRAM.
+    sv_gl_discard_default_depth_stencil();
     SDL_GL_SwapWindow(window);
     // Keep GL state-dedup shadows synchronized after SDL2's internal EAGL presentRenderbuffer.
     sv_gl_invalidate_state_cache();
+
+    // Sleep efficiently in kernel waiting for hardware CADisplayLink VSync at the effective FPS cap.
+    sv_sdl_pace_frame();
 
     // Safety fallback: if OnAfterGameUpdate hasn't run for 3 consecutive swaps (loading/title edge cases),
     // drain any latched mouse/keyboard press so an input can never appear stuck.
@@ -1377,10 +1627,12 @@ static void sv_SDL_GL_SwapWindow(SDL_Window *window) {
         }
     }
 
-    // Lightweight rolling 1-second FPS & average frame-time tracker (zero alloc, zero locks).
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    // Lightweight rolling 1-second FPS & thermal tracker (zero alloc, zero locks).
+    uint64_t now_ns = sv_monotonic_ns();
+    if (g_last_thermal_poll_ns == 0 || (now_ns - g_last_thermal_poll_ns) >= 1000000000ULL) {
+        g_last_thermal_poll_ns = now_ns;
+        sv_refresh_thermal_state();
+    }
     if (g_fps_window_ns == 0) {
         g_fps_window_ns = now_ns;
         g_fps_frames = 1;
@@ -1653,7 +1905,9 @@ static const SdlShimEntry g_sdl_shims[] = {
     { "SDL_CreateWindow", (void *)sv_SDL_CreateWindow },
     { "SDL_GL_CreateContext", (void *)sv_SDL_GL_CreateContext },
     { "SDL_GL_GetProcAddress", (void *)sv_SDL_GL_GetProcAddress },
+    { "SDL_GL_GetSwapInterval", (void *)sv_SDL_GL_GetSwapInterval },
     { "SDL_GL_SetAttribute", (void *)sv_SDL_GL_SetAttribute },
+    { "SDL_GL_SetSwapInterval", (void *)sv_SDL_GL_SetSwapInterval },
     { "SDL_GL_SwapWindow", (void *)sv_SDL_GL_SwapWindow },
     { "SDL_GetCurrentDisplayMode", (void *)sv_SDL_GetCurrentDisplayMode },
     { "SDL_GetDisplayBounds", (void *)sv_SDL_GetDisplayBounds },

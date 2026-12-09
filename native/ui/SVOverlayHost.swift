@@ -61,6 +61,8 @@ final class SVTelemetryState: ObservableObject {
     @Published var isJitEnabled: Bool = false
     @Published var jitStatusText: String = "解释器模式（未开启 JIT）"
     @Published var maxDisplayFps: Int = 60
+    @Published var thermalState: Int = 0
+    @Published var effectiveTargetFps: Int = 60
 
     private init() {}
 }
@@ -100,10 +102,16 @@ final class SVOverlayState: ObservableObject {
     @Published var loadingElapsedSeconds: Int = 0
     @Published var loadingMemoryText: String = ""
     @Published var loadingMemoryRatio: Double = 0.0
-    // 0 = 60 FPS standard (recommended), 1 = 120 FPS ProMotion smooth (60Hz logic + 120Hz interpolated draw/touch)
+    // 0 = 60 FPS standard, 1 = 120 FPS ProMotion, 2 = 40 FPS balanced cool, 3 = 30 FPS ultra power-save
     @Published var targetFpsMode: Int = 0 {
         didSet {
             sv_touch_set_target_fps_mode(Int32(targetFpsMode))
+            saveConfig()
+        }
+    }
+    @Published var autoThermalGuard: Bool = true {
+        didSet {
+            sv_touch_set_auto_thermal_guard(autoThermalGuard ? 1 : 0)
             saveConfig()
         }
     }
@@ -146,6 +154,7 @@ final class SVOverlayState: ObservableObject {
         sv_touch_set_control_mode(Int32(controlMode))
         sv_touch_set_auto_attack(autoAttackEnabled ? 1 : 0)
         sv_touch_set_target_fps_mode(Int32(targetFpsMode))
+        sv_touch_set_auto_thermal_guard(autoThermalGuard ? 1 : 0)
         sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
         NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification,
@@ -245,6 +254,10 @@ final class SVOverlayState: ObservableObject {
         }
         let maxFps = max(60, Int(sv_sdl_get_max_display_fps()))
         if tel.maxDisplayFps != maxFps { tel.maxDisplayFps = maxFps }
+        let thermal = Int(sv_bridge_get_thermal_state())
+        if tel.thermalState != thermal { tel.thermalState = thermal }
+        let effFps = Int(sv_bridge_get_effective_target_fps())
+        if tel.effectiveTargetFps != effFps { tel.effectiveTargetFps = effFps }
     }
 
     private func startMemoryHudTimerLocked() {
@@ -311,6 +324,7 @@ final class SVOverlayState: ObservableObject {
         var customZoomLevel: Double?
         var customUiScale: Double?
         var targetFpsMode: Int?
+        var autoThermalGuard: Bool?
     }
 
     func loadConfig() {
@@ -336,8 +350,11 @@ final class SVOverlayState: ObservableObject {
         if let u = dto.customUiScale {
             customUiScale = max(0.75, min(1.5, u))
         }
-        if let fpsMode = dto.targetFpsMode, (0...1).contains(fpsMode) {
+        if let fpsMode = dto.targetFpsMode, (0...3).contains(fpsMode) {
             targetFpsMode = fpsMode
+        }
+        if let thermalGuard = dto.autoThermalGuard {
+            autoThermalGuard = thermalGuard
         }
     }
 
@@ -353,7 +370,8 @@ final class SVOverlayState: ObservableObject {
             viewScalePreset: viewScalePreset,
             customZoomLevel: customZoomLevel,
             customUiScale: customUiScale,
-            targetFpsMode: targetFpsMode
+            targetFpsMode: targetFpsMode,
+            autoThermalGuard: autoThermalGuard
         )
         if let data = try? JSONEncoder().encode(dto) {
             try? data.write(to: configURL, options: .atomic)
@@ -367,6 +385,7 @@ final class SVOverlayState: ObservableObject {
         hudOpacity = 0.78
         hudScale = 1.0
         targetFpsMode = 0
+        autoThermalGuard = true
         viewScalePreset = 0
         customZoomLevel = 1.15
         customUiScale = 1.00

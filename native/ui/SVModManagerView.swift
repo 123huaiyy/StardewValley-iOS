@@ -879,20 +879,33 @@ struct SVModManagerView: View {
                     HStack {
                         Text("实时帧率")
                         Spacer()
-                        Text("\(telemetry.liveFps) FPS（约 \(telemetry.liveFrameMs) ms/帧 · 屏幕 \(telemetry.maxDisplayFps)Hz）")
+                        Text("\(telemetry.liveFps) FPS（约 \(telemetry.liveFrameMs) ms/帧 · 目标 \(telemetry.effectiveTargetFps) · 屏幕 \(telemetry.maxDisplayFps)Hz）")
                             .font(.caption)
-                            .foregroundColor(telemetry.liveFps >= 45 ? .green : (telemetry.liveFps >= 25 ? .orange : .red))
+                            .foregroundColor(telemetry.liveFps >= 38 ? .green : (telemetry.liveFps >= 25 ? .orange : .red))
                             .monospacedDigit()
                     }
                 }
+                HStack {
+                    Text("设备温控")
+                    Spacer()
+                    Text(Self.thermalLabel(for: telemetry.thermalState))
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(Self.thermalColor(for: telemetry.thermalState))
+                }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("帧率上限模式（实时生效）").font(.caption).foregroundColor(.secondary)
-                    Picker("帧率上限模式（实时生效）", selection: $state.targetFpsMode) {
-                        Text("60 帧标准（推荐）").tag(0)
-                        Text("120 帧丝滑高刷").tag(1)
+                    Text("帧率上限与省电模式（实时生效）").font(.caption).foregroundColor(.secondary)
+                    Picker("帧率上限与省电模式（实时生效）", selection: $state.targetFpsMode) {
+                        Text("30帧省电").tag(3)
+                        Text("40帧均衡").tag(2)
+                        Text("60帧标准").tag(0)
+                        Text("120帧高刷").tag(1)
                     }
                     .pickerStyle(.segmented)
-                    Text("当前屏幕最高 \(telemetry.maxDisplayFps)Hz；120 帧采用 60Hz 原速逻辑 + 120Hz 镜头/角色插值与 120Hz 触控采样（不加速、兼容全部模组；室外高负载自动回落 1:1）。")
+                    Text("全模式均保持 60Hz 原速逻辑与零空转休眠：30/40 帧可大幅降低 GPU 与屏幕功耗，机身明显更凉；120 帧启用 ProMotion 镜头插值。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Toggle("智能温控降帧保护（推荐）", isOn: $state.autoThermalGuard)
+                    Text("开启后，当检测到手机中度/严重发热时会自动将绘制帧率平滑降至 40/30 FPS（游戏速度不变），待降温后自动恢复。")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -984,6 +997,24 @@ struct SVModManagerView: View {
                     SVLogViewerView(store: store)
                 }
             }
+        }
+    }
+
+    private static func thermalLabel(for state: Int) -> String {
+        switch state {
+        case 0: return "正常酷凉"
+        case 1: return "轻度温热"
+        case 2: return "较热（建议限帧降温）"
+        default: return "过热（已触发降频保护）"
+        }
+    }
+
+    private static func thermalColor(for state: Int) -> Color {
+        switch state {
+        case 0: return .green
+        case 1: return .secondary
+        case 2: return .orange
+        default: return .red
         }
     }
 }

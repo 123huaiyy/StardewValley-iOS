@@ -245,6 +245,10 @@ try
     //     macOS AppKit & Linux libgio-2.0.so.0 P/Invoke auto-stubbing, Path backslash normalization,
     //     in-memory Assembly.Load(byte[]) interception, and MGFX shader asset profiling!
     TestAutoCompatV6Suite(tempRoot, fakeGamePath, fixesPath, Assert);
+
+    // 15. Thermal & frame-pacing suite: WaitForNextTickCore jitter snap / zero-drift debt settlement,
+    //     kernel-sleep fallback (no SpinWait), and MonoGameTickPatcher Game.Tick IL rewrite & execution.
+    TestThermalFramePacingSuite(tempRoot, fixesPath, Assert);
 }
 finally
 {
@@ -966,6 +970,222 @@ static void TestAutoCompatV6Suite(string tempRoot, string fakeGamePath, string f
     Assembly memLoaded = CompatAssemblyBridge.LoadBytes(rawBytes);
     assert(memLoaded != null && memLoaded.GetType("AutoCompatV6Mod.V6Tester") != null,
         "CompatAssemblyBridge.LoadBytes persisted and adapted in-memory DLL cleanly");
+}
+
+static void TestThermalFramePacingSuite(string tempRoot, string fixesPath, Action<bool, string> assert)
+{
+    // 15a. WaitForNextTickCore hardware CADisplayLink VSync jitter snap & bounded zero-drift debt settlement
+    long fakeClock = 150_000L; // 15.0 ms elapsed on a 16.67 ms target (1.67 ms DisplayLink phase jitter)
+    long prevTicks = 0L;
+    long debtTicks = 0L;
+    TimeSpan acc = TimeSpan.Zero;
+    TimeSpan target60 = TimeSpan.FromTicks(166_667L);
+    int sleepCalls = 0;
+
+    MobileTouchController.WaitForNextTickCore(
+        ref acc,
+        target60,
+        null,
+        () => fakeClock,
+        ref prevTicks,
+        hwPaced: true,
+        _ => sleepCalls++,
+        ref debtTicks);
+    assert(sleepCalls == 0 && acc == target60 && debtTicks == 16_667L,
+        $"WaitForNextTickCore hwPaced snapped 1.67ms VSync jitter without SpinWait/sleep (debt={debtTicks})");
+
+    // Next frame wakes at +17.0 ms and pays back debt cleanly so long-term game speed remains 1.000x
+    acc -= target60;
+    fakeClock += 170_000L;
+    MobileTouchController.WaitForNextTickCore(
+        ref acc,
+        target60,
+        null,
+        () => fakeClock,
+        ref prevTicks,
+        hwPaced: true,
+        _ => sleepCalls++,
+        ref debtTicks);
+    assert(sleepCalls == 0 && acc == target60 && debtTicks == 13_334L,
+        $"WaitForNextTickCore settled surplus against VSync debt cleanly (debt={debtTicks})");
+
+    // 15b. Software sleep fallback sleeps cleanly in kernel without SpinWait polling
+    long swClock = 50_000L;
+    long swPrev = 0L;
+    long swDebt = 0L;
+    TimeSpan swAcc = TimeSpan.Zero;
+    int swSleeps = 0;
+    MobileTouchController.WaitForNextTickCore(
+        ref swAcc,
+        target60,
+        null,
+        () => swClock,
+        ref swPrev,
+        hwPaced: false,
+        us => { swSleeps++; swClock += (long)us * 10L; },
+        ref swDebt);
+    assert(swSleeps >= 1 && swSleeps <= 3 && swAcc >= target60,
+        $"WaitForNextTickCore slept via bulk kernel nanosleep without SpinWait (sleeps={swSleeps})");
+
+    // 15c. Cecil IL rewrite + execution verification for MonoGameTickPatcher.PatchGameTick
+    string fakeMgPath = Path.Combine(tempRoot, "FakeMonoGame.Framework.dll");
+    using (var mg = AssemblyDefinition.CreateAssembly(
+        new AssemblyNameDefinition("FakeMonoGame.Framework", new Version(1, 0, 0, 0)),
+        "FakeMonoGame.Framework",
+        ModuleKind.Dll))
+    {
+        ModuleDefinition mod = mg.MainModule;
+        var gameType = new TypeDefinition("Microsoft.Xna.Framework", "Game",
+            TypeAttributes.Public | TypeAttributes.Class, mod.TypeSystem.Object);
+        mod.Types.Add(gameType);
+
+        TypeReference tsRef = mod.ImportReference(typeof(TimeSpan));
+        TypeReference swRef = mod.ImportReference(typeof(System.Diagnostics.Stopwatch));
+        var fAcc = new FieldDefinition("_accumulatedElapsedTime", FieldAttributes.Private, tsRef);
+        var fTimer = new FieldDefinition("_gameTimer", FieldAttributes.Private, swRef);
+        var fPrev = new FieldDefinition("_previousTicks", FieldAttributes.Private, mod.TypeSystem.Int64);
+        var fTarget = new FieldDefinition("_targetElapsedTime", FieldAttributes.Private, tsRef);
+        var fMax = new FieldDefinition("_maxElapsedTime", FieldAttributes.Private, tsRef);
+        var fCount = new FieldDefinition("CallCount", FieldAttributes.Public, mod.TypeSystem.Int32);
+        gameType.Fields.Add(fAcc);
+        gameType.Fields.Add(fTimer);
+        gameType.Fields.Add(fPrev);
+        gameType.Fields.Add(fTarget);
+        gameType.Fields.Add(fMax);
+        gameType.Fields.Add(fCount);
+
+        MethodReference objCtor = mod.ImportReference(typeof(object).GetConstructor(Type.EmptyTypes)!);
+        MethodReference swStartNew = mod.ImportReference(typeof(System.Diagnostics.Stopwatch).GetMethod("StartNew")!);
+        MethodReference tsFromTicks = mod.ImportReference(typeof(TimeSpan).GetMethod("FromTicks", new[] { typeof(long) })!);
+        MethodReference tsLessThan = mod.ImportReference(typeof(TimeSpan).GetMethod("op_LessThan", new[] { typeof(TimeSpan), typeof(TimeSpan) })!);
+        MethodReference tsGreaterThan = mod.ImportReference(typeof(TimeSpan).GetMethod("op_GreaterThan", new[] { typeof(TimeSpan), typeof(TimeSpan) })!);
+        MethodReference threadSleep = mod.ImportReference(typeof(Thread).GetMethod("Sleep", new[] { typeof(int) })!);
+        MethodReference threadSpinWait = mod.ImportReference(typeof(Thread).GetMethod("SpinWait", new[] { typeof(int) })!);
+
+        var ctor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+        var cil = ctor.Body.GetILProcessor();
+        cil.Append(cil.Create(OpCodes.Ldarg_0));
+        cil.Append(cil.Create(OpCodes.Call, objCtor));
+        cil.Append(cil.Create(OpCodes.Ldarg_0));
+        cil.Append(cil.Create(OpCodes.Call, swStartNew));
+        cil.Append(cil.Create(OpCodes.Stfld, fTimer));
+        cil.Append(cil.Create(OpCodes.Ldarg_0));
+        cil.Append(cil.Create(OpCodes.Ldc_I8, 166_667L));
+        cil.Append(cil.Create(OpCodes.Call, tsFromTicks));
+        cil.Append(cil.Create(OpCodes.Stfld, fTarget));
+        cil.Append(cil.Create(OpCodes.Ldarg_0));
+        cil.Append(cil.Create(OpCodes.Ldc_I8, 5_000_000L));
+        cil.Append(cil.Create(OpCodes.Call, tsFromTicks));
+        cil.Append(cil.Create(OpCodes.Stfld, fMax));
+        cil.Append(cil.Create(OpCodes.Ldarg_0));
+        cil.Append(cil.Create(OpCodes.Ldc_I8, 166_667L));
+        cil.Append(cil.Create(OpCodes.Call, tsFromTicks));
+        cil.Append(cil.Create(OpCodes.Stfld, fAcc));
+        cil.Append(cil.Create(OpCodes.Ret));
+        gameType.Methods.Add(ctor);
+
+        var getFixed = new MethodDefinition("get_IsFixedTimeStep", MethodAttributes.Public, mod.TypeSystem.Boolean);
+        var gfil = getFixed.Body.GetILProcessor();
+        gfil.Append(gfil.Create(OpCodes.Ldc_I4_1));
+        gfil.Append(gfil.Create(OpCodes.Ret));
+        gameType.Methods.Add(getFixed);
+
+        var getTarget = new MethodDefinition("get_TargetElapsedTime", MethodAttributes.Public, tsRef);
+        var gtil = getTarget.Body.GetILProcessor();
+        gtil.Append(gtil.Create(OpCodes.Ldarg_0));
+        gtil.Append(gtil.Create(OpCodes.Ldfld, fTarget));
+        gtil.Append(gtil.Create(OpCodes.Ret));
+        gameType.Methods.Add(getTarget);
+
+        var tick = new MethodDefinition("Tick", MethodAttributes.Public, mod.TypeSystem.Void);
+        var til = tick.Body.GetILProcessor();
+        Instruction clampStart = til.Create(OpCodes.Ldarg_0);
+        Instruction postClamp = til.Create(OpCodes.Ldarg_0);
+        Instruction doneTick = til.Create(OpCodes.Ldarg_0);
+
+        til.Append(til.Create(OpCodes.Ldarg_0));
+        til.Append(til.Create(OpCodes.Call, getFixed));
+        til.Append(til.Create(OpCodes.Brfalse, clampStart));
+
+        Instruction sleepCond = til.Create(OpCodes.Ldarg_0);
+        Instruction sleepBody = til.Create(OpCodes.Ldc_I4_1);
+        til.Append(til.Create(OpCodes.Br, sleepCond));
+        til.Append(sleepBody);
+        til.Append(til.Create(OpCodes.Call, threadSleep));
+        til.Append(sleepCond);
+        til.Append(til.Create(OpCodes.Ldfld, fAcc));
+        til.Append(til.Create(OpCodes.Ldarg_0));
+        til.Append(til.Create(OpCodes.Call, getTarget));
+        til.Append(til.Create(OpCodes.Call, tsLessThan));
+        til.Append(til.Create(OpCodes.Brtrue, sleepBody));
+
+        Instruction spinCond = til.Create(OpCodes.Ldarg_0);
+        Instruction spinBody = til.Create(OpCodes.Ldc_I4_1);
+        til.Append(til.Create(OpCodes.Br, spinCond));
+        til.Append(spinBody);
+        til.Append(til.Create(OpCodes.Call, threadSpinWait));
+        til.Append(spinCond);
+        til.Append(til.Create(OpCodes.Ldfld, fAcc));
+        til.Append(til.Create(OpCodes.Ldarg_0));
+        til.Append(til.Create(OpCodes.Call, getTarget));
+        til.Append(til.Create(OpCodes.Call, tsLessThan));
+        til.Append(til.Create(OpCodes.Brtrue, spinBody));
+
+        til.Append(clampStart);
+        til.Append(til.Create(OpCodes.Ldfld, fAcc));
+        til.Append(til.Create(OpCodes.Ldarg_0));
+        til.Append(til.Create(OpCodes.Ldfld, fMax));
+        til.Append(til.Create(OpCodes.Call, tsGreaterThan));
+        til.Append(til.Create(OpCodes.Brfalse, postClamp));
+        til.Append(til.Create(OpCodes.Ldarg_0));
+        til.Append(til.Create(OpCodes.Ldarg_0));
+        til.Append(til.Create(OpCodes.Ldfld, fMax));
+        til.Append(til.Create(OpCodes.Stfld, fAcc));
+
+        til.Append(postClamp);
+        til.Append(til.Create(OpCodes.Call, getFixed));
+        til.Append(til.Create(OpCodes.Brfalse, doneTick));
+        Instruction sleep2Cond = til.Create(OpCodes.Ldarg_0);
+        Instruction sleep2Body = til.Create(OpCodes.Ldc_I4_1);
+        til.Append(til.Create(OpCodes.Br, sleep2Cond));
+        til.Append(sleep2Body);
+        til.Append(til.Create(OpCodes.Call, threadSleep));
+        til.Append(sleep2Cond);
+        til.Append(til.Create(OpCodes.Ldfld, fAcc));
+        til.Append(til.Create(OpCodes.Ldarg_0));
+        til.Append(til.Create(OpCodes.Call, getTarget));
+        til.Append(til.Create(OpCodes.Call, tsLessThan));
+        til.Append(til.Create(OpCodes.Brtrue, sleep2Body));
+
+        til.Append(doneTick);
+        til.Append(til.Create(OpCodes.Dup));
+        til.Append(til.Create(OpCodes.Ldfld, fCount));
+        til.Append(til.Create(OpCodes.Ldc_I4_1));
+        til.Append(til.Create(OpCodes.Add));
+        til.Append(til.Create(OpCodes.Stfld, fCount));
+        til.Append(til.Create(OpCodes.Ret));
+        gameType.Methods.Add(tick);
+
+        using var fixesAsm = AssemblyDefinition.ReadAssembly(fixesPath, new ReaderParameters { InMemory = true });
+        TypeDefinition touchCtrlType = fixesAsm.MainModule.GetType("SVMono.GameFixes.MobileTouchController")!;
+        bool patched = SVMono.SmapiPatcher.MonoGameTickPatcher.PatchGameTick(mod, touchCtrlType);
+        assert(patched, "MonoGameTickPatcher.PatchGameTick rewrote synthetic Game.Tick() cleanly");
+
+        bool hasSpin = tick.Body.Instructions.Any(i => i.Operand is MethodReference mr && mr.Name == "SpinWait");
+        bool hasSleep = tick.Body.Instructions.Any(i => i.Operand is MethodReference mr && mr.Name == "Sleep");
+        bool hasWaitHook = tick.Body.Instructions.Any(i => i.Operand is MethodReference mr && mr.Name == "WaitForNextTick");
+        assert(!hasSpin && !hasSleep && hasWaitHook,
+            $"Patched Game.Tick() removed all SpinWait/Sleep loops and wired WaitForNextTick (spin={hasSpin}, sleep={hasSleep}, waitHook={hasWaitHook})");
+
+        mg.Write(fakeMgPath);
+    }
+
+    Assembly loadedMg = Assembly.LoadFrom(fakeMgPath);
+    Type mgGameType = loadedMg.GetType("Microsoft.Xna.Framework.Game")!;
+    object mgInst = Activator.CreateInstance(mgGameType)!;
+    mgGameType.GetMethod("Tick")!.Invoke(mgInst, null);
+    int callCount = (int)mgGameType.GetField("CallCount")!.GetValue(mgInst)!;
+    assert(callCount == 1, $"Patched Game.Tick() executed cleanly in Mono runtime (CallCount={callCount})");
 }
 
 public class FakeContentManagerBase

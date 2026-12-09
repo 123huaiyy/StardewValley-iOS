@@ -6,6 +6,7 @@
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using Mono.Cecil.Rocks;
+using SVMono.SmapiPatcher;
 
 if (args.Length == 4 && args[0] == "patch-smapi")
 {
@@ -656,6 +657,18 @@ static int PatchGame(string pcGameDir, string fixesPath, string outDir)
             il.InsertBefore(first, il.Create(OpCodes.Call, onTexAlloc));
             texCtor.Body.OptimizeMacros();
             Console.WriteLine("  MonoGame.Framework.dll: Texture2D.PlatformConstruct -> MemoryPressureGuard.OnTextureAllocating");
+        }
+
+        // Replace MonoGame Game.Tick() Thread.Sleep(1) + SpinWait(1) busy-wait loop with kernel-sleep /
+        // CADisplayLink-aware WaitForNextTick to eliminate ~4ms/frame CPU core spin heat on iOS.
+        TypeDefinition? mgTouchCtrlType = fixes.MainModule.GetType("SVMono.GameFixes.MobileTouchController");
+        if (mgTouchCtrlType != null && MonoGameTickPatcher.PatchGameTick(mg.MainModule, mgTouchCtrlType))
+        {
+            Console.WriteLine("  MonoGame.Framework.dll: Game.Tick -> MobileTouchController.WaitForNextTick (de-spinwait)");
+        }
+        else
+        {
+            Console.WriteLine("  WARNING: MonoGame.Framework.dll Game.Tick SpinWait pattern not found/patched");
         }
 
         mg.Write(mgDst);

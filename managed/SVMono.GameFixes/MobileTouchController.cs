@@ -37,6 +37,9 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "sv_touch_get_view_scale_config")]
     private static extern int NativeGetViewScaleConfig(out int preset, out float customZoom, out float customUi, out int version);
 
+    [DllImport("__Internal", EntryPoint = "sv_touch_get_view_scale_version")]
+    private static extern int NativeGetViewScaleVersion();
+
     [DllImport("__Internal", EntryPoint = "sv_input_consume_frame_latches")]
     private static extern void NativeConsumeFrameLatches();
 
@@ -45,6 +48,15 @@ public static class MobileTouchController
 
     [DllImport("__Internal", EntryPoint = "sv_touch_get_target_fps_mode")]
     private static extern int NativeGetTargetFpsMode();
+
+    [DllImport("__Internal", EntryPoint = "sv_sdl_get_effective_target_fps")]
+    private static extern int NativeGetEffectiveTargetFps();
+
+    [DllImport("__Internal", EntryPoint = "sv_sdl_sleep_us")]
+    private static extern void NativeSleepUs(int microseconds);
+
+    [DllImport("__Internal", EntryPoint = "sv_sdl_consume_frame_paced")]
+    private static extern int NativeConsumeFramePaced();
 
     [DllImport("__Internal", EntryPoint = "sv_touch_get_active_finger_count")]
     private static extern int NativeGetActiveFingerCount();
@@ -66,11 +78,17 @@ public static class MobileTouchController
 
     private static bool reflectionInitialized;
     private static int lastAppliedViewVersion = -1;
+    private static int cachedViewPreset;
+    private static float cachedCustomZoom = 1.15f;
+    private static float cachedCustomUi = 1.00f;
+    private static bool hasCachedViewScale;
     private static int lastSeenGameMode = -1;
     private static object? lastAppliedOptionsObj;
     private static int lastSyncedDrawableGen = -1;
     private static bool isSyncingBackBuffer;
     private static int appliedTargetFpsMode = -1;
+    private static int appliedEffectiveFps = -1;
+    private static long vsyncDebtTicks;
     private static long logicAccumTicks;
     private static int sawHalfFrameRecently;
     private static int drawPhase;
@@ -152,6 +170,17 @@ public static class MobileTouchController
     private static FieldInfo? farmerControllerField;
     private static Type? pointType;
     private static ConstructorInfo? pathFindCtor;
+    private static Func<byte>? getGameModeFast;
+    private static Func<object?>? getActiveMenuFast;
+    private static Func<object?>? getCurrentLocationFast;
+    private static Func<object?>? getPlayerFast;
+    private static Func<object?>? getCurrentMinigameFast;
+    private static Func<object?>? getCurrentEventFast;
+    private static Func<object?>? getOptionsFast;
+    private static Func<bool>? getIsSavingFast;
+    private static Func<float>? getFadeAlphaFast;
+    private static Func<object, TimeSpan>? getGameTimeElapsedFast;
+    private static Action<object, TimeSpan>? setGameTimeElapsedFast;
     private static object? lastTextSubscriber;
     private static int autoAttackCooldown;
     private static int frameTickCounter;
@@ -161,9 +190,131 @@ public static class MobileTouchController
     private static int startupTickCount;
     private static bool startupHudDismissed;
 
+    private static readonly Action<int> NativeSleepDelegate = NativeSleepUs;
+
+    /// <summary>
+    /// Called by patched MonoGame Game.Tick() instead of Sleep(1) + SpinWait(1).
+    /// Eliminates ~4 ms/frame busy-spinning while keeping exact 1.000x game timing under CADisplayLink VSync.
+    /// </summary>
+    public static void WaitForNextTick(
+        ref TimeSpan accumulatedElapsedTime,
+        TimeSpan targetElapsedTime,
+        System.Diagnostics.Stopwatch gameTimer,
+        ref long previousTicks)
+    {
+        if (!OperatingSystem.IsIOS())
+        {
+            while (accumulatedElapsedTime < targetElapsedTime)
+            {
+                long cur = gameTimer.Elapsed.Ticks;
+                accumulatedElapsedTime += TimeSpan.FromTicks(cur - previousTicks);
+                previousTicks = cur;
+                if (accumulatedElapsedTime < targetElapsedTime)
+                    Thread.Sleep(1);
+            }
+            return;
+        }
+
+        bool hwPaced = NativeConsumeFramePaced() != 0;
+        WaitForNextTickCore(
+            ref accumulatedElapsedTime,
+            targetElapsedTime,
+            gameTimer,
+            null,
+            ref previousTicks,
+            hwPaced,
+            NativeSleepDelegate,
+            ref vsyncDebtTicks);
+    }
+
+    public static void WaitForNextTickCore(
+        ref TimeSpan accumulatedElapsedTime,
+        TimeSpan targetElapsedTime,
+        System.Diagnostics.Stopwatch? gameTimer,
+        Func<long>? testClockTicks,
+        ref long previousTicks,
+        bool hwPaced,
+        Action<int> sleepUs,
+        ref long debtTicks)
+    {
+        long targetTicks = targetElapsedTime.Ticks;
+        if (targetTicks <= 0)
+            return;
+
+        AdvanceClock(ref accumulatedElapsedTime, gameTimer, testClockTicks, ref previousTicks);
+        PayVsyncDebt(ref accumulatedElapsedTime, targetTicks, ref debtTicks);
+
+        long remaining = targetTicks - accumulatedElapsedTime.Ticks;
+        if (remaining <= 0)
+            return;
+
+        const long HwVsyncSnapMaxTicks = 22_000L;   // 2.2 ms DisplayLink wakeup jitter tolerance
+        const long SoftSleepSnapMaxTicks = 15_000L; // 1.5 ms kernel nanosleep remainder tolerance
+        const long MaxDebtTicks = 40_000L;          // 4.0 ms strict ceiling prevents cumulative speed drift
+
+        if (hwPaced && remaining <= HwVsyncSnapMaxTicks && debtTicks + remaining <= MaxDebtTicks)
+        {
+            accumulatedElapsedTime = targetElapsedTime;
+            debtTicks += remaining;
+            return;
+        }
+
+        for (int iter = 0; iter < 16; iter++)
+        {
+            remaining = targetTicks - accumulatedElapsedTime.Ticks;
+            if (remaining <= 0)
+                return;
+
+            if (remaining <= SoftSleepSnapMaxTicks && debtTicks + remaining <= MaxDebtTicks)
+            {
+                accumulatedElapsedTime = targetElapsedTime;
+                debtTicks += remaining;
+                return;
+            }
+
+            long sleepMicros = (remaining / 10L) - 800L;
+            if (sleepMicros < 250L)
+                sleepMicros = Math.Max(150L, remaining / 10L);
+            if (sleepMicros > 50_000L)
+                sleepMicros = 50_000L;
+
+            sleepUs((int)sleepMicros);
+            AdvanceClock(ref accumulatedElapsedTime, gameTimer, testClockTicks, ref previousTicks);
+            PayVsyncDebt(ref accumulatedElapsedTime, targetTicks, ref debtTicks);
+        }
+    }
+
+    private static void AdvanceClock(
+        ref TimeSpan accumulatedElapsedTime,
+        System.Diagnostics.Stopwatch? gameTimer,
+        Func<long>? testClockTicks,
+        ref long previousTicks)
+    {
+        long cur = testClockTicks != null ? testClockTicks() : (gameTimer != null ? gameTimer.Elapsed.Ticks : previousTicks);
+        long delta = cur - previousTicks;
+        if (delta > 0)
+            accumulatedElapsedTime += TimeSpan.FromTicks(delta);
+        previousTicks = cur;
+    }
+
+    private static void PayVsyncDebt(ref TimeSpan accumulatedElapsedTime, long targetTicks, ref long debtTicks)
+    {
+        if (debtTicks <= 0 || accumulatedElapsedTime.Ticks <= targetTicks)
+            return;
+        long pay = Math.Min(debtTicks, accumulatedElapsedTime.Ticks - targetTicks);
+        accumulatedElapsedTime -= TimeSpan.FromTicks(pay);
+        debtTicks -= pay;
+    }
+
+    private static int ReadGameModeFast()
+    {
+        if (getGameModeFast != null) return getGameModeFast();
+        return gameModeProp?.GetValue(null) is byte gm ? gm : -1;
+    }
+
     /// <summary>
     /// Patched at the entry of GameRunner.Update(GameTime).
-    /// Manages live 60 FPS vs 120 FPS (60Hz exact-speed logic + 120Hz smooth interpolated draw/input)
+    /// Manages live 30/40/60/120 FPS modes (60Hz exact-speed logic + VSync Draw pacing)
     /// and executes per-frame touch/HUD/display ticks. Returns false to skip simulation on intermediate 120Hz half-frames.
     /// </summary>
     public static bool OnBeforeGameUpdate(object? gameRunner, object? gameTime)
@@ -178,18 +329,25 @@ public static class MobileTouchController
             if (!reflectionInitialized)
                 InitializeReflection();
 
-            int desiredFpsMode = NativeGetTargetFpsMode();
-            if (desiredFpsMode != appliedTargetFpsMode && gameRunner != null)
+            int effectiveFps = NativeGetEffectiveTargetFps();
+            if (effectiveFps != appliedEffectiveFps && gameRunner != null)
             {
-                ApplyTargetFpsMode(gameRunner, desiredFpsMode);
+                ApplyEffectiveTargetFps(gameRunner, effectiveFps);
             }
 
             if (appliedTargetFpsMode == 1)
             {
                 long elapsedTicks = Ticks120Hz;
-                if (gameTime != null && gameTimeElapsedProp?.GetValue(gameTime) is TimeSpan ts)
+                if (gameTime != null)
                 {
-                    elapsedTicks = Math.Clamp(ts.Ticks, 40_000L, 333_334L);
+                    if (getGameTimeElapsedFast != null)
+                    {
+                        elapsedTicks = Math.Clamp(getGameTimeElapsedFast(gameTime).Ticks, 40_000L, 333_334L);
+                    }
+                    else if (gameTimeElapsedProp?.GetValue(gameTime) is TimeSpan ts)
+                    {
+                        elapsedTicks = Math.Clamp(ts.Ticks, 40_000L, 333_334L);
+                    }
                 }
 
                 logicAccumTicks += elapsedTicks;
@@ -207,9 +365,13 @@ public static class MobileTouchController
                     logicAccumTicks = Ticks60Hz - 1L;
 
                 // Normalize GameTime.ElapsedGameTime to exact 1/60s so clock, buffs, and SMAPI mods stay 1.000x speed!
-                if (gameTime != null && gameTimeElapsedProp != null && gameTimeElapsedProp.CanWrite)
+                if (gameTime != null)
                 {
-                    gameTimeElapsedProp.SetValue(gameTime, TimeSpan.FromTicks(Ticks60Hz));
+                    TimeSpan step60 = TimeSpan.FromTicks(Ticks60Hz);
+                    if (setGameTimeElapsedFast != null)
+                        setGameTimeElapsedFast(gameTime, step60);
+                    else if (gameTimeElapsedProp != null && gameTimeElapsedProp.CanWrite)
+                        gameTimeElapsedProp.SetValue(gameTime, step60);
                 }
 
                 CapturePreUpdateSnapshot();
@@ -270,14 +432,14 @@ public static class MobileTouchController
         {
             if (appliedTargetFpsMode == 1 && sawHalfFrameRecently > 0 && drawPhase == 0 && hasInterpPair)
             {
-                int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
-                if (curMode == 3
-                    && activeMenuProp?.GetValue(null) == null
-                    && currentEventProp?.GetValue(null) == null
-                    && currentMinigameProp?.GetValue(null) == null)
+                int curMode = ReadGameModeFast();
+                object? activeMenu = getActiveMenuFast != null ? getActiveMenuFast() : activeMenuProp?.GetValue(null);
+                object? curEvent = getCurrentEventFast != null ? getCurrentEventFast() : currentEventProp?.GetValue(null);
+                object? curMinigame = getCurrentMinigameFast != null ? getCurrentMinigameFast() : currentMinigameProp?.GetValue(null);
+                if (curMode == 3 && activeMenu == null && curEvent == null && curMinigame == null)
                 {
-                    object? loc = currentLocationProp?.GetValue(null);
-                    object? player = playerProp?.GetValue(null);
+                    object? loc = getCurrentLocationFast != null ? getCurrentLocationFast() : currentLocationProp?.GetValue(null);
+                    object? player = getPlayerFast != null ? getPlayerFast() : playerProp?.GetValue(null);
                     if (loc != null && player != null
                         && ReferenceEquals(loc, prevLocationObj)
                         && ReferenceEquals(loc, curLocationObj))
@@ -334,33 +496,42 @@ public static class MobileTouchController
         }
     }
 
-    private static void ApplyTargetFpsMode(object gameRunner, int mode)
+    private static void ApplyEffectiveTargetFps(object gameRunner, int effectiveFps)
     {
         try
         {
-            Type grType = gameRunner.GetType();
-            gameTargetElapsedProp ??= grType.GetProperty("TargetElapsedTime", BindingFlags.Public | BindingFlags.Instance);
-            gameFixedTimeStepProp ??= grType.GetProperty("IsFixedTimeStep", BindingFlags.Public | BindingFlags.Instance);
-            if (gameTargetElapsedProp == null)
-                return;
+            bool enable120 = (effectiveFps >= 90);
+            int nextMode = enable120 ? 1 : (effectiveFps <= 32 ? 3 : (effectiveFps <= 45 ? 2 : 0));
+            bool stepChanged = (appliedTargetFpsMode < 0) || ((appliedTargetFpsMode == 1) != enable120);
 
-            bool enable120 = (mode == 1);
-            gameFixedTimeStepProp?.SetValue(gameRunner, true);
-            gameTargetElapsedProp.SetValue(gameRunner, TimeSpan.FromTicks(enable120 ? Ticks120Hz : Ticks60Hz));
+            if (stepChanged)
+            {
+                Type grType = gameRunner.GetType();
+                gameTargetElapsedProp ??= grType.GetProperty("TargetElapsedTime", BindingFlags.Public | BindingFlags.Instance);
+                gameFixedTimeStepProp ??= grType.GetProperty("IsFixedTimeStep", BindingFlags.Public | BindingFlags.Instance);
+                if (gameTargetElapsedProp == null)
+                    return;
 
-            object? options = GetGameOptions();
-            if (options != null && optionsVsyncField != null)
-                optionsVsyncField.SetValue(options, !enable120);
-            object? graphics = graphicsField?.GetValue(null);
-            if (graphics != null && gdmVsyncProp != null && gdmVsyncProp.CanWrite)
-                gdmVsyncProp.SetValue(graphics, !enable120);
+                gameFixedTimeStepProp?.SetValue(gameRunner, true);
+                gameTargetElapsedProp.SetValue(gameRunner, TimeSpan.FromTicks(enable120 ? Ticks120Hz : Ticks60Hz));
 
-            appliedTargetFpsMode = enable120 ? 1 : 0;
+                object? options = GetGameOptions();
+                if (options != null && optionsVsyncField != null)
+                    optionsVsyncField.SetValue(options, !enable120);
+                object? graphics = graphicsField?.GetValue(null);
+                if (graphics != null && gdmVsyncProp != null && gdmVsyncProp.CanWrite)
+                    gdmVsyncProp.SetValue(graphics, !enable120);
+            }
+
+            appliedTargetFpsMode = nextMode;
+            appliedEffectiveFps = effectiveFps;
             logicAccumTicks = 0;
             sawHalfFrameRecently = 0;
             hasPrevSnapshot = false;
             hasInterpPair = false;
-            Console.WriteLine($"[SVMono.FPS] Applied target FPS mode -> {(enable120 ? "120 FPS (60Hz logic + 120Hz interpolated render)" : "60 FPS standard")}");
+            Console.WriteLine(enable120
+                ? "[SVMono.FPS] Applied effective FPS -> 120 FPS (60Hz logic + 120Hz interpolated draw)"
+                : $"[SVMono.FPS] Applied effective FPS -> {effectiveFps} FPS (60Hz logic + {effectiveFps}Hz DisplayLink VSync)");
         }
         catch { }
     }
@@ -368,12 +539,12 @@ public static class MobileTouchController
     private static void CapturePreUpdateSnapshot()
     {
         hasPrevSnapshot = false;
-        if (gameModeProp?.GetValue(null) is not byte gm || gm != 3)
+        if (ReadGameModeFast() != 3)
             return;
-        if (activeMenuProp?.GetValue(null) != null)
+        if ((getActiveMenuFast != null ? getActiveMenuFast() : activeMenuProp?.GetValue(null)) != null)
             return;
-        object? loc = currentLocationProp?.GetValue(null);
-        object? player = playerProp?.GetValue(null);
+        object? loc = getCurrentLocationFast != null ? getCurrentLocationFast() : currentLocationProp?.GetValue(null);
+        object? player = getPlayerFast != null ? getPlayerFast() : playerProp?.GetValue(null);
         object? vp = viewportField?.GetValue(null);
         if (loc == null || player == null || vp == null || vpXProp == null || vpYProp == null || characterPosProp == null || vec2XField == null || vec2YField == null)
             return;
@@ -393,8 +564,8 @@ public static class MobileTouchController
         hasInterpPair = false;
         if (!hasPrevSnapshot)
             return;
-        object? loc = currentLocationProp?.GetValue(null);
-        object? player = playerProp?.GetValue(null);
+        object? loc = getCurrentLocationFast != null ? getCurrentLocationFast() : currentLocationProp?.GetValue(null);
+        object? player = getPlayerFast != null ? getPlayerFast() : playerProp?.GetValue(null);
         object? vp = viewportField?.GetValue(null);
         if (loc == null || player == null || vp == null || vpXProp == null || vpYProp == null || characterPosProp == null || vec2XField == null || vec2YField == null)
             return;
@@ -476,12 +647,12 @@ public static class MobileTouchController
             else
             {
                 MemoryPressureGuard.CheckOnTick();
-                if ((frameTickCounter & 7) == 0)
+                if ((frameTickCounter & 15) == 0)
                 {
                     UpdateTransitionBanner();
-                    bool canUnloadTemp = (activeMenuProp?.GetValue(null) == null)
-                        && (currentMinigameProp?.GetValue(null) == null)
-                        && (currentEventProp?.GetValue(null) == null);
+                    bool canUnloadTemp = ((getActiveMenuFast != null ? getActiveMenuFast() : activeMenuProp?.GetValue(null)) == null)
+                        && ((getCurrentMinigameFast != null ? getCurrentMinigameFast() : currentMinigameProp?.GetValue(null)) == null)
+                        && ((getCurrentEventFast != null ? getCurrentEventFast() : currentEventProp?.GetValue(null)) == null);
                     MemoryPressureGuard.PollUserPurgeRequest(canUnloadTemp);
                 }
             }
@@ -498,22 +669,30 @@ public static class MobileTouchController
             if (resigning)
                 return;
 
-            // Zero-reflection fast path: check cheap native drawable generation & view-scale atomics first,
-            // and only read Game1.graphics / Game1.options via reflection when actually needed.
+            // Zero-reflection, lock-free fast path: read single atomic ints first; only inspect
+            // Game1.graphics / Game1.options or acquire g_input_lock when versions actually change.
             int drawableGen = NativeGetDrawableGeneration();
             bool drawableChanged = (drawableGen != lastSyncedDrawableGen);
-            if (drawableChanged || startupTickCount == 1 || startupTickCount == 6 || (frameTickCounter & 15) == 0)
+            if (drawableChanged || startupTickCount == 1 || startupTickCount == 6 || (frameTickCounter & 63) == 0)
             {
                 EnsureBackBufferMatchesDrawable(drawableGen);
             }
 
-            // Poll cheap native view-scale config version EVERY frame so preset/slider changes apply on the very next frame!
-            if (NativeGetViewScaleConfig(out int preset, out float customZoom, out float customUi, out int ver) != 0)
+            int ver = NativeGetViewScaleVersion();
+            bool versionChanged = (ver != lastAppliedViewVersion) || !hasCachedViewScale;
+            if (versionChanged || drawableChanged || (frameTickCounter & 15) == 0)
             {
-                bool periodicCheck = drawableChanged || (frameTickCounter & 15) == 0;
-                if (ver != lastAppliedViewVersion || periodicCheck)
+                if (versionChanged && NativeGetViewScaleConfig(out int p, out float cz, out float cu, out int cfgVer) != 0)
                 {
-                    int curMode = gameModeProp?.GetValue(null) is byte gm ? gm : -1;
+                    cachedViewPreset = p;
+                    cachedCustomZoom = cz;
+                    cachedCustomUi = cu;
+                    ver = cfgVer;
+                    hasCachedViewScale = true;
+                }
+                if (hasCachedViewScale)
+                {
+                    int curMode = ReadGameModeFast();
                     bool enteredGameplay = (curMode == 3 && lastSeenGameMode != 3);
                     lastSeenGameMode = curMode;
                     object? options = GetGameOptions();
@@ -522,7 +701,7 @@ public static class MobileTouchController
                     {
                         lastAppliedViewVersion = ver;
                         lastAppliedOptionsObj = options;
-                        ApplyViewScalePreset(options, preset, customZoom, customUi, curMode);
+                        ApplyViewScalePreset(options, cachedViewPreset, cachedCustomZoom, cachedCustomUi, curMode);
                     }
                 }
             }
@@ -722,15 +901,92 @@ public static class MobileTouchController
             if (pathFindCtor != null)
                 pointType = pathFindCtor.GetParameters()[2].ParameterType;
         }
+
+        // Bind hot static & GameTime property getters/setters to typed delegates once to eliminate
+        // per-frame boxing and reflection overhead.
+        getGameModeFast = BindStaticGetter<byte>(gameModeProp);
+        getActiveMenuFast = BindStaticGetter<object?>(activeMenuProp);
+        getCurrentLocationFast = BindStaticGetter<object?>(currentLocationProp);
+        getPlayerFast = BindStaticGetter<object?>(playerProp);
+        getCurrentMinigameFast = BindStaticGetter<object?>(currentMinigameProp);
+        getCurrentEventFast = BindStaticGetter<object?>(currentEventProp);
+        getOptionsFast = BindStaticGetter<object?>(optionsProp);
+        getIsSavingFast = BindStaticGetter<bool>(isSavingProp);
+        getFadeAlphaFast = BindStaticGetter<float>(fadeAlphaProp);
+        getGameTimeElapsedFast = BindInstanceGetter<TimeSpan>(gameTimeElapsedProp);
+        setGameTimeElapsedFast = BindInstanceSetter<TimeSpan>(gameTimeElapsedProp);
+    }
+
+    private static Func<T>? BindStaticGetter<T>(PropertyInfo? prop)
+    {
+        try
+        {
+            MethodInfo? mi = prop?.GetGetMethod(true);
+            if (mi == null || !mi.IsStatic)
+                return null;
+            return Delegate.CreateDelegate(typeof(Func<T>), mi, false) as Func<T>;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Func<object, TProp>? BindInstanceGetter<TProp>(PropertyInfo? prop)
+    {
+        try
+        {
+            MethodInfo? mi = prop?.GetGetMethod(true);
+            if (mi == null || mi.IsStatic || mi.DeclaringType == null)
+                return null;
+            MethodInfo? helper = typeof(MobileTouchController)
+                .GetMethod(nameof(CreateInstanceGetterImpl), BindingFlags.NonPublic | BindingFlags.Static)
+                ?.MakeGenericMethod(mi.DeclaringType, typeof(TProp));
+            return helper?.Invoke(null, new object[] { mi }) as Func<object, TProp>;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Action<object, TProp>? BindInstanceSetter<TProp>(PropertyInfo? prop)
+    {
+        try
+        {
+            MethodInfo? mi = prop?.GetSetMethod(true);
+            if (mi == null || mi.IsStatic || mi.DeclaringType == null)
+                return null;
+            MethodInfo? helper = typeof(MobileTouchController)
+                .GetMethod(nameof(CreateInstanceSetterImpl), BindingFlags.NonPublic | BindingFlags.Static)
+                ?.MakeGenericMethod(mi.DeclaringType, typeof(TProp));
+            return helper?.Invoke(null, new object[] { mi }) as Action<object, TProp>;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Func<object, TProp> CreateInstanceGetterImpl<TTarget, TProp>(MethodInfo mi) where TTarget : class
+    {
+        var fn = (Func<TTarget, TProp>)Delegate.CreateDelegate(typeof(Func<TTarget, TProp>), mi);
+        return obj => fn((TTarget)obj);
+    }
+
+    private static Action<object, TProp> CreateInstanceSetterImpl<TTarget, TProp>(MethodInfo mi) where TTarget : class
+    {
+        var fn = (Action<TTarget, TProp>)Delegate.CreateDelegate(typeof(Action<TTarget, TProp>), mi);
+        return (obj, val) => fn((TTarget)obj, val);
     }
 
     private static void UpdateTransitionBanner()
     {
         try
         {
-            bool isSaving = isSavingProp?.GetValue(null) is bool s && s;
-            int mode = gameModeProp?.GetValue(null) is byte m ? m : 3;
-            float fadeAlpha = fadeAlphaProp?.GetValue(null) is float fa ? fa : 0f;
+            bool isSaving = getIsSavingFast != null ? getIsSavingFast() : (isSavingProp?.GetValue(null) is bool s && s);
+            int mode = getGameModeFast != null ? getGameModeFast() : (gameModeProp?.GetValue(null) is byte m ? m : 3);
+            float fadeAlpha = getFadeAlphaFast != null ? getFadeAlphaFast() : (fadeAlphaProp?.GetValue(null) is float fa ? fa : 0f);
 
             if (isSaving)
             {
@@ -937,7 +1193,7 @@ public static class MobileTouchController
     }
 
     private static object? GetGameOptions()
-        => optionsProp?.GetValue(null) ?? optionsField?.GetValue(null);
+        => getOptionsFast?.Invoke() ?? optionsProp?.GetValue(null) ?? optionsField?.GetValue(null);
 
     private static object? GetKeyboardDispatcher()
         => keyboardDispatcherProp?.GetValue(null) ?? keyboardDispatcherField?.GetValue(null);

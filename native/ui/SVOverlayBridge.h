@@ -41,6 +41,8 @@ void sv_bridge_get_vram_snapshot(int *out_etc2_mb, int *out_raw_mb);
 int sv_bridge_is_jit_enabled(void);
 const char *sv_bridge_get_jit_status_text(void);
 void sv_bridge_get_fps_snapshot(int *out_fps, int *out_frame_ms);
+int sv_bridge_get_thermal_state(void);
+int sv_bridge_get_effective_target_fps(void);
 void sv_bridge_request_memory_purge(void);
 int sv_bridge_consume_memory_purge_request(void);
 void sv_bridge_log_line(const char *msg);
