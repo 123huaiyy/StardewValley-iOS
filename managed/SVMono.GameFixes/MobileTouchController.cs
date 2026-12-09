@@ -61,6 +61,9 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "sv_sdl_consume_frame_paced")]
     private static extern int NativeConsumeFramePaced();
 
+    [DllImport("__Internal", EntryPoint = "sv_sdl_consume_modal_resumed")]
+    private static extern int NativeConsumeModalResumed();
+
     [DllImport("__Internal", EntryPoint = "sv_touch_get_active_finger_count")]
     private static extern int NativeGetActiveFingerCount();
 
@@ -228,6 +231,9 @@ public static class MobileTouchController
             return;
         }
 
+        if (TryConsumeModalResumeReset(ref accumulatedElapsedTime, targetElapsedTime, gameTimer, ref previousTicks))
+            return;
+
         bool hwPaced = NativeConsumeFramePaced() != 0;
         WaitForNextTickCore(
             ref accumulatedElapsedTime,
@@ -238,6 +244,22 @@ public static class MobileTouchController
             hwPaced,
             NativeSleepDelegate,
             ref vsyncDebtTicks);
+
+        TryConsumeModalResumeReset(ref accumulatedElapsedTime, targetElapsedTime, gameTimer, ref previousTicks);
+    }
+
+    private static bool TryConsumeModalResumeReset(
+        ref TimeSpan accumulatedElapsedTime,
+        TimeSpan targetElapsedTime,
+        System.Diagnostics.Stopwatch gameTimer,
+        ref long previousTicks)
+    {
+        if (NativeConsumeModalResumed() == 0)
+            return false;
+        previousTicks = gameTimer.Elapsed.Ticks;
+        accumulatedElapsedTime = targetElapsedTime;
+        vsyncDebtTicks = 0;
+        return true;
     }
 
     public static void WaitForNextTickCore(

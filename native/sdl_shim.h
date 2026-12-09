@@ -74,6 +74,8 @@ void sv_sdl_get_resolution_preview(int mode, int *out_w, int *out_h, float *out_
 void sv_sdl_notify_app_resign_active(int resigning);
 void sv_sdl_notify_window_bounds_changed(void);
 void sv_sdl_reset_touches(void);
+void sv_sdl_set_modal_active(int active);
+int sv_sdl_consume_modal_resumed(void);
 int sv_sdl_is_resigning_active(void);
 void sv_sdl_wait_until_active(void);
 void sv_sdl_get_fps_snapshot(int *out_fps, int *out_frame_ms);

@@ -435,16 +435,36 @@ static int sv_refresh_thermal_state(void) {
 }
 
 static CFRunLoopRef g_pacer_runloop = NULL;
+static CFRunLoopSourceRef g_main_vsync_source = NULL;
 static pthread_mutex_t g_pace_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_pace_cond  = PTHREAD_COND_INITIALIZER;
 static uint64_t        g_vsync_seq = 0;
+static _Atomic uint64_t g_vsync_seq_atomic = 0;
 static uint64_t        g_served_vsync_seq = 0;
 static uint64_t        g_last_pace_wake_ns = 0;
 static _Atomic int     g_pacer_started = 0;
 static _Atomic int     g_pacer_ready = 0;
 static _Atomic int     g_last_frame_paced = 0;
+static _Atomic int     g_main_waiting_vsync = 0;
+static _Atomic int     g_modal_active = 0;
+static _Atomic int     g_modal_resumed = 0;
 static _Atomic int     g_swap_interval = 1;
 static int             g_pacer_applied_fps = 0;
+
+static void sv_noop_vsync_source_perform(void *info) { (void)info; }
+
+static void sv_ensure_main_vsync_source(void) {
+    if (g_main_vsync_source != NULL)
+        return;
+    CFRunLoopSourceContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.perform = sv_noop_vsync_source_perform;
+    CFRunLoopSourceRef src = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx);
+    if (src) {
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+        g_main_vsync_source = src;
+    }
+}
 
 static void sv_wake_display_pacer_runloop(void) {
     CFRunLoopRef rl = g_pacer_runloop;
@@ -457,6 +477,10 @@ static void sv_wake_display_pacer_waiters(void) {
     pthread_mutex_lock(&g_pace_mutex);
     pthread_cond_broadcast(&g_pace_cond);
     pthread_mutex_unlock(&g_pace_mutex);
+    if (g_main_vsync_source) {
+        CFRunLoopSourceSignal(g_main_vsync_source);
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    }
     sv_wake_display_pacer_runloop();
 }
 
@@ -763,6 +787,24 @@ void sv_sdl_reset_touches(void) {
     }
 }
 
+void sv_sdl_set_modal_active(int active) {
+    int prev = atomic_exchange_explicit(&g_modal_active, active ? 1 : 0, memory_order_acq_rel);
+    if (active) {
+        sv_sdl_reset_touches();
+        sv_wake_display_pacer_runloop();
+    } else if (prev) {
+        g_last_pace_wake_ns = 0;
+        atomic_store_explicit(&g_modal_resumed, 1, memory_order_release);
+        atomic_store_explicit(&g_bounds_dirty, 1, memory_order_release);
+        sv_sdl_reset_touches();
+        sv_wake_display_pacer_waiters();
+    }
+}
+
+int sv_sdl_consume_modal_resumed(void) {
+    return atomic_exchange_explicit(&g_modal_resumed, 0, memory_order_acq_rel);
+}
+
 void sv_sdl_notify_app_resign_active(int resigning) {
     if (resigning) {
         g_resigning_active = 1;
@@ -923,6 +965,8 @@ static void sv_push_synthetic_window_resize(SDL_Window *window, int w, int h) {
 static void sv_sync_window_and_drawable(SDL_Window *window, int emit_resize_if_changed) {
     SDL_Window *win = window ? window : g_main_window;
     if (!win) return;
+    if (atomic_load_explicit(&g_modal_active, memory_order_acquire))
+        return;
     atomic_store_explicit(&g_bounds_dirty, 0, memory_order_release);
 
     @autoreleasepool {
@@ -958,7 +1002,7 @@ static void sv_sync_window_and_drawable(SDL_Window *window, int emit_resize_if_c
         }
 
         int dw = 0, dh = 0;
-        if (glView && uiWin) {
+        if (glView && glView.window != nil && uiWin) {
             CGRect targetFrame = glView.superview ? glView.superview.bounds : uiWin.bounds;
             BOOL frameChanged = NO;
             if (targetFrame.size.width > 0.0 && targetFrame.size.height > 0.0 &&
@@ -1527,7 +1571,7 @@ static void sv_apply_link_fps(CADisplayLink *link, int fps) {
 
         while (1) {
             @autoreleasepool {
-                BOOL paused = (g_resigning_active != 0);
+                BOOL paused = (g_resigning_active != 0 || atomic_load_explicit(&g_modal_active, memory_order_acquire) != 0);
                 if (link.paused != paused) {
                     link.paused = paused;
                 }
@@ -1550,18 +1594,26 @@ static void sv_apply_link_fps(CADisplayLink *link, int fps) {
         g_pacer_applied_fps = wantedFps;
         sv_apply_link_fps(link, wantedFps);
     }
-    if (g_resigning_active) {
+    if (g_resigning_active || atomic_load_explicit(&g_modal_active, memory_order_acquire)) {
         link.paused = YES;
     }
     pthread_mutex_lock(&g_pace_mutex);
     g_vsync_seq++;
+    atomic_store_explicit(&g_vsync_seq_atomic, g_vsync_seq, memory_order_release);
     pthread_cond_broadcast(&g_pace_cond);
     pthread_mutex_unlock(&g_pace_mutex);
+    if (g_main_vsync_source && atomic_load_explicit(&g_main_waiting_vsync, memory_order_acquire)) {
+        CFRunLoopSourceSignal(g_main_vsync_source);
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    }
 }
 
 @end
 
 static void sv_ensure_display_pacer(void) {
+    if (pthread_main_np()) {
+        sv_ensure_main_vsync_source();
+    }
     if (atomic_exchange_explicit(&g_pacer_started, 1, memory_order_acq_rel) == 0) {
         sv_refresh_thermal_state();
         SVDisplayPacerTarget *target = [[SVDisplayPacerTarget alloc] init];
@@ -1572,11 +1624,59 @@ static void sv_ensure_display_pacer(void) {
     }
 }
 
+static void sv_sdl_wait_while_modal_open(void) {
+    if (!atomic_load_explicit(&g_modal_active, memory_order_acquire))
+        return;
+    if (pthread_main_np()) {
+        if (SDL_GL_GetCurrentContext() != NULL) {
+            glFinish();
+        }
+        while (atomic_load_explicit(&g_modal_active, memory_order_acquire) && !g_resigning_active) {
+            @autoreleasepool {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+            }
+        }
+        if (!g_resigning_active) {
+            sv_reset_touch_state();
+            atomic_store_explicit(&g_modal_resumed, 1, memory_order_release);
+            g_last_pace_wake_ns = 0;
+            atomic_store_explicit(&g_bounds_dirty, 1, memory_order_release);
+        }
+    } else {
+        while (atomic_load_explicit(&g_modal_active, memory_order_acquire) && !g_resigning_active) {
+            usleep(20000);
+        }
+    }
+}
+
 void sv_sdl_sleep_us(int microseconds) {
     if (microseconds <= 0)
         return;
     if (microseconds > 250000)
         microseconds = 250000;
+    if (pthread_main_np()) {
+        if (atomic_load_explicit(&g_modal_active, memory_order_acquire)) {
+            sv_sdl_wait_while_modal_open();
+            return;
+        }
+        // Pump the Main UIKit RunLoop while sleeping so SwiftUI/UIKit gestures, scrolling, and modals stay 120Hz smooth!
+        uint64_t end_ns = sv_monotonic_ns() + (uint64_t)microseconds * 1000ULL;
+        while (!g_resigning_active) {
+            if (atomic_load_explicit(&g_modal_active, memory_order_acquire)) {
+                sv_sdl_wait_while_modal_open();
+                return;
+            }
+            uint64_t now_ns = sv_monotonic_ns();
+            if (now_ns >= end_ns)
+                break;
+            double rem_sec = (double)(end_ns - now_ns) / 1000000000.0;
+            if (rem_sec > 0.05) rem_sec = 0.05;
+            @autoreleasepool {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, rem_sec, true);
+            }
+        }
+        return;
+    }
     struct timespec req;
     req.tv_sec = microseconds / 1000000;
     req.tv_nsec = (long)(microseconds % 1000000) * 1000L;
@@ -1589,7 +1689,7 @@ int sv_sdl_consume_frame_paced(void) {
 
 static void sv_sdl_pace_frame(void) {
     sv_ensure_display_pacer();
-    if (g_resigning_active)
+    if (g_resigning_active || atomic_load_explicit(&g_modal_active, memory_order_acquire))
         return;
 
     int target_fps = sv_sdl_get_effective_target_fps();
@@ -1604,11 +1704,33 @@ static void sv_sdl_pace_frame(void) {
     }
 
     int pacer_ok = atomic_load_explicit(&g_pacer_ready, memory_order_acquire);
-    if (pacer_ok) {
+    if (pthread_main_np()) {
+        // Sleep inside Main CFRunLoop so UIKit touch delivery, virtual controls, and SwiftUI animations never freeze.
+        atomic_store_explicit(&g_main_waiting_vsync, 1, memory_order_release);
+        uint64_t deadline_mono = g_last_pace_wake_ns + period_ns + 25000000ULL;
+        while (!g_resigning_active && !atomic_load_explicit(&g_modal_active, memory_order_acquire)) {
+            now_ns = sv_monotonic_ns();
+            uint64_t elapsed = (now_ns >= g_last_pace_wake_ns) ? (now_ns - g_last_pace_wake_ns) : period_ns;
+            uint64_t cur_seq = atomic_load_explicit(&g_vsync_seq_atomic, memory_order_acquire);
+            if (elapsed >= period_ns + 2000000ULL)
+                break;
+            if (elapsed >= min_wait_ns && (cur_seq != g_served_vsync_seq || !pacer_ok))
+                break;
+            if (now_ns >= deadline_mono)
+                break;
+
+            uint64_t target_ns = pacer_ok ? (period_ns + 4000000ULL) : min_wait_ns;
+            uint64_t rem_ns = (elapsed < target_ns) ? (target_ns - elapsed) : 1000000ULL;
+            if (rem_ns > 20000000ULL) rem_ns = 20000000ULL;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, (double)rem_ns / 1000000000.0, true);
+        }
+        atomic_store_explicit(&g_main_waiting_vsync, 0, memory_order_release);
+        g_served_vsync_seq = atomic_load_explicit(&g_vsync_seq_atomic, memory_order_acquire);
+    } else if (pacer_ok) {
         pthread_mutex_lock(&g_pace_mutex);
         int waited = 0;
         uint64_t deadline_mono = g_last_pace_wake_ns + period_ns + 40000000ULL;
-        while (!g_resigning_active) {
+        while (!g_resigning_active && !atomic_load_explicit(&g_modal_active, memory_order_acquire)) {
             now_ns = sv_monotonic_ns();
             uint64_t elapsed = (now_ns >= g_last_pace_wake_ns) ? (now_ns - g_last_pace_wake_ns) : period_ns;
             if (elapsed >= period_ns + 2000000ULL)
@@ -1656,6 +1778,10 @@ static int sv_SDL_GL_GetSwapInterval(void) {
 static void sv_SDL_GL_SwapWindow(SDL_Window *window) {
     if (g_resigning_active) {
         sv_sdl_wait_until_active();
+        return;
+    }
+    if (atomic_load_explicit(&g_modal_active, memory_order_acquire)) {
+        sv_sdl_wait_while_modal_open();
         return;
     }
     // Discard depth & stencil on EAGL default framebuffer before present so Apple's TBDR GPU
@@ -1861,6 +1987,12 @@ static void sv_SDL_StopTextInput(void) {
 static int sv_SDL_PollEvent(SDL_Event *event) {
     if (!event)
         return SDL_PollEvent(NULL);
+
+    // Pause game loop while fullscreen SwiftUI Workshop / Editor sheet covers the screen so
+    // SwiftUI/UIKit gets 100% of the Main Thread RunLoop (zero lag & zero heat while browsing mods).
+    if (atomic_load_explicit(&g_modal_active, memory_order_acquire)) {
+        sv_sdl_wait_while_modal_open();
+    }
 
     // 0. If UIKit notified a rotation / scene bounds change, sync drawable BEFORE handling touches!
     if (atomic_load_explicit(&g_bounds_dirty, memory_order_acquire)) {

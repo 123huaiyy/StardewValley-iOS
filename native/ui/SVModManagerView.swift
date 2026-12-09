@@ -61,6 +61,7 @@ final class SVModStore: ObservableObject {
     @Published var config = SVModControlConfig()
     @Published var report: SVModCompatReport?
     @Published var statusBanner: String?
+    @Published var etc2CacheMB: Double = 0.0
 
     // LCModHub bidirectional bridge state
     @Published var lcModHubConnected = false
@@ -85,7 +86,7 @@ final class SVModStore: ObservableObject {
         downloaderConnections = SVLCModHubBridge.shared.readSharedDownloaderConnections(gameDocsURL: docsURL)
         loadControlConfig()
         loadCompatReport()
-        scanInstalledMods()
+        scanInstalledModsAsync()
     }
 
     func updateDownloaderConnections(_ count: Int) {
@@ -120,48 +121,9 @@ final class SVModStore: ObservableObject {
         }
     }
 
-    private func scanInstalledMods() {
-        let fm = FileManager.default
-        let bridge = SVLCModHubBridge.shared
-        let lcSnap = bridge.loadLCModHubRecords(gameDocsURL: docsURL)
-        let inGameMeta = bridge.loadInGameMeta(gameDocsURL: docsURL)
-
-        lcModHubConnected = lcSnap.connected
-        lcModHubVersion = lcSnap.version
-        pendingLCModHubDownloads = bridge.pendingLCModHubDownloads(gameDocsURL: docsURL)
-
-        // Index LCModHub records by top-level folder name & SMAPI UniqueID
-        var lcByFolder: [String: SVLCModHubRecordSummary] = [:]
-        var lcByUniqueId: [String: SVLCModHubRecordSummary] = [:]
-        var lcNxIds = Set<Int>()
-        for rec in lcSnap.records {
-            for fn in rec.deployedFolders {
-                lcByFolder[fn.lowercased()] = rec
-            }
-            for uid in rec.smapiUniqueIds {
-                lcByUniqueId[uid.lowercased()] = rec
-            }
-            if rec.nexusModId > 0 && rec.enabled && !rec.isExternal {
-                lcNxIds.insert(rec.nexusModId)
-            }
-        }
-
-        var found: [SVInstalledMod] = []
-        var allNxIds = Set<Int>()
-        var lcMatchedCount = 0
-
-        guard let enumerator = fm.enumerator(
-            at: modsURL,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            mods = []
-            installedNexusModIds = lcNxIds
-            lcModHubInstalledNexusIds = lcNxIds
-            lcModHubSyncedCount = 0
-            return
-        }
-
+    private func scanInstalledModsAsync() {
+        let targetDocsURL = docsURL
+        let targetModsURL = modsURL
         let disabledSet = Set(config.disabledModIds.map { $0.lowercased() })
         var reportByLower: [String: SVModCompatEntry] = [:]
         if let rep = report {
@@ -170,99 +132,148 @@ final class SVModStore: ObservableObject {
         var quarantinedByLower: [String: SVQuarantinedInfo] = [:]
         for (k, v) in config.quarantined { quarantinedByLower[k.lowercased()] = v }
 
-        let modsPrefix = modsURL.standardizedFileURL.path.hasSuffix("/")
-            ? modsURL.standardizedFileURL.path
-            : modsURL.standardizedFileURL.path + "/"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            let bridge = SVLCModHubBridge.shared
+            let lcSnap = bridge.loadLCModHubRecords(gameDocsURL: targetDocsURL)
+            let inGameMeta = bridge.loadInGameMeta(gameDocsURL: targetDocsURL)
+            let pendingDownloads = bridge.pendingLCModHubDownloads(gameDocsURL: targetDocsURL)
 
-        while let fileURL = enumerator.nextObject() as? URL {
-            let name = fileURL.lastPathComponent
-            if name == ".svcompat_cache" || name == ".svetc2_cache" || name == "__MACOSX" {
-                enumerator.skipDescendants()
-                continue
-            }
-            guard name.lowercased() == "manifest.json" else { continue }
-            guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
-            let cleaned = stripJsonCommentsAndTrailingCommas(raw)
-            guard let data = cleaned.data(using: .utf8),
-                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-
-            let folder = fileURL.deletingLastPathComponent()
-            let folderStd = folder.standardizedFileURL.path
-            let relPath = folderStd.hasPrefix(modsPrefix) ? String(folderStd.dropFirst(modsPrefix.count)) : folder.lastPathComponent
-            let topFolder = relPath.split(separator: "/").first.map(String.init) ?? folder.lastPathComponent
-
-            let uniqueId = (dict["UniqueID"] as? String) ?? folder.lastPathComponent
-            let modName = (dict["Name"] as? String) ?? uniqueId
-            let author = (dict["Author"] as? String) ?? "未知作者"
-            let version = (dict["Version"] as? String) ?? "?"
-            let desc = (dict["Description"] as? String) ?? ""
-            let cpFor = (dict["ContentPackFor"] as? [String: Any])?["UniqueID"] as? String
-            let lowId = uniqueId.lowercased()
-            let lowTop = topFolder.lowercased()
-
-            let lcMatch = lcByUniqueId[lowId] ?? lcByFolder[lowTop] ?? lcByFolder[folder.lastPathComponent.lowercased()]
-            let inGameMatch = inGameMeta[lowTop] ?? inGameMeta[folder.lastPathComponent.lowercased()]
-
-            var nxId: Int? = SVLCModHubBridge.parseNexusModId(fromUpdateKeys: dict["UpdateKeys"])
-            if nxId == nil, let lcm = lcMatch, lcm.nexusModId > 0 { nxId = lcm.nexusModId }
-            if nxId == nil, let igm = inGameMatch, igm.nexusModId > 0 { nxId = igm.nexusModId }
-            if let validNx = nxId, validNx > 0 {
-                allNxIds.insert(validNx)
+            // Index LCModHub records by top-level folder name & SMAPI UniqueID
+            var lcByFolder: [String: SVLCModHubRecordSummary] = [:]
+            var lcByUniqueId: [String: SVLCModHubRecordSummary] = [:]
+            var lcNxIds = Set<Int>()
+            for rec in lcSnap.records {
+                for fn in rec.deployedFolders {
+                    lcByFolder[fn.lowercased()] = rec
+                }
+                for uid in rec.smapiUniqueIds {
+                    lcByUniqueId[uid.lowercased()] = rec
+                }
+                if rec.nexusModId > 0 && rec.enabled && !rec.isExternal {
+                    lcNxIds.insert(rec.nexusModId)
+                }
             }
 
-            var srcLabel: String? = nil
-            if let lcm = lcMatch, !lcm.isExternal {
-                srcLabel = "LCModHub"
-                lcMatchedCount += 1
-                if let validNx = nxId, validNx > 0 { lcNxIds.insert(validNx) }
-            } else if inGameMatch != nil {
-                srcLabel = "N网工坊"
+            var found: [SVInstalledMod] = []
+            var allNxIds = Set<Int>()
+            var lcMatchedCount = 0
+
+            if let enumerator = fm.enumerator(
+                at: targetModsURL,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                let modsPrefix = targetModsURL.standardizedFileURL.path.hasSuffix("/")
+                    ? targetModsURL.standardizedFileURL.path
+                    : targetModsURL.standardizedFileURL.path + "/"
+
+                while let fileURL = enumerator.nextObject() as? URL {
+                    let name = fileURL.lastPathComponent
+                    if name == ".svcompat_cache" || name == ".svetc2_cache" || name == "__MACOSX" {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    guard name.lowercased() == "manifest.json" else { continue }
+                    guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+                    let cleaned = Self.stripJsonCommentsAndTrailingCommas(raw)
+                    guard let data = cleaned.data(using: .utf8),
+                          let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+
+                    let folder = fileURL.deletingLastPathComponent()
+                    let folderStd = folder.standardizedFileURL.path
+                    let relPath = folderStd.hasPrefix(modsPrefix) ? String(folderStd.dropFirst(modsPrefix.count)) : folder.lastPathComponent
+                    let topFolder = relPath.split(separator: "/").first.map(String.init) ?? folder.lastPathComponent
+
+                    let uniqueId = (dict["UniqueID"] as? String) ?? folder.lastPathComponent
+                    let modName = (dict["Name"] as? String) ?? uniqueId
+                    let author = (dict["Author"] as? String) ?? "未知作者"
+                    let version = (dict["Version"] as? String) ?? "?"
+                    let desc = (dict["Description"] as? String) ?? ""
+                    let cpFor = (dict["ContentPackFor"] as? [String: Any])?["UniqueID"] as? String
+                    let lowId = uniqueId.lowercased()
+                    let lowTop = topFolder.lowercased()
+
+                    let lcMatch = lcByUniqueId[lowId] ?? lcByFolder[lowTop] ?? lcByFolder[folder.lastPathComponent.lowercased()]
+                    let inGameMatch = inGameMeta[lowTop] ?? inGameMeta[folder.lastPathComponent.lowercased()]
+
+                    var nxId: Int? = SVLCModHubBridge.parseNexusModId(fromUpdateKeys: dict["UpdateKeys"])
+                    if nxId == nil, let lcm = lcMatch, lcm.nexusModId > 0 { nxId = lcm.nexusModId }
+                    if nxId == nil, let igm = inGameMatch, igm.nexusModId > 0 { nxId = igm.nexusModId }
+                    if let validNx = nxId, validNx > 0 {
+                        allNxIds.insert(validNx)
+                    }
+
+                    var srcLabel: String? = nil
+                    if let lcm = lcMatch, !lcm.isExternal {
+                        srcLabel = "LCModHub"
+                        lcMatchedCount += 1
+                        if let validNx = nxId, validNx > 0 { lcNxIds.insert(validNx) }
+                    } else if inGameMatch != nil {
+                        srcLabel = "N网工坊"
+                    }
+
+                    found.append(SVInstalledMod(
+                        id: uniqueId,
+                        name: modName,
+                        author: author,
+                        version: version,
+                        description: desc,
+                        folderURL: folder,
+                        topFolderName: topFolder,
+                        isContentPack: cpFor != nil,
+                        contentPackFor: cpFor,
+                        enabled: !disabledSet.contains(lowId),
+                        quarantined: quarantinedByLower[lowId],
+                        report: reportByLower[lowId],
+                        nexusModId: nxId,
+                        sourceLabel: srcLabel
+                    ))
+                }
+            } else {
+                allNxIds = lcNxIds
             }
 
-            found.append(SVInstalledMod(
-                id: uniqueId,
-                name: modName,
-                author: author,
-                version: version,
-                description: desc,
-                folderURL: folder,
-                topFolderName: topFolder,
-                isContentPack: cpFor != nil,
-                contentPackFor: cpFor,
-                enabled: !disabledSet.contains(lowId),
-                quarantined: quarantinedByLower[lowId],
-                report: reportByLower[lowId],
-                nexusModId: nxId,
-                sourceLabel: srcLabel
-            ))
+            // Also include any Nexus IDs from .sv_installed_meta.json whose top folder still exists on disk
+            for (_, meta) in inGameMeta where meta.nexusModId > 0 {
+                let p = targetModsURL.appendingPathComponent(meta.folderName).path
+                if fm.fileExists(atPath: p) {
+                    allNxIds.insert(meta.nexusModId)
+                }
+            }
+            // Union with active LCModHub deployed records whose folder exists in Documents/mods
+            for rec in lcSnap.records where rec.nexusModId > 0 && rec.enabled {
+                let existsOnDisk = rec.deployedFolders.contains { fm.fileExists(atPath: targetModsURL.appendingPathComponent($0).path) }
+                if existsOnDisk {
+                    allNxIds.insert(rec.nexusModId)
+                    if !rec.isExternal { lcNxIds.insert(rec.nexusModId) }
+                }
+            }
+
+            found.sort { lhs, rhs in
+                if (lhs.quarantined != nil) != (rhs.quarantined != nil) {
+                    return lhs.quarantined != nil
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+
+            let cacheMB = Self.computeEtc2CacheSizeMB(docsURL: targetDocsURL)
+            let finalFound = found
+            let finalAllNx = allNxIds
+            let finalLcNx = lcNxIds
+            let finalMatched = lcMatchedCount
+
+            DispatchQueue.main.async {
+                self.lcModHubConnected = lcSnap.connected
+                self.lcModHubVersion = lcSnap.version
+                self.pendingLCModHubDownloads = pendingDownloads
+                self.mods = finalFound
+                self.installedNexusModIds = finalAllNx
+                self.lcModHubInstalledNexusIds = finalLcNx
+                self.lcModHubSyncedCount = finalMatched
+                self.etc2CacheMB = cacheMB
+            }
         }
-
-        // Also include any Nexus IDs from .sv_installed_meta.json whose top folder still exists on disk
-        for (_, meta) in inGameMeta where meta.nexusModId > 0 {
-            let p = modsURL.appendingPathComponent(meta.folderName).path
-            if fm.fileExists(atPath: p) {
-                allNxIds.insert(meta.nexusModId)
-            }
-        }
-        // Union with active LCModHub deployed records whose folder exists in Documents/mods
-        for rec in lcSnap.records where rec.nexusModId > 0 && rec.enabled {
-            let existsOnDisk = rec.deployedFolders.contains { fm.fileExists(atPath: modsURL.appendingPathComponent($0).path) }
-            if existsOnDisk {
-                allNxIds.insert(rec.nexusModId)
-                if !rec.isExternal { lcNxIds.insert(rec.nexusModId) }
-            }
-        }
-
-        found.sort { lhs, rhs in
-            if (lhs.quarantined != nil) != (rhs.quarantined != nil) {
-                return lhs.quarantined != nil
-            }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-        }
-        mods = found
-        installedNexusModIds = allNxIds
-        lcModHubInstalledNexusIds = lcNxIds
-        lcModHubSyncedCount = lcMatchedCount
     }
 
     func toggleMod(_ mod: SVInstalledMod) {
@@ -298,7 +309,7 @@ final class SVModStore: ObservableObject {
         statusBanner = "已清理自动修复缓存，下次启动将重新分析全部模组"
     }
 
-    func etc2CacheSizeMB() -> Double {
+    private static func computeEtc2CacheSizeMB(docsURL: URL) -> Double {
         let cacheURL = docsURL.appendingPathComponent("svetc2_cache")
         guard let en = FileManager.default.enumerator(at: cacheURL, includingPropertiesForKeys: [.fileSizeKey]) else {
             return 0
@@ -314,6 +325,7 @@ final class SVModStore: ObservableObject {
 
     func clearEtc2Cache() {
         sv_gl_clear_etc2_cache()
+        etc2CacheMB = 0.0
         statusBanner = "已清理纹理加速缓存，下次加载大图时将重新生成"
     }
 
@@ -390,7 +402,7 @@ final class SVModStore: ObservableObject {
     }
 
     // JSONC (UTF-8 BOM + // / /* */ comments + trailing commas) stripper for Stardew SMAPI manifest.json files.
-    private func stripJsonCommentsAndTrailingCommas(_ text: String) -> String {
+    private static func stripJsonCommentsAndTrailingCommas(_ text: String) -> String {
         let strippedBom = text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
         var noComments = ""
         var inString = false
@@ -464,13 +476,11 @@ final class SVModStore: ObservableObject {
 struct SVModManagerView: View {
     @ObservedObject var state: SVOverlayState
     @ObservedObject private var layoutStore = SVTouchLayoutStore.shared
-    @ObservedObject private var telemetry = SVTelemetryState.shared
     @StateObject private var store = SVModStore()
     @State private var selectedTab = 0
     @State private var searchQuery = ""
     @State private var showZipImporter = false
     @State private var expandedModId: String?
-    @Environment(\.dismiss) private var dismiss
 
     private var importContentTypes: [UTType] {
         var types: [UTType] = [.zip, .archive, .data]
@@ -530,7 +540,7 @@ struct SVModManagerView: View {
                         }
                         .tint(.orange)
 
-                        Button("返回游戏") { dismiss() }
+                        Button("返回游戏") { SVOverlayHost.shared.closeModManager() }
                             .fontWeight(.semibold)
                     }
                 }
@@ -867,31 +877,7 @@ struct SVModManagerView: View {
             }
 
             Section("实时性能、内存释放与渲染优化") {
-                HStack {
-                    Text("运行引擎")
-                    Spacer()
-                    Text(telemetry.jitStatusText)
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(telemetry.isJitEnabled ? .green : .orange)
-                        .multilineTextAlignment(.trailing)
-                }
-                if telemetry.liveFps > 0 {
-                    HStack {
-                        Text("实时帧率")
-                        Spacer()
-                        Text("\(telemetry.liveFps) FPS（约 \(telemetry.liveFrameMs) ms/帧 · 目标 \(telemetry.effectiveTargetFps) · 屏幕 \(telemetry.maxDisplayFps)Hz）")
-                            .font(.caption)
-                            .foregroundColor(telemetry.liveFps >= 38 ? .green : (telemetry.liveFps >= 25 ? .orange : .red))
-                            .monospacedDigit()
-                    }
-                }
-                HStack {
-                    Text("设备温控")
-                    Spacer()
-                    Text(Self.thermalLabel(for: telemetry.thermalState))
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(Self.thermalColor(for: telemetry.thermalState))
-                }
+                SVDiagnosticsTelemetryRows()
                 VStack(alignment: .leading, spacing: 6) {
                     Text("帧率上限与省电模式（实时生效）").font(.caption).foregroundColor(.secondary)
                     Picker("帧率上限与省电模式（实时生效）", selection: $state.targetFpsMode) {
@@ -937,16 +923,7 @@ struct SVModManagerView: View {
                     Text("锐利全高清 ~1080p (\(Self.resolutionPreviewText(mode: 4)))").tag(4)
                     Text("原生满血像素 (\(Self.resolutionPreviewText(mode: 2)))").tag(2)
                 }
-                if !telemetry.liveResolutionText.isEmpty {
-                    HStack {
-                        Text("当前实际渲染分辨率")
-                        Spacer()
-                        Text(telemetry.liveResolutionText)
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                    }
-                }
+                SVDiagnosticsResolutionRow()
                 Text("切换后立即生效并永久保存；调低至 720p / 600p 可大幅减轻 GPU 渲染负载与机身发热。")
                     .font(.caption2)
                     .foregroundColor(.secondary)
@@ -955,30 +932,7 @@ struct SVModManagerView: View {
                     Text("极清无损（≤8MB 全无损，大内存 12G+ 专用）").tag(1)
                     Text("省内存模式（500+ 超大整合包防闪退）").tag(2)
                 }
-                if !telemetry.liveMemoryFullText.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("物理内存占用")
-                            Spacer()
-                            Text(telemetry.liveMemoryFullText)
-                                .font(.caption)
-                                .foregroundColor(telemetry.liveMemoryRatio >= 0.85 ? .red : .secondary)
-                                .monospacedDigit()
-                        }
-                        ProgressView(value: telemetry.liveMemoryRatio)
-                            .tint(telemetry.liveMemoryRatio >= 0.85 ? .red : (telemetry.liveMemoryRatio >= 0.72 ? .orange : .green))
-                    }
-                }
-                if !telemetry.liveVramText.isEmpty {
-                    HStack {
-                        Text("GPU 纹理显存")
-                        Spacer()
-                        Text(telemetry.liveVramText)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .monospacedDigit()
-                    }
-                }
+                SVDiagnosticsMemoryRows()
                 Button {
                     state.requestMemoryPurge()
                 } label: {
@@ -990,7 +944,7 @@ struct SVModManagerView: View {
                 HStack {
                     Text("ETC2 纹理预载缓存")
                     Spacer()
-                    Text(String(format: "%.1f MB", store.etc2CacheSizeMB()))
+                    Text(String(format: "%.1f MB", store.etc2CacheMB))
                         .foregroundColor(.secondary)
                         .monospacedDigit()
                 }
@@ -1025,6 +979,38 @@ struct SVModManagerView: View {
         }
         return "自动"
     }
+}
+
+private struct SVDiagnosticsTelemetryRows: View {
+    @ObservedObject private var telemetry = SVTelemetryState.shared
+
+    var body: some View {
+        HStack {
+            Text("运行引擎")
+            Spacer()
+            Text(telemetry.jitStatusText)
+                .font(.caption.weight(.semibold))
+                .foregroundColor(telemetry.isJitEnabled ? .green : .orange)
+                .multilineTextAlignment(.trailing)
+        }
+        if telemetry.liveFps > 0 {
+            HStack {
+                Text("实时帧率")
+                Spacer()
+                Text("\(telemetry.liveFps) FPS（约 \(telemetry.liveFrameMs) ms/帧 · 目标 \(telemetry.effectiveTargetFps) · 屏幕 \(telemetry.maxDisplayFps)Hz）")
+                    .font(.caption)
+                    .foregroundColor(telemetry.liveFps >= 38 ? .green : (telemetry.liveFps >= 25 ? .orange : .red))
+                    .monospacedDigit()
+            }
+        }
+        HStack {
+            Text("设备温控")
+            Spacer()
+            Text(Self.thermalLabel(for: telemetry.thermalState))
+                .font(.caption.weight(.semibold))
+                .foregroundColor(Self.thermalColor(for: telemetry.thermalState))
+        }
+    }
 
     private static func thermalLabel(for state: Int) -> String {
         switch state {
@@ -1041,6 +1027,54 @@ struct SVModManagerView: View {
         case 1: return .secondary
         case 2: return .orange
         default: return .red
+        }
+    }
+}
+
+private struct SVDiagnosticsResolutionRow: View {
+    @ObservedObject private var telemetry = SVTelemetryState.shared
+
+    var body: some View {
+        if !telemetry.liveResolutionText.isEmpty {
+            HStack {
+                Text("当前实际渲染分辨率")
+                Spacer()
+                Text(telemetry.liveResolutionText)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .monospacedDigit()
+            }
+        }
+    }
+}
+
+private struct SVDiagnosticsMemoryRows: View {
+    @ObservedObject private var telemetry = SVTelemetryState.shared
+
+    var body: some View {
+        if !telemetry.liveMemoryFullText.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("物理内存占用")
+                    Spacer()
+                    Text(telemetry.liveMemoryFullText)
+                        .font(.caption)
+                        .foregroundColor(telemetry.liveMemoryRatio >= 0.85 ? .red : .secondary)
+                        .monospacedDigit()
+                }
+                ProgressView(value: telemetry.liveMemoryRatio)
+                    .tint(telemetry.liveMemoryRatio >= 0.85 ? .red : (telemetry.liveMemoryRatio >= 0.72 ? .orange : .green))
+            }
+        }
+        if !telemetry.liveVramText.isEmpty {
+            HStack {
+                Text("GPU 纹理显存")
+                Spacer()
+                Text(telemetry.liveVramText)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .monospacedDigit()
+            }
         }
     }
 }

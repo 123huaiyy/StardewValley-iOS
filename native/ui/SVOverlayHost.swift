@@ -5,14 +5,28 @@ import UIKit
 /// Landscape-locked hosting controller for modal Mod Manager & NexusMods Workshop sheets.
 private final class SVLandscapeHostingController<Content: View>: UIHostingController<Content> {
     var onDismiss: (() -> Void)?
+    private var didNotifyDismiss = false
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
     override var prefersStatusBarHidden: Bool { true }
 
+    func invokeDismissOnce() {
+        guard !didNotifyDismiss else { return }
+        didNotifyDismiss = true
+        onDismiss?()
+    }
+
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if isBeingDismissed || presentingViewController == nil {
-            onDismiss?()
+            invokeDismissOnce()
+        }
+    }
+
+    deinit {
+        if !didNotifyDismiss, let cb = onDismiss {
+            didNotifyDismiss = true
+            DispatchQueue.main.async(execute: cb)
         }
     }
 }
@@ -606,18 +620,42 @@ final class SVOverlayHost {
             SVDirectTouchUIView.resetAll()
             self.overlayContainer?.isHidden = true
             sv_sdl_reset_touches()
+            sv_sdl_set_modal_active(1)
             let modal = SVLandscapeHostingController(rootView: SVModManagerView(state: SVOverlayState.shared))
             modal.modalPresentationStyle = .fullScreen
             modal.onDismiss = { [weak self] in
-                SVOverlayState.shared.isModManagerPresented = false
-                self?.overlayContainer?.isHidden = false
-                sv_sdl_reset_touches()
-                sv_sdl_notify_window_bounds_changed()
-                self?.ensureOverlayOnTop(in: nil)
+                self?.finishModManagerDismiss()
             }
             self.presentedModManager = modal
             presenter.present(modal, animated: true)
         }
+    }
+
+    func closeModManager() {
+        DispatchQueue.main.async {
+            if let modal = self.presentedModManager, modal.presentingViewController != nil {
+                modal.dismiss(animated: true) {
+                    self.finishModManagerDismiss()
+                }
+            } else {
+                self.finishModManagerDismiss()
+            }
+        }
+    }
+
+    private func finishModManagerDismiss() {
+        let alreadyClean = !SVOverlayState.shared.isModManagerPresented && self.presentedModManager == nil
+        SVOverlayState.shared.isModManagerPresented = false
+        self.presentedModManager = nil
+        self.overlayContainer?.isHidden = false
+        self.overlayContainer?.setNeedsLayout()
+        self.overlayContainer?.layoutIfNeeded()
+        if !alreadyClean {
+            sv_sdl_reset_touches()
+            sv_sdl_set_modal_active(0)
+            sv_sdl_notify_window_bounds_changed()
+        }
+        self.ensureOverlayOnTop(in: nil)
     }
 
     /// Closes the Mod/Settings modal (if open) and enters live on-screen custom button layout editing over the game.
@@ -628,6 +666,7 @@ final class SVOverlayHost {
                 SVOverlayState.shared.isHudHidden = false
                 SVOverlayState.shared.isEditingLayout = true
                 sv_sdl_reset_touches()
+                sv_sdl_set_modal_active(0)
                 self.overlayContainer?.isHidden = false
                 self.ensureOverlayOnTop(in: nil)
             }
@@ -653,12 +692,15 @@ final class SVOverlayHost {
             SVDirectTouchUIView.resetAll()
             self.overlayContainer?.isHidden = true
             sv_sdl_reset_touches()
+            sv_sdl_set_modal_active(1)
             let modal = SVLandscapeHostingController(rootView: content)
             modal.modalPresentationStyle = .fullScreen
             modal.onDismiss = { [weak self] in
                 self?.presentedEditorSheet = nil
                 self?.overlayContainer?.isHidden = SVOverlayState.shared.isModManagerPresented
                 sv_sdl_reset_touches()
+                sv_sdl_set_modal_active(SVOverlayState.shared.isModManagerPresented ? 1 : 0)
+                sv_sdl_notify_window_bounds_changed()
                 self?.ensureOverlayOnTop(in: nil)
             }
             self.presentedEditorSheet = modal
