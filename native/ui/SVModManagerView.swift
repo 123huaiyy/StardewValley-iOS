@@ -927,14 +927,29 @@ struct SVModManagerView: View {
                         Slider(value: $state.customUiScale, in: 0.75...1.5, step: 0.05)
                     }
                 }
-                Text("切换后点右上角「返回游戏」立即生效（注：标题界面仅生效缩放，进入存档后视野与 UI 大小均实时生效）。")
+                Text("已支持永久保存（睡眠过夜与重进游戏均自动保持；双指捏合与游戏内缩放也会同步保存）。")
                     .font(.caption2)
                     .foregroundColor(.secondary)
-                Picker("渲染分辨率（重启生效）", selection: $state.renderResolutionMode) {
-                    Text("流畅高清 2x（推荐：1:1 点对点直出，室外帧率最高）").tag(0)
-                    Text("极限省电 ~760p（超大整合包室外提帧）").tag(1)
-                    Text("原生 3x（高像素，室外帧率略低）").tag(2)
+                Picker("渲染分辨率（实时生效 · 自动保存）", selection: $state.renderResolutionMode) {
+                    Text("省电超凉 ~600p (\(Self.resolutionPreviewText(mode: 3)))").tag(3)
+                    Text("流畅省电 ~720p (\(Self.resolutionPreviewText(mode: 1)))").tag(1)
+                    Text("均衡高清 2x (\(Self.resolutionPreviewText(mode: 0)))（推荐）").tag(0)
+                    Text("锐利全高清 ~1080p (\(Self.resolutionPreviewText(mode: 4)))").tag(4)
+                    Text("原生满血像素 (\(Self.resolutionPreviewText(mode: 2)))").tag(2)
                 }
+                if !telemetry.liveResolutionText.isEmpty {
+                    HStack {
+                        Text("当前实际渲染分辨率")
+                        Spacer()
+                        Text(telemetry.liveResolutionText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                Text("切换后立即生效并永久保存；调低至 720p / 600p 可大幅减轻 GPU 渲染负载与机身发热。")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
                 Picker("贴图与立绘画质（重启生效）", selection: $state.textureQualityMode) {
                     Text("高清原画（推荐：UI/文字/小人无损 + 立绘 1x 高清）").tag(0)
                     Text("极清无损（≤8MB 全无损，大内存 12G+ 专用）").tag(1)
@@ -998,6 +1013,17 @@ struct SVModManagerView: View {
                 }
             }
         }
+    }
+
+    private static func resolutionPreviewText(mode: Int) -> String {
+        var w: Int32 = 0
+        var h: Int32 = 0
+        var sc: Float = 0
+        sv_sdl_get_resolution_preview(Int32(mode), &w, &h, &sc)
+        if w > 0 && h > 0 {
+            return "\(w)×\(h)"
+        }
+        return "自动"
     }
 
     private static func thermalLabel(for state: Int) -> String {

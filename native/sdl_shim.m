@@ -35,7 +35,7 @@ static int g_orientation_observers_installed = 0;
 static int g_portrait_retry_frames = 0;
 static int g_portrait_retry_attempts = 0;
 static int g_touch_diag_budget = 3;
-static int g_render_res_mode = 0; // 0=Balanced HD 2x, 1=Power-Save ~760p, 2=Native 3x
+static _Atomic int g_render_res_mode = 0; // 0=Balanced HD 2x, 1=~720p, 2=Native Full, 3=~600p Ultra-Cool, 4=~1080p Sharp
 static CGFloat g_target_scale = 0.0;
 static _Atomic int g_live_fps = 0;
 static _Atomic int g_live_frame_ms = 0;
@@ -527,6 +527,36 @@ int sv_touch_get_view_scale_config(int *out_preset, float *out_custom_zoom, floa
     pthread_mutex_unlock(&g_input_lock);
     return 1;
 }
+
+int sv_touch_sync_view_scale_from_game(int preset, float custom_zoom, float custom_ui) {
+    pthread_mutex_lock(&g_input_lock);
+    if (preset < 0 || preset > 5) preset = 5;
+    if (custom_zoom < 0.75f) custom_zoom = 0.75f;
+    if (custom_zoom > 2.00f) custom_zoom = 2.00f;
+    if (custom_ui < 0.75f) custom_ui = 0.75f;
+    if (custom_ui > 1.50f) custom_ui = 1.50f;
+    g_view_scale_preset = preset;
+    g_custom_zoom_level = custom_zoom;
+    g_custom_ui_scale = custom_ui;
+    int new_ver = ++g_view_scale_version;
+    atomic_store_explicit(&g_view_scale_version_atomic, new_ver, memory_order_release);
+    int sp = g_view_scale_preset;
+    float sz = g_custom_zoom_level;
+    float su = g_custom_ui_scale;
+    pthread_mutex_unlock(&g_input_lock);
+    sv_overlay_sync_view_scale(sp, sz, su);
+    return new_ver;
+}
+
+void sv_touch_set_render_resolution_mode(int mode) {
+    if (mode < 0 || mode > 4) mode = 0;
+    atomic_store_explicit(&g_render_res_mode, mode, memory_order_release);
+    atomic_store_explicit(&g_bounds_dirty, 1, memory_order_release);
+}
+
+int sv_touch_get_render_resolution_mode(void) {
+    return atomic_load_explicit(&g_render_res_mode, memory_order_acquire);
+}
 // Forward declarations for orientation & drawable sync helpers.
 static void sv_reset_touch_state(void);
 static void sv_sync_window_and_drawable(SDL_Window *window, int emit_resize_if_changed);
@@ -784,14 +814,14 @@ static int sv_load_render_res_mode(void) {
             NSNumber *n = dict[@"renderResolutionMode"];
             if ([n isKindOfClass:[NSNumber class]]) {
                 int v = n.intValue;
-                if (v >= 0 && v <= 2) return v;
+                if (v >= 0 && v <= 4) return v;
             }
         }
     }
     return 0;
 }
 
-static CGFloat sv_compute_target_scale_for_screen(UIScreen *scr) {
+static CGFloat sv_compute_target_scale_for_mode(int mode, UIScreen *scr) {
     if (!scr) scr = [UIScreen mainScreen];
     CGFloat nativeScale = scr.nativeScale > 0.0 ? scr.nativeScale : scr.scale;
     if (nativeScale <= 0.0) nativeScale = 2.0;
@@ -799,25 +829,57 @@ static CGFloat sv_compute_target_scale_for_screen(UIScreen *scr) {
     CGFloat ptsH = fmin(pts.size.width, pts.size.height);
     if (ptsH < 240.0) ptsH = 440.0;
 
-    if (g_render_res_mode == 2) {
-        // Mode 2: Native full Retina (e.g. 3x -> 2868x1320 on iPhone Pro Max)
+    if (mode == 2) {
+        // Mode 2: Native full Retina (e.g. 3x -> ~1320p on Pro Max, 2x -> ~828p on 2x devices)
         return nativeScale;
     }
-    if (g_render_res_mode == 1) {
-        // Mode 1: Ultra power-save (~760p -> e.g. 1673x770 on 3x iPhone)
-        if (nativeScale > 2.0 || (ptsH * nativeScale) > 1080.0) {
-            CGFloat desired = ceil((760.0 / ptsH) * 4.0) / 4.0;
-            if (desired < 1.5) desired = 1.5;
-            CGFloat cap = fmin(2.0, nativeScale);
-            if (desired > cap) desired = cap;
-            return desired;
+    if (mode == 4) {
+        // Mode 4: Crisp ~1080p FHD (middle tier on 3x Pro screens; caps at nativeScale on 2x devices)
+        CGFloat desired = round((1080.0 / ptsH) * 20.0) / 20.0;
+        CGFloat floor2x = fmin(2.0, nativeScale);
+        if (desired < floor2x) desired = floor2x;
+        if (desired > nativeScale) desired = nativeScale;
+        return desired;
+    }
+    if (mode == 1) {
+        // Mode 1: Power-save ~720p (effective on BOTH 2x and 3x screens)
+        CGFloat desired = round((720.0 / ptsH) * 20.0) / 20.0;
+        if (desired < 1.0) desired = 1.0;
+        if (desired > nativeScale) desired = nativeScale;
+        return desired;
+    }
+    if (mode == 3) {
+        // Mode 3: Ultra-cool ~600p (minimum vertical height keeping Stardew menus unclipped at 0.75 UI scale)
+        CGFloat desired = round((600.0 / ptsH) * 20.0) / 20.0;
+        if (desired < 1.0) desired = 1.0;
+        if ((ptsH * desired) < 596.0 && (ptsH * nativeScale) >= 600.0) {
+            desired = ceil((600.0 / ptsH) * 20.0) / 20.0;
         }
-        return nativeScale;
+        if (desired > nativeScale) desired = nativeScale;
+        return desired;
     }
-    // Mode 0 (Default: Balanced HD 2x -> e.g. 1912x880 on 3x iPhone):
-    // Keeps >= 850px vertical height so Character Customization & all PC mod menus NEVER clip,
-    // while cutting 3x pixel fill & SpriteBatch workload by 2.25x!
+    // Mode 0 (Default: Balanced HD 2x):
     return fmin(2.0, nativeScale);
+}
+
+static CGFloat sv_compute_target_scale_for_screen(UIScreen *scr) {
+    int mode = atomic_load_explicit(&g_render_res_mode, memory_order_acquire);
+    return sv_compute_target_scale_for_mode(mode, scr);
+}
+
+void sv_sdl_get_resolution_preview(int mode, int *out_w, int *out_h, float *out_scale) {
+    @autoreleasepool {
+        UIScreen *scr = [UIScreen mainScreen];
+        CGRect pts = scr.bounds;
+        CGFloat pw = fmax(pts.size.width, pts.size.height);
+        CGFloat ph = fmin(pts.size.width, pts.size.height);
+        CGFloat sc = sv_compute_target_scale_for_mode(mode, scr);
+        int rw = (int)llround(pw * sc);
+        int rh = (int)llround(ph * sc);
+        if (out_w) *out_w = rw;
+        if (out_h) *out_h = rh;
+        if (out_scale) *out_scale = (float)sc;
+    }
 }
 
 static CGFloat sv_compute_target_scale(void) {
@@ -1305,7 +1367,7 @@ static int sv_SDL_Init(Uint32 flags) {
         sv_install_orientation_observers();
         NSInteger maxFps = [UIScreen mainScreen].maximumFramesPerSecond;
         g_max_display_fps = (maxFps >= 90) ? (int)maxFps : 60;
-        g_render_res_mode = sv_load_render_res_mode();
+        atomic_store_explicit(&g_render_res_mode, sv_load_render_res_mode(), memory_order_release);
         g_target_scale = sv_compute_target_scale();
         CGRect pts = [UIScreen mainScreen].bounds;
         CGFloat pw = fmax(pts.size.width, pts.size.height);
@@ -1330,7 +1392,8 @@ static int sv_SDL_Init(Uint32 flags) {
     Uint32 safe_flags = flags & ~SDL_INIT_HAPTIC;
     int rc = SDL_Init(safe_flags);
     sv_blog("sv_SDL_Init(0x%x -> 0x%x) => %d (screen=%dx%d, scale=%.2fx, mode=%d)",
-            flags, safe_flags, rc, g_drawable_w, g_drawable_h, (double)g_target_scale, g_render_res_mode);
+            flags, safe_flags, rc, g_drawable_w, g_drawable_h, (double)g_target_scale,
+            atomic_load_explicit(&g_render_res_mode, memory_order_acquire));
     return rc;
 }
 

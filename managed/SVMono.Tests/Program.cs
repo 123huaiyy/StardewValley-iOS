@@ -1186,6 +1186,27 @@ static void TestThermalFramePacingSuite(string tempRoot, string fixesPath, Actio
     mgGameType.GetMethod("Tick")!.Invoke(mgInst, null);
     int callCount = (int)mgGameType.GetField("CallCount")!.GetValue(mgInst)!;
     assert(callCount == 1, $"Patched Game.Tick() executed cleanly in Mono runtime (CallCount={callCount})");
+
+    // 15d. View-scale persistence & overnight sleep/reload drift guard
+    assert(MobileTouchController.EvaluateViewScaleDrift(1.00f, 1.00f, 0.85f, 0.85f,
+            inGameMenuOptions: false, hudZoomButtonJustTapped: false, isSavingOrTransition: false, gameMode: 3)
+        == MobileTouchController.ViewScaleSyncAction.RestoreSaved,
+        "Unexpected zoom reset outside GameMenu restores saved view scale");
+
+    assert(MobileTouchController.EvaluateViewScaleDrift(0.80f, 0.90f, 1.15f, 1.15f,
+            inGameMenuOptions: true, hudZoomButtonJustTapped: false, isSavingOrTransition: false, gameMode: 3)
+        == MobileTouchController.ViewScaleSyncAction.AdoptFromGame,
+        "In-game GameMenu options zoom/UI slider change is adopted and persisted");
+
+    assert(MobileTouchController.EvaluateViewScaleDrift(0.80f, 0.85f, 0.85f, 0.85f,
+            inGameMenuOptions: false, hudZoomButtonJustTapped: true, isSavingOrTransition: false, gameMode: 3)
+        == MobileTouchController.ViewScaleSyncAction.AdoptFromGame,
+        "HUD +/- zoom button 0.05 step tap is adopted cleanly");
+
+    assert(MobileTouchController.EvaluateViewScaleDrift(1.00f, 1.00f, 0.85f, 0.85f,
+            inGameMenuOptions: false, hudZoomButtonJustTapped: false, isSavingOrTransition: true, gameMode: 3)
+        == MobileTouchController.ViewScaleSyncAction.None,
+        "View-scale drift check waits safely during active save/transition");
 }
 
 public class FakeContentManagerBase

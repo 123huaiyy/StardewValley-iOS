@@ -1305,10 +1305,14 @@ static void stage_runtime_directories(void) {
             }
         }
 
-        // Load user's saved texture quality & FPS/thermal options before graphics & DisplayLink init.
+        // Load user's saved texture quality, resolution, view-scale & FPS/thermal options before graphics init.
         int texQualityMode = 0;
         int targetFpsMode = 0;
         int autoThermalGuard = 1;
+        int renderResMode = 0;
+        int viewPreset = 0;
+        float customZoom = 1.15f;
+        float customUi = 1.00f;
         NSString *touchCfgPath = [docs stringByAppendingPathComponent:@"sv_touch_config.json"];
         NSData *touchCfgData = [NSData dataWithContentsOfFile:touchCfgPath];
         if (touchCfgData) {
@@ -1328,11 +1332,27 @@ static void stage_runtime_directories(void) {
                 if ([ag isKindOfClass:[NSNumber class]]) {
                     autoThermalGuard = ag.boolValue ? 1 : 0;
                 }
+                NSNumber *rm = cfgDict[@"renderResolutionMode"];
+                if ([rm isKindOfClass:[NSNumber class]]) {
+                    int v = rm.intValue;
+                    if (v >= 0 && v <= 4) renderResMode = v;
+                }
+                NSNumber *vp = cfgDict[@"viewScalePreset"];
+                if ([vp isKindOfClass:[NSNumber class]]) {
+                    int v = vp.intValue;
+                    if (v >= 0 && v <= 5) viewPreset = v;
+                }
+                NSNumber *cz = cfgDict[@"customZoomLevel"];
+                if ([cz isKindOfClass:[NSNumber class]]) customZoom = cz.floatValue;
+                NSNumber *cu = cfgDict[@"customUiScale"];
+                if ([cu isKindOfClass:[NSNumber class]]) customUi = cu.floatValue;
             }
         }
         sv_gl_set_texture_quality_mode(texQualityMode);
         sv_touch_set_target_fps_mode(targetFpsMode);
         sv_touch_set_auto_thermal_guard(autoThermalGuard);
+        sv_touch_set_render_resolution_mode(renderResMode);
+        sv_touch_set_view_scale_preset(viewPreset, customZoom, customUi);
 
         // Read saved autoRepairShaders toggle from Documents/mods_control.json (default ON) before any GL shader loads.
         int autoRepairShaders = 1;

@@ -31,6 +31,7 @@ void sv_overlay_set_loading_progress(float progress, const char *status_utf8);
 void sv_overlay_set_loading_progress_i(int permille, const char *status_utf8);
 void sv_overlay_notify_game_loop_started(void);
 void sv_overlay_show_toast(const char *message_utf8);
+void sv_overlay_sync_view_scale(int preset, float custom_zoom, float custom_ui);
 
 // Helper exports for SwiftUI to query app directories, live memory/VRAM, and request deep memory purge.
 const char *sv_bridge_get_documents_dir(void);

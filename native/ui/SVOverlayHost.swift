@@ -63,6 +63,7 @@ final class SVTelemetryState: ObservableObject {
     @Published var maxDisplayFps: Int = 60
     @Published var thermalState: Int = 0
     @Published var effectiveTargetFps: Int = 60
+    @Published var liveResolutionText: String = ""
 
     private init() {}
 }
@@ -116,7 +117,17 @@ final class SVOverlayState: ObservableObject {
         }
     }
     @Published var renderResolutionMode: Int = 0 {
-        didSet { saveConfig() }
+        didSet {
+            if !isLoadingConfig {
+                sv_touch_set_render_resolution_mode(Int32(renderResolutionMode))
+            }
+            saveConfig()
+            if !isLoadingConfig {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.refreshLoadingMemoryLocked()
+                }
+            }
+        }
     }
     // 0=HD 1x (Lossless fonts + lossless pixel sprites + 1x HD portraits, default),
     // 1=Ultra Lossless (<=8MB lossless RGBA8 + 1x HD sheets), 2=Memory Saver (500+ mod packs)
@@ -127,19 +138,25 @@ final class SVOverlayState: ObservableObject {
     // 0=Auto, 1=Large/Close, 2=Handheld, 3=Wide, 4=UltraWide/PC, 5=Custom sliders
     @Published var viewScalePreset: Int = 0 {
         didSet {
-            sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
+            if !suppressViewScalePush {
+                sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
+            }
             saveConfig()
         }
     }
     @Published var customZoomLevel: Double = 1.15 {
         didSet {
-            sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
+            if !suppressViewScalePush {
+                sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
+            }
             saveConfig()
         }
     }
     @Published var customUiScale: Double = 1.00 {
         didSet {
-            sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
+            if !suppressViewScalePush {
+                sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
+            }
             saveConfig()
         }
     }
@@ -148,6 +165,9 @@ final class SVOverlayState: ObservableObject {
     private var loadingTimer: Timer?
     private var memoryHudTimer: Timer?
     private var loadingStartDate: Date = Date()
+    private var isLoadingConfig: Bool = false
+    private var suppressViewScalePush: Bool = false
+    private static let backupDefaultsKey = "SVTouchConfigV1_Backup"
 
     private init() {
         loadConfig()
@@ -155,6 +175,7 @@ final class SVOverlayState: ObservableObject {
         sv_touch_set_auto_attack(autoAttackEnabled ? 1 : 0)
         sv_touch_set_target_fps_mode(Int32(targetFpsMode))
         sv_touch_set_auto_thermal_guard(autoThermalGuard ? 1 : 0)
+        sv_touch_set_render_resolution_mode(Int32(renderResolutionMode))
         sv_touch_set_view_scale_preset(Int32(viewScalePreset), Float(customZoomLevel), Float(customUiScale))
         NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification,
@@ -258,6 +279,13 @@ final class SVOverlayState: ObservableObject {
         if tel.thermalState != thermal { tel.thermalState = thermal }
         let effFps = Int(sv_bridge_get_effective_target_fps())
         if tel.effectiveTargetFps != effFps { tel.effectiveTargetFps = effFps }
+        var dw: Int32 = 0
+        var dh: Int32 = 0
+        sv_touch_get_drawable_size(&dw, &dh)
+        if dw > 0 && dh > 0 {
+            let resStr = "\(dw) × \(dh)"
+            if tel.liveResolutionText != resStr { tel.liveResolutionText = resStr }
+        }
     }
 
     private func startMemoryHudTimerLocked() {
@@ -327,15 +355,36 @@ final class SVOverlayState: ObservableObject {
         var autoThermalGuard: Bool?
     }
 
+    func applySyncedViewScaleFromGame(preset: Int, zoom: Double, ui: Double) {
+        let clampedPreset = max(0, min(5, preset))
+        let clampedZoom = max(0.75, min(2.0, zoom))
+        let clampedUi = max(0.75, min(1.5, ui))
+        suppressViewScalePush = true
+        defer { suppressViewScalePush = false }
+        viewScalePreset = clampedPreset
+        customZoomLevel = clampedZoom
+        customUiScale = clampedUi
+    }
+
     func loadConfig() {
-        guard let data = try? Data(contentsOf: configURL),
+        let diskData = try? Data(contentsOf: configURL)
+        let backupData = UserDefaults.standard.data(forKey: Self.backupDefaultsKey)
+        guard let data = diskData ?? backupData,
               let dto = try? JSONDecoder().decode(TouchConfigDTO.self, from: data) else { return }
+
+        isLoadingConfig = true
+        suppressViewScalePush = true
+        defer {
+            isLoadingConfig = false
+            suppressViewScalePush = false
+        }
+
         controlMode = dto.controlMode
         autoAttackEnabled = dto.autoAttackEnabled
         showModHotkeys = dto.showModHotkeys
         hudOpacity = max(0.25, min(1.0, dto.hudOpacity))
         hudScale = max(0.7, min(1.4, dto.hudScale))
-        if let resMode = dto.renderResolutionMode, (0...2).contains(resMode) {
+        if let resMode = dto.renderResolutionMode, (0...4).contains(resMode) {
             renderResolutionMode = resMode
         }
         if let texMode = dto.textureQualityMode, (0...2).contains(texMode) {
@@ -356,9 +405,14 @@ final class SVOverlayState: ObservableObject {
         if let thermalGuard = dto.autoThermalGuard {
             autoThermalGuard = thermalGuard
         }
+        if diskData == nil {
+            try? FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: configURL, options: .atomic)
+        }
     }
 
     func saveConfig() {
+        if isLoadingConfig { return }
         let dto = TouchConfigDTO(
             controlMode: controlMode,
             autoAttackEnabled: autoAttackEnabled,
@@ -374,7 +428,9 @@ final class SVOverlayState: ObservableObject {
             autoThermalGuard: autoThermalGuard
         )
         if let data = try? JSONEncoder().encode(dto) {
+            try? FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: configURL, options: .atomic)
+            UserDefaults.standard.set(data, forKey: Self.backupDefaultsKey)
         }
     }
 
@@ -719,5 +775,16 @@ public func sv_overlay_show_toast(_ msgPtr: UnsafePointer<CChar>?) {
     if !msg.isEmpty {
         SVOverlayState.shared.showToast(msg, duration: 3.2)
         SVOverlayState.shared.refreshMemoryNow()
+    }
+}
+
+@_cdecl("sv_overlay_sync_view_scale")
+public func sv_overlay_sync_view_scale(_ preset: Int32, _ customZoom: Float, _ customUi: Float) {
+    DispatchQueue.main.async {
+        SVOverlayState.shared.applySyncedViewScaleFromGame(
+            preset: Int(preset),
+            zoom: Double(customZoom),
+            ui: Double(customUi)
+        )
     }
 }

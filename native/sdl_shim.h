@@ -61,6 +61,14 @@ int sv_sdl_consume_frame_paced(void);
 // preset: 0=Auto, 1=Large/Close, 2=Handheld, 3=Wide, 4=UltraWide/PC, 5=Custom sliders
 void sv_touch_set_view_scale_preset(int preset, float custom_zoom, float custom_ui);
 int sv_touch_get_view_scale_config(int *out_preset, float *out_custom_zoom, float *out_custom_ui, int *out_version);
+int sv_touch_sync_view_scale_from_game(int preset, float custom_zoom, float custom_ui);
+
+// Live & persistent render resolution tiers:
+//   0 = 2x Balanced HD (default), 1 = ~720p Power-Save, 2 = Native Full Retina,
+//   3 = ~600p Ultra-Cool Low-Power, 4 = ~1080p Crisp FHD
+void sv_touch_set_render_resolution_mode(int mode);
+int sv_touch_get_render_resolution_mode(void);
+void sv_sdl_get_resolution_preview(int mode, int *out_w, int *out_h, float *out_scale);
 
 // Screen / lifecycle & live FPS telemetry.
 void sv_sdl_notify_app_resign_active(int resigning);

@@ -40,6 +40,9 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "sv_touch_get_view_scale_version")]
     private static extern int NativeGetViewScaleVersion();
 
+    [DllImport("__Internal", EntryPoint = "sv_touch_sync_view_scale_from_game")]
+    private static extern int NativeSyncViewScaleFromGame(int preset, float customZoom, float customUi);
+
     [DllImport("__Internal", EntryPoint = "sv_input_consume_frame_latches")]
     private static extern void NativeConsumeFrameLatches();
 
@@ -82,6 +85,15 @@ public static class MobileTouchController
     private static float cachedCustomZoom = 1.15f;
     private static float cachedCustomUi = 1.00f;
     private static bool hasCachedViewScale;
+    private static float expectedAppliedZoom = -1f;
+    private static float expectedAppliedUi = -1f;
+    private static int appliedViewScaleGameMode = -1;
+    private static bool wasSavingForView;
+    private static int pendingPinchSaveTicks;
+    private static float pendingPinchZoom = 1.00f;
+    private static int lastZoomTapDownGen = -1;
+    private static int lastZoomTapUpGen = -1;
+    private static int recentTapCooldown;
     private static int lastSeenGameMode = -1;
     private static object? lastAppliedOptionsObj;
     private static int lastSyncedDrawableGen = -1;
@@ -159,6 +171,7 @@ public static class MobileTouchController
     private static FieldInfo? uiScaleField;
     private static FieldInfo? spUiScaleField;
     private static PropertyInfo? effectiveUiScaleProp;
+    private static FieldInfo? zoomButtonsField;
     private static FieldInfo? locationCharsField;
     private static PropertyInfo? charsCountProp;
     private static PropertyInfo? characterPosProp;
@@ -680,7 +693,15 @@ public static class MobileTouchController
 
             int ver = NativeGetViewScaleVersion();
             bool versionChanged = (ver != lastAppliedViewVersion) || !hasCachedViewScale;
-            if (versionChanged || drawableChanged || (frameTickCounter & 15) == 0)
+            int curMode = ReadGameModeFast();
+            bool isSavingNow = getIsSavingFast != null ? getIsSavingFast() : (isSavingProp?.GetValue(null) is bool s && s);
+            bool saveJustFinished = wasSavingForView && !isSavingNow;
+            wasSavingForView = isSavingNow;
+            bool enteredGameplay = (curMode == 3 && lastSeenGameMode != 3);
+            bool modeNeedsUiSync = (curMode == 3 && appliedViewScaleGameMode != 3);
+            lastSeenGameMode = curMode;
+
+            if (versionChanged || drawableChanged || enteredGameplay || modeNeedsUiSync || saveJustFinished || (frameTickCounter & 15) == 0)
             {
                 if (versionChanged && NativeGetViewScaleConfig(out int p, out float cz, out float cu, out int cfgVer) != 0)
                 {
@@ -692,21 +713,55 @@ public static class MobileTouchController
                 }
                 if (hasCachedViewScale)
                 {
-                    int curMode = ReadGameModeFast();
-                    bool enteredGameplay = (curMode == 3 && lastSeenGameMode != 3);
-                    lastSeenGameMode = curMode;
                     object? options = GetGameOptions();
                     bool optionsReplaced = options != null && !ReferenceEquals(options, lastAppliedOptionsObj);
-                    if (options != null && (ver != lastAppliedViewVersion || enteredGameplay || optionsReplaced))
+                    if (options != null && (ver != lastAppliedViewVersion || enteredGameplay || modeNeedsUiSync || optionsReplaced || saveJustFinished))
                     {
                         lastAppliedViewVersion = ver;
                         lastAppliedOptionsObj = options;
+                        pendingPinchSaveTicks = 0;
                         ApplyViewScalePreset(options, cachedViewPreset, cachedCustomZoom, cachedCustomUi, curMode);
+                    }
+                    else if (options != null && curMode == 3 && pendingPinchSaveTicks == 0 && (frameTickCounter & 15) == 0)
+                    {
+                        float actualZoom = ReadRawOptionFloat(options, spZoomField, zoomLevelProp, zoomLevelField, 1.0f);
+                        float actualUi = ReadRawOptionFloat(options, spUiScaleField, uiScaleProp, uiScaleField, 1.0f);
+                        object? activeMenu = getActiveMenuFast != null ? getActiveMenuFast() : activeMenuProp?.GetValue(null);
+                        bool inGameMenuOptions = activeMenu != null && string.Equals(activeMenu.GetType().Name, "GameMenu", StringComparison.Ordinal);
+
+                        int curDownGen = NativeGetTouchDownGeneration();
+                        int curUpGen = NativeGetTouchUpGeneration();
+                        if (curDownGen != lastZoomTapDownGen || curUpGen != lastZoomTapUpGen)
+                        {
+                            lastZoomTapDownGen = curDownGen;
+                            lastZoomTapUpGen = curUpGen;
+                            recentTapCooldown = 2;
+                        }
+                        else if (recentTapCooldown > 0)
+                        {
+                            recentTapCooldown--;
+                        }
+                        bool zoomBtnsEnabled = zoomButtonsField != null && zoomButtonsField.GetValue(options) is bool zb && zb;
+                        bool hudBtnTap = zoomBtnsEnabled && recentTapCooldown > 0 && activeMenu == null;
+                        bool isTransition = isSavingNow || SmapiRuntimeHooks.InGameTransitionActive;
+
+                        ViewScaleSyncAction driftAction = EvaluateViewScaleDrift(
+                            actualZoom, actualUi, expectedAppliedZoom, expectedAppliedUi,
+                            inGameMenuOptions, hudBtnTap, isTransition, curMode);
+
+                        if (driftAction == ViewScaleSyncAction.AdoptFromGame)
+                        {
+                            PersistViewScaleToNativeAndDisk(actualZoom, actualUi);
+                        }
+                        else if (driftAction == ViewScaleSyncAction.RestoreSaved)
+                        {
+                            ApplyViewScalePreset(options, cachedViewPreset, cachedCustomZoom, cachedCustomUi, curMode);
+                        }
                     }
                 }
             }
 
-            // 2. Smooth pinch-to-zoom -> Game1.options.zoomLevel (lock-free C atomic fast path)
+            // 2. Smooth pinch-to-zoom -> Game1.options.zoomLevel + debounced persistent save
             if ((frameTickCounter & 1) == 0)
             {
                 float zoomDelta = NativeConsumeZoomDelta();
@@ -715,6 +770,18 @@ public static class MobileTouchController
                     object? options = GetGameOptions();
                     if (options != null)
                         AdjustZoom(options, zoomDelta);
+                }
+            }
+            if (pendingPinchSaveTicks > 0)
+            {
+                pendingPinchSaveTicks--;
+                if (pendingPinchSaveTicks == 0)
+                {
+                    object? options = GetGameOptions();
+                    float ui = (options != null)
+                        ? ReadRawOptionFloat(options, spUiScaleField, uiScaleProp, uiScaleField, expectedAppliedUi >= 0.75f ? expectedAppliedUi : 1.0f)
+                        : (expectedAppliedUi >= 0.75f ? expectedAppliedUi : 1.0f);
+                    PersistViewScaleToNativeAndDisk(pendingPinchZoom, ui);
                 }
             }
 
@@ -845,6 +912,7 @@ public static class MobileTouchController
             spUiScaleField = optsType.GetField("singlePlayerDesiredUIScale", BindingFlags.Public | BindingFlags.Instance);
             uiScaleField = optsType.GetField("baseUIScale", BindingFlags.Public | BindingFlags.Instance);
             effectiveUiScaleProp = optsType.GetProperty("uiScale", BindingFlags.Public | BindingFlags.Instance);
+            zoomButtonsField = optsType.GetField("zoomButtons", BindingFlags.Public | BindingFlags.Instance);
             windowedBorderlessField = optsType.GetField("windowedBorderlessFullscreen", BindingFlags.Public | BindingFlags.Instance);
             fullscreenField = optsType.GetField("fullscreen", BindingFlags.Public | BindingFlags.Instance);
             optionsVsyncField = optsType.GetField("vsyncEnabled", BindingFlags.Public | BindingFlags.Instance);
@@ -1180,6 +1248,10 @@ public static class MobileTouchController
                 uiScaleProp.SetValue(options, targetUi);
             uiScaleField?.SetValue(options, gameMode == 3 ? targetUi : 1.0f);
 
+            expectedAppliedZoom = targetZoom;
+            expectedAppliedUi = targetUi;
+            appliedViewScaleGameMode = gameMode;
+
             forceSnapViewportField?.SetValue(null, true);
 
             // Trigger immediate viewport & menu layout refresh right now.
@@ -1192,6 +1264,63 @@ public static class MobileTouchController
         catch { }
     }
 
+    public enum ViewScaleSyncAction
+    {
+        None = 0,
+        RestoreSaved = 1,
+        AdoptFromGame = 2
+    }
+
+    /// <summary>
+    /// Decides whether a mismatch between Stardew's live Options zoom/UI and our saved view-scale
+    /// comes from explicit in-game user interaction (GameMenu options / HUD +/- buttons) or an
+    /// unexpected reset (overnight sleep / save load / NewDay / mod overwrite) that should be restored.
+    /// </summary>
+    public static ViewScaleSyncAction EvaluateViewScaleDrift(
+        float actualZoom,
+        float actualUi,
+        float expectedZoom,
+        float expectedUi,
+        bool inGameMenuOptions,
+        bool hudZoomButtonJustTapped,
+        bool isSavingOrTransition,
+        int gameMode)
+    {
+        if (gameMode != 3 || isSavingOrTransition || expectedZoom < 0.70f || expectedUi < 0.70f)
+            return ViewScaleSyncAction.None;
+
+        bool zoomChanged = MathF.Abs(actualZoom - expectedZoom) > 0.015f;
+        bool uiChanged = MathF.Abs(actualUi - expectedUi) > 0.015f;
+        if (!zoomChanged && !uiChanged)
+            return ViewScaleSyncAction.None;
+
+        if (inGameMenuOptions || (hudZoomButtonJustTapped && !uiChanged && MathF.Abs(MathF.Abs(actualZoom - expectedZoom) - 0.05f) < 0.015f))
+            return ViewScaleSyncAction.AdoptFromGame;
+
+        return ViewScaleSyncAction.RestoreSaved;
+    }
+
+    private static float ReadRawOptionFloat(object options, FieldInfo? primaryField, PropertyInfo? prop, FieldInfo? fallbackField, float fallback)
+    {
+        if (primaryField?.GetValue(options) is float pv && pv > 0.1f)
+            return pv;
+        return GetFloat(options, prop, fallbackField, fallback);
+    }
+
+    private static void PersistViewScaleToNativeAndDisk(float zoom, float ui)
+    {
+        float cz = Math.Clamp(MathF.Round(zoom * 100f) / 100f, 0.75f, 2.00f);
+        float cu = Math.Clamp(MathF.Round(ui * 100f) / 100f, 0.75f, 1.50f);
+        expectedAppliedZoom = cz;
+        expectedAppliedUi = cu;
+        cachedViewPreset = 5;
+        cachedCustomZoom = cz;
+        cachedCustomUi = cu;
+        hasCachedViewScale = true;
+        int syncedVer = NativeSyncViewScaleFromGame(5, cz, cu);
+        lastAppliedViewVersion = syncedVer;
+    }
+
     private static object? GetGameOptions()
         => getOptionsFast?.Invoke() ?? optionsProp?.GetValue(null) ?? optionsField?.GetValue(null);
 
@@ -1200,10 +1329,17 @@ public static class MobileTouchController
 
     private static void AdjustZoom(object options, float delta)
     {
-        float cur = GetFloat(options, zoomLevelProp, zoomLevelField, 1.0f);
+        float cur = ReadRawOptionFloat(options, spZoomField, zoomLevelProp, zoomLevelField, 1.0f);
         float next = Math.Clamp(cur + delta, 0.75f, 2.0f);
         spZoomField?.SetValue(options, next);
         SetFloat(options, zoomLevelProp, zoomLevelField, next);
+        zoomLevelField?.SetValue(options, next);
+
+        if (expectedAppliedUi < 0.70f)
+            expectedAppliedUi = ReadRawOptionFloat(options, spUiScaleField, uiScaleProp, uiScaleField, 1.0f);
+        expectedAppliedZoom = next;
+        pendingPinchZoom = next;
+        pendingPinchSaveTicks = 12;
     }
 
     private static void CheckTextInputSubscriber()
