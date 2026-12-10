@@ -36,6 +36,10 @@ int sv_touch_get_control_mode(void); // 0=Hybrid, 1=VirtualPad, 2=TapToMove
 void sv_touch_set_control_mode(int mode);
 int sv_touch_get_auto_attack(void);
 void sv_touch_set_auto_attack(int enabled);
+void sv_touch_set_menu_active(int active);
+int sv_touch_get_menu_active(void);
+void sv_touch_set_menu_right_tap_mode(int enabled);
+int sv_touch_get_menu_right_tap_mode(void);
 
 // Live target FPS mode:
 //   0 = 60 FPS standard (60Hz logic + 60Hz VSync draw)

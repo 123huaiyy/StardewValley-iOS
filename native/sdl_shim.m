@@ -55,6 +55,12 @@ static volatile int g_has_controller = 0;
 static volatile int g_resigning_active = 0;
 static volatile int g_control_mode = 0; // 0=Hybrid, 1=VirtualPad, 2=TapToMove
 static volatile int g_auto_attack = 1;
+static _Atomic int g_menu_active = 0;
+static _Atomic int g_menu_right_tap_mode = 0;
+static _Atomic int g_menu_pending_click = 0; // 0=none, 1=pending deciding, 2=left-drag, 3=right-hold
+static uint32_t g_menu_pending_start_ticks = 0;
+static float g_menu_pending_start_x = 0.0f;
+static float g_menu_pending_start_y = 0.0f;
 static _Atomic int g_target_fps_mode = 0; // 0=60 FPS, 1=120 FPS, 2=40 FPS, 3=30 FPS
 static _Atomic int g_auto_thermal_guard = 1; // 1=Auto cap FPS on Serious/Critical thermal state
 static _Atomic int g_thermal_state = 0;      // 0=Nominal, 1=Fair, 2=Serious, 3=Critical
@@ -419,6 +425,29 @@ int sv_touch_get_control_mode(void) { return g_control_mode; }
 void sv_touch_set_control_mode(int mode) { g_control_mode = mode; }
 int sv_touch_get_auto_attack(void) { return g_auto_attack; }
 void sv_touch_set_auto_attack(int enabled) { g_auto_attack = enabled ? 1 : 0; }
+void sv_touch_set_menu_active(int active) {
+    int norm = active ? 1 : 0;
+    int prev = atomic_exchange_explicit(&g_menu_active, norm, memory_order_acq_rel);
+    if (!norm) {
+        atomic_store_explicit(&g_menu_right_tap_mode, 0, memory_order_release);
+        if (atomic_load_explicit(&g_menu_pending_click, memory_order_acquire) == 3) {
+            sv_input_push_mouse_button(SDL_BUTTON_RIGHT, 0, 1, 0, 0);
+        }
+        atomic_store_explicit(&g_menu_pending_click, 0, memory_order_release);
+    }
+    if (prev != norm) {
+        sv_overlay_notify_menu_active(norm);
+    }
+}
+int sv_touch_get_menu_active(void) {
+    return atomic_load_explicit(&g_menu_active, memory_order_acquire);
+}
+void sv_touch_set_menu_right_tap_mode(int enabled) {
+    atomic_store_explicit(&g_menu_right_tap_mode, enabled ? 1 : 0, memory_order_release);
+}
+int sv_touch_get_menu_right_tap_mode(void) {
+    return atomic_load_explicit(&g_menu_right_tap_mode, memory_order_acquire);
+}
 static uint64_t sv_monotonic_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1142,6 +1171,7 @@ static void sv_reset_touch_state(void) {
     g_pinch_active = 0;
     g_two_finger_scroll_accum = 0.0f;
     g_two_finger_tap_candidate = 0;
+    atomic_store_explicit(&g_menu_pending_click, 0, memory_order_release);
     sv_input_set_joystick(0.0f, 0.0f);
     atomic_store_explicit(&g_wasd_key_mask, 0, memory_order_release);
 
@@ -1258,6 +1288,23 @@ static float two_finger_mid_y(void) {
     return 0.5f * (g_fingers[idx[0]].cur_y + g_fingers[idx[1]].cur_y);
 }
 
+static void check_menu_long_press(void) {
+    if (atomic_load_explicit(&g_menu_pending_click, memory_order_acquire) != 1)
+        return;
+    if (atomic_load_explicit(&g_menu_active, memory_order_acquire) == 0) {
+        atomic_store_explicit(&g_menu_pending_click, 0, memory_order_release);
+        return;
+    }
+    if (count_active_fingers() != 1 || g_pinch_active)
+        return;
+    uint32_t held_ms = SDL_GetTicks() - g_menu_pending_start_ticks;
+    if (held_ms >= 260u) {
+        atomic_store_explicit(&g_menu_pending_click, 3, memory_order_release);
+        sv_input_push_mouse_button(SDL_BUTTON_RIGHT, 1, 0, g_menu_pending_start_x, g_menu_pending_start_y);
+        sv_overlay_haptic_light();
+    }
+}
+
 static void handle_finger_event(const SDL_Event *ev) {
     uint32_t now = SDL_GetTicks();
     if (ev->type == SDL_FINGERDOWN) {
@@ -1281,8 +1328,20 @@ static void handle_finger_event(const SDL_Event *ev) {
             g_pinch_active = 0;
             g_two_finger_scroll_accum = 0.0f;
             g_two_finger_tap_candidate = 0;
-            // Direct single-finger mouse down for universal UI / menu / toolbar interaction.
-            sv_input_push_mouse_button(SDL_BUTTON_LEFT, 1, 0, ev->tfinger.x, ev->tfinger.y);
+            if (atomic_load_explicit(&g_menu_active, memory_order_acquire) != 0) {
+                // Inside item/inventory/chest/shop menus: defer Left-Click until quick lift (< 260ms)
+                // or drag (>= 0.015), so long-press can trigger clean Right-Click (1-by-1 pickup)
+                // without first grabbing the whole stack!
+                sv_input_push_mouse_move(ev->tfinger.x, ev->tfinger.y);
+                g_menu_pending_start_ticks = now;
+                g_menu_pending_start_x = ev->tfinger.x;
+                g_menu_pending_start_y = ev->tfinger.y;
+                atomic_store_explicit(&g_menu_pending_click, 1, memory_order_release);
+            } else {
+                atomic_store_explicit(&g_menu_pending_click, 0, memory_order_release);
+                // Direct single-finger mouse down for universal UI / menu / toolbar interaction.
+                sv_input_push_mouse_button(SDL_BUTTON_LEFT, 1, 0, ev->tfinger.x, ev->tfinger.y);
+            }
             if (g_touch_diag_budget > 0) {
                 g_touch_diag_budget--;
                 UIWindow *uiWin = sv_get_uikit_window(g_main_window);
@@ -1298,9 +1357,25 @@ static void handle_finger_event(const SDL_Event *ev) {
                         scene ? (long)scene.interfaceOrientation : -1L);
             }
         } else if (active == 2) {
+            int prev_pending = atomic_exchange_explicit(&g_menu_pending_click, 0, memory_order_acq_rel);
+            if (prev_pending == 3) {
+                sv_input_push_mouse_button(SDL_BUTTON_RIGHT, 0, 1, 0, 0);
+            }
             // Release left button so two-finger pinch/scroll or two-finger right-click doesn't drag.
             if (g_mouse_buttons & SDL_BUTTON_LMASK)
                 sv_input_push_mouse_button(SDL_BUTTON_LEFT, 0, 1, 0, 0);
+            // If finger 1 landed just before finger 2 (< 75ms), also clear any unconsumed
+            // 1-frame left-click latch so two-finger taps don't accidentally left-click first.
+            for (int i = 0; i < MAX_FINGERS; i++) {
+                if (g_fingers[i].active && g_fingers[i].id != ev->tfinger.fingerId) {
+                    if ((now - g_fingers[i].down_ticks) < 75u) {
+                        pthread_mutex_lock(&g_input_lock);
+                        g_mouse_latch_mask &= ~SDL_BUTTON(SDL_BUTTON_LEFT);
+                        pthread_mutex_unlock(&g_input_lock);
+                    }
+                    break;
+                }
+            }
             g_pinch_active = 1;
             g_pinch_last_dist = two_finger_dist();
             g_two_finger_last_mid_y = two_finger_mid_y();
@@ -1317,17 +1392,28 @@ static void handle_finger_event(const SDL_Event *ev) {
 
         int active = count_active_fingers();
         if (active == 1 && !g_pinch_active) {
-            // Filter fingertip micro-jitter during quick taps (< 160ms & < 0.008 normalized)
-            // so tapping small Toolbar / Inventory / Menu buttons never drifts off-target.
-            if (!g_fingers[slot].moved_beyond_deadzone) {
-                float move_dist = hypotf(ev->tfinger.x - g_fingers[slot].start_x, ev->tfinger.y - g_fingers[slot].start_y);
-                uint32_t held_ms = now - g_fingers[slot].down_ticks;
-                if (move_dist >= 0.008f || held_ms >= 160u) {
+            int pending = atomic_load_explicit(&g_menu_pending_click, memory_order_acquire);
+            if (pending == 1) {
+                float drag_dist = hypotf(ev->tfinger.x - g_menu_pending_start_x, ev->tfinger.y - g_menu_pending_start_y);
+                if (drag_dist >= 0.015f) {
+                    atomic_store_explicit(&g_menu_pending_click, 2, memory_order_release);
                     g_fingers[slot].moved_beyond_deadzone = 1;
+                    sv_input_push_mouse_button(SDL_BUTTON_LEFT, 1, 0, g_menu_pending_start_x, g_menu_pending_start_y);
+                    sv_input_push_mouse_move(ev->tfinger.x, ev->tfinger.y);
                 }
-            }
-            if (g_fingers[slot].moved_beyond_deadzone) {
-                sv_input_push_mouse_move(ev->tfinger.x, ev->tfinger.y);
+            } else {
+                // Filter fingertip micro-jitter during quick taps (< 160ms & < 0.008 normalized)
+                // so tapping small Toolbar / Inventory / Menu buttons never drifts off-target.
+                if (!g_fingers[slot].moved_beyond_deadzone) {
+                    float move_dist = hypotf(ev->tfinger.x - g_fingers[slot].start_x, ev->tfinger.y - g_fingers[slot].start_y);
+                    uint32_t held_ms = now - g_fingers[slot].down_ticks;
+                    if (move_dist >= 0.008f || held_ms >= 160u) {
+                        g_fingers[slot].moved_beyond_deadzone = 1;
+                    }
+                }
+                if (g_fingers[slot].moved_beyond_deadzone) {
+                    sv_input_push_mouse_move(ev->tfinger.x, ev->tfinger.y);
+                }
             }
         } else if (active >= 2 && g_pinch_active) {
             float d = two_finger_dist();
@@ -1380,19 +1466,32 @@ static void handle_finger_event(const SDL_Event *ev) {
             }
             g_two_finger_tap_candidate = 0;
         } else if (!g_pinch_active && remaining == 0) {
-            if (moved) {
-                sv_input_push_mouse_move(cx, cy);
-            }
-            if (g_mouse_buttons & SDL_BUTTON_LMASK)
-                sv_input_push_mouse_button(SDL_BUTTON_LEFT, 0, 1, 0, 0);
-            float move_dist = hypotf(cx - sx, cy - sy);
-            if (dt < 320 && move_dist < 0.045f) {
-                float tap_x = moved ? cx : sx;
-                float tap_y = moved ? cy : sy;
-                tap_push(tap_x * (float)g_drawable_w, tap_y * (float)g_drawable_h, 1);
+            int pending = atomic_exchange_explicit(&g_menu_pending_click, 0, memory_order_acq_rel);
+            if (pending == 1) {
+                int use_right = (atomic_load_explicit(&g_menu_right_tap_mode, memory_order_acquire) != 0);
+                int btn = use_right ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+                sv_input_push_mouse_button(btn, 1, 0, g_menu_pending_start_x, g_menu_pending_start_y);
+                sv_input_push_mouse_button(btn, 0, 1, 0, 0);
+            } else if (pending == 3) {
+                if (moved)
+                    sv_input_push_mouse_move(cx, cy);
+                sv_input_push_mouse_button(SDL_BUTTON_RIGHT, 0, 1, 0, 0);
+            } else {
+                if (moved) {
+                    sv_input_push_mouse_move(cx, cy);
+                }
+                if (g_mouse_buttons & SDL_BUTTON_LMASK)
+                    sv_input_push_mouse_button(SDL_BUTTON_LEFT, 0, 1, 0, 0);
+                float move_dist = hypotf(cx - sx, cy - sy);
+                if (dt < 320 && move_dist < 0.045f) {
+                    float tap_x = moved ? cx : sx;
+                    float tap_y = moved ? cy : sy;
+                    tap_push(tap_x * (float)g_drawable_w, tap_y * (float)g_drawable_h, 1);
+                }
             }
         }
         if (remaining == 0) {
+            atomic_store_explicit(&g_menu_pending_click, 0, memory_order_release);
             g_pinch_active = 0;
             g_two_finger_scroll_accum = 0.0f;
             g_two_finger_tap_candidate = 0;
@@ -1998,6 +2097,9 @@ static int sv_SDL_PollEvent(SDL_Event *event) {
     if (atomic_load_explicit(&g_bounds_dirty, memory_order_acquire)) {
         sv_sync_window_and_drawable(g_main_window, 1);
     }
+
+    // 0.5. Convert resting menu finger holds (>= 260ms) to Right-Click even when no motion event arrives.
+    check_menu_long_press();
 
     // 1. Drain synthetic events from SwiftUI HUD / touch translation first.
     if (synth_pop(event))

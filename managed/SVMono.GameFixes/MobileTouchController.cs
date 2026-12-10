@@ -79,6 +79,9 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "sv_input_park_mouse_cursor")]
     private static extern void NativeParkMouseCursor();
 
+    [DllImport("__Internal", EntryPoint = "sv_touch_set_menu_active")]
+    private static extern void NativeSetMenuActive(int active);
+
     private const long Ticks60Hz = 166_667L;
     private const long Ticks120Hz = 83_333L;
 
@@ -200,6 +203,8 @@ public static class MobileTouchController
     private static object? lastTextSubscriber;
     private static int autoAttackCooldown;
     private static int frameTickCounter;
+    private static FieldInfo? gameMenuCurrentTabField;
+    private static int lastReportedMenuActive = -1;
     private static int visibleFramesDuringTransition;
     private static int prolongedBlackFrames;
     private static bool wasResigning;
@@ -816,14 +821,21 @@ public static class MobileTouchController
             //     and toolbar hit-state never stay stuck requiring a second tap on blank space.
             SyncTouchCursorLifecycle();
 
+            object? tickActiveMenu = getActiveMenuFast != null ? getActiveMenuFast() : activeMenuProp?.GetValue(null);
+            int menuActiveFlag = IsItemStackMenu(tickActiveMenu, curMode) ? 1 : 0;
+            if (menuActiveFlag != lastReportedMenuActive)
+            {
+                lastReportedMenuActive = menuActiveFlag;
+                NativeSetMenuActive(menuActiveFlag);
+            }
+
             // 4. Instant joystick override over stale Tap-to-Move + optional Tap-to-Move
             CancelTapToMoveIfJoystickActive();
             bool hasTap = NativePopTap(out float tx, out float ty, out int fingers) != 0;
             bool runAutoAttack = (frameTickCounter & 7) == 4 && NativeGetAutoAttack() != 0;
             if (hasTap || runAutoAttack)
             {
-                object? activeMenu = activeMenuProp?.GetValue(null);
-                if (activeMenu == null)
+                if (tickActiveMenu == null)
                 {
                     if (hasTap)
                     {
@@ -1528,6 +1540,43 @@ public static class MobileTouchController
                 break;
             }
         }
+    }
+
+    private static bool IsItemStackMenu(object? activeMenu, int curMode)
+    {
+        if (curMode != 3 || activeMenu == null)
+            return false;
+
+        string typeName = activeMenu.GetType().Name;
+        if (string.Equals(typeName, "GameMenu", StringComparison.Ordinal))
+        {
+            gameMenuCurrentTabField ??= activeMenu.GetType().GetField("currentTab", BindingFlags.Public | BindingFlags.Instance);
+            if (gameMenuCurrentTabField?.GetValue(activeMenu) is int tab)
+            {
+                // 0 = InventoryPage, 4 = CraftingPage (both support single-item right-click pickup/craft).
+                return tab == 0 || tab == 4;
+            }
+            return true;
+        }
+
+        if (string.Equals(typeName, "ItemGrabMenu", StringComparison.Ordinal)
+            || string.Equals(typeName, "ShopMenu", StringComparison.Ordinal)
+            || string.Equals(typeName, "ForgeMenu", StringComparison.Ordinal)
+            || string.Equals(typeName, "GeodeMenu", StringComparison.Ordinal)
+            || string.Equals(typeName, "TailoringMenu", StringComparison.Ordinal)
+            || string.Equals(typeName, "JunimoNoteMenu", StringComparison.Ordinal)
+            || string.Equals(typeName, "FieldOfficeMenu", StringComparison.Ordinal)
+            || string.Equals(typeName, "StorageFurniture", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return typeName.Contains("Chest", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Inventory", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Shop", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Storage", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Craft", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("ItemMenu", StringComparison.OrdinalIgnoreCase);
     }
 
     private static void SyncTouchCursorLifecycle()

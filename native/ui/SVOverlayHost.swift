@@ -96,6 +96,12 @@ final class SVOverlayState: ObservableObject {
         }
     }
     @Published var controllerConnected: Bool = false
+    @Published var isGameMenuActive: Bool = false
+    @Published var isMenuRightTapMode: Bool = false {
+        didSet {
+            sv_touch_set_menu_right_tap_mode(isMenuRightTapMode ? 1 : 0)
+        }
+    }
     @Published var showModHotkeys: Bool = true
     @Published var controlMode: Int = 0 { // 0=Hybrid, 1=VirtualPad, 2=TapToMove
         didSet {
@@ -828,5 +834,26 @@ public func sv_overlay_sync_view_scale(_ preset: Int32, _ customZoom: Float, _ c
             zoom: Double(customZoom),
             ui: Double(customUi)
         )
+    }
+}
+
+@_cdecl("sv_overlay_notify_menu_active")
+public func sv_overlay_notify_menu_active(_ active: Int32) {
+    let isActive = (active != 0)
+    DispatchQueue.main.async {
+        let state = SVOverlayState.shared
+        if state.isGameMenuActive != isActive {
+            state.isGameMenuActive = isActive
+        }
+        if !isActive && state.isMenuRightTapMode {
+            state.isMenuRightTapMode = false
+        }
+    }
+}
+
+@_cdecl("sv_overlay_haptic_light")
+public func sv_overlay_haptic_light() {
+    DispatchQueue.main.async {
+        SVTouchLayoutStore.shared.fireLightHaptic()
     }
 }

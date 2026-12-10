@@ -59,10 +59,48 @@ struct SVRootOverlayView: View {
                         .position(x: px, y: py)
                     }
 
-                    // Right-edge floating Stardew wood utility bar (Hide / Gear / FPS·RAM)
+                    // Right-edge floating Stardew wood utility bar (Single-item menu toggle / Hide / Gear / FPS·RAM)
                     HStack {
                         Spacer()
                         VStack(spacing: 8) {
+                            if state.isGameMenuActive {
+                                Button {
+                                    SVTouchLayoutStore.shared.fireLightHaptic()
+                                    state.isMenuRightTapMode.toggle()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: state.isMenuRightTapMode ? "1.circle.fill" : "hand.tap")
+                                            .font(.system(size: 11, weight: .bold))
+                                        Text(state.isMenuRightTapMode ? "单拿:开" : "单拿:关")
+                                            .font(.system(size: 11, weight: .bold))
+                                    }
+                                    .foregroundColor(
+                                        state.isMenuRightTapMode
+                                            ? Color(red: 0.96, green: 1.0, blue: 0.88)
+                                            : Color(red: 1.0, green: 0.94, blue: 0.80)
+                                    )
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule()
+                                            .fill(
+                                                state.isMenuRightTapMode
+                                                    ? Color(red: 0.14, green: 0.48, blue: 0.22).opacity(0.94)
+                                                    : Color(red: 0.25, green: 0.16, blue: 0.08).opacity(0.86)
+                                            )
+                                            .overlay(
+                                                Capsule().stroke(
+                                                    state.isMenuRightTapMode
+                                                        ? Color(red: 0.45, green: 0.95, blue: 0.55)
+                                                        : Color(red: 0.85, green: 0.65, blue: 0.30).opacity(0.75),
+                                                    lineWidth: state.isMenuRightTapMode ? 1.5 : 1.0
+                                                )
+                                            )
+                                    )
+                                }
+                                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                            }
+
                             Button {
                                 withAnimation(.easeInOut(duration: 0.18)) {
                                     state.isHudHidden.toggle()
