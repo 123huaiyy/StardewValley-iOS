@@ -1173,6 +1173,65 @@ static void sv_sb_append(SvStrBuf *sb, const char *s) {
     if (s) sv_sb_append_n(sb, s, strlen(s));
 }
 
+static int sv_sb_insert_before_last_brace(SvStrBuf *sb, const char *snippet) {
+    if (sb->oom || !sb->data || !snippet) return 0;
+    char *last_brace = strrchr(sb->data, '}');
+    if (!last_brace) return 0;
+    size_t prefix_len = (size_t)(last_brace - sb->data);
+    size_t snip_len = strlen(snippet);
+    size_t tail_len = sb->len - prefix_len;
+    if (sb->len + snip_len + 1 > sb->cap) {
+        size_t new_cap = sb->cap * 2;
+        while (new_cap < sb->len + snip_len + 1)
+            new_cap *= 2;
+        char *nb = (char *)realloc(sb->data, new_cap);
+        if (!nb) {
+            sb->oom = 1;
+            return 0;
+        }
+        sb->data = nb;
+        sb->cap = new_cap;
+    }
+    memmove(sb->data + prefix_len + snip_len, sb->data + prefix_len, tail_len + 1);
+    memcpy(sb->data + prefix_len, snippet, snip_len);
+    sb->len += snip_len;
+    return 1;
+}
+
+static void sv_sb_replace_from(SvStrBuf *sb, size_t start_offset, const char *needle, const char *repl) {
+    if (sb->oom || !sb->data || !needle || !repl || start_offset >= sb->len)
+        return;
+    size_t nlen = strlen(needle);
+    size_t rlen = strlen(repl);
+    if (nlen == 0) return;
+    SvStrBuf out;
+    sv_sb_init(&out, sb->len + 256);
+    if (out.oom) {
+        sb->oom = 1;
+        return;
+    }
+    sv_sb_append_n(&out, sb->data, start_offset);
+    const char *cur = sb->data + start_offset;
+    const char *end = sb->data + sb->len;
+    while (cur < end) {
+        const char *hit = strstr(cur, needle);
+        if (!hit) {
+            sv_sb_append_n(&out, cur, (size_t)(end - cur));
+            break;
+        }
+        sv_sb_append_n(&out, cur, (size_t)(hit - cur));
+        sv_sb_append_n(&out, repl, rlen);
+        cur = hit + nlen;
+    }
+    if (out.oom) {
+        free(out.data);
+        sb->oom = 1;
+        return;
+    }
+    free(sb->data);
+    *sb = out;
+}
+
 static void sv_sb_putc(SvStrBuf *sb, char c) {
     sv_sb_append_n(sb, &c, 1);
 }
@@ -1229,6 +1288,54 @@ typedef struct {
     char uniform_names[64][48];
     int uniform_count;
 } SvGlslScanInfo;
+
+static int sv_should_use_packed_depth_glsl(void);
+
+static int sv_detect_packed_depth_role(const char *src, int is_fragment_shader, const SvGlslScanInfo *info) {
+    if (!src || !info)
+        return 0;
+    if (!is_fragment_shader) {
+        if (strstr(src, "vs_o2.x =") != NULL &&
+            strstr(src, "* vs_v0.z;") != NULL &&
+            strstr(src, "gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;") != NULL &&
+            strstr(src, "vFrontColor") == NULL) {
+            return 1; // DynamicShader DepthVS
+        }
+        return 0;
+    }
+    if (!info->frag_data_mask && !info->has_dyn_frag_data &&
+        strstr(src, "2048.0") != NULL &&
+        strstr(src, "1024.0") != NULL &&
+        strstr(src, "4096.0") != NULL &&
+        strstr(src, "ps_oC0.x =") != NULL &&
+        strstr(src, "ps_oC0.yzw =") != NULL) {
+        return 2; // DynamicShader DepthPS
+    }
+    if (strstr(src, "uniform sampler2D ps_s1;") != NULL &&
+        strstr(src, "1024.0") != NULL &&
+        strstr(src, "0.125") != NULL &&
+        strstr(src, "0.0625") != NULL &&
+        strstr(src, "texture2D(ps_s1,") != NULL) {
+        int is_dof_reader = (strstr(src, "ps_s2") == NULL);
+        int is_extract_ps = (info->frag_data_mask == 0x3u &&
+                             strstr(src, "0.2126") != NULL &&
+                             strstr(src, "uniform sampler2D ps_s4;") != NULL &&
+                             strstr(src, "uniform sampler2D ps_s3;") == NULL);
+        if (is_dof_reader || is_extract_ps)
+            return 3; // DynamicShader EmissionPS / PreparePS / SceneLighting ExtractPS (ps_s1)
+    }
+    if (!info->frag_data_mask && !info->has_dyn_frag_data &&
+        strstr(src, "uniform sampler2D ps_s3;") != NULL &&
+        strstr(src, "uniform sampler2D ps_s7;") != NULL &&
+        strstr(src, "1024.0") != NULL &&
+        strstr(src, "0.125") != NULL &&
+        strstr(src, "0.0625") != NULL &&
+        strstr(src, "0.2126") != NULL &&
+        strstr(src, "texture2D(ps_s3,") != NULL) {
+        return 4; // DynamicShader ScreenComposite CompositePS (ps_s3)
+    }
+    return 0;
+}
 
 static int sv_is_declared_uniform(const SvGlslScanInfo *info, const char *tok, size_t len) {
     for (int i = 0; i < info->uniform_count; i++) {
@@ -1626,6 +1733,37 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
         "#define shadow2D(s,p) vec4(texture((s), (p)))\n"
         "#define gl_FragDepthEXT gl_FragDepth\n");
 
+    if (strstr(p, "log2") != NULL) {
+        sv_sb_append(&sb,
+            "float sv_safe_log2(float x) { return log2(max(x, 1e-10)); }\n"
+            "vec2 sv_safe_log2(vec2 x) { return log2(max(x, vec2(1e-10))); }\n"
+            "vec3 sv_safe_log2(vec3 x) { return log2(max(x, vec3(1e-10))); }\n"
+            "vec4 sv_safe_log2(vec4 x) { return log2(max(x, vec4(1e-10))); }\n"
+            "#define log2 sv_safe_log2\n");
+    }
+    if (strstr(p, "inversesqrt") != NULL) {
+        sv_sb_append(&sb,
+            "float sv_safe_invsqrt(float x) { return inversesqrt(max(x, 1e-12)); }\n"
+            "vec2 sv_safe_invsqrt(vec2 x) { return inversesqrt(max(x, vec2(1e-12))); }\n"
+            "vec3 sv_safe_invsqrt(vec3 x) { return inversesqrt(max(x, vec3(1e-12))); }\n"
+            "vec4 sv_safe_invsqrt(vec4 x) { return inversesqrt(max(x, vec4(1e-12))); }\n"
+            "#define inversesqrt sv_safe_invsqrt\n");
+    }
+
+    int packed_depth_role = sv_should_use_packed_depth_glsl()
+        ? sv_detect_packed_depth_role(p, is_fragment_shader, &info)
+        : 0;
+    if (packed_depth_role == 3 || packed_depth_role == 4) {
+        sv_sb_append(&sb,
+            "vec4 sv_unpack_depth_rgba8(sampler2D s, vec2 uv) {\n"
+            "    vec4 c = texture(s, uv);\n"
+            "    float b0 = floor(c.r * 255.0 + 0.5);\n"
+            "    float b1 = floor(c.g * 255.0 + 0.5);\n"
+            "    float b2 = floor(c.b * 255.0 + 0.5);\n"
+            "    return vec4(b0 * 65536.0 + b1 * 256.0 + b2, 0.0, 0.0, 1.0);\n"
+            "}\n");
+    }
+
     if (is_fragment_shader) {
         if (info.has_frag_color) {
             sv_sb_append(&sb, "layout(location = 0) out vec4 sv_FragColor;\n");
@@ -1641,6 +1779,8 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
             }
         }
     }
+
+    size_t body_offset = sb.len;
 
     int in_block_comment = 0;
     int in_io_decl = 0;
@@ -1681,12 +1821,37 @@ char *sv_sanitize_glsl_for_gles(const char *src, int is_fragment_shader) {
         cur = nl ? (nl + 1) : (cur + line_len);
     }
 
+    if (packed_depth_role == 1) {
+        sv_sb_insert_before_last_brace(&sb,
+            "\t{ float sv_d = max(vTexCoord1.x, 0.25); float sv_z01 = clamp(1.0 - 0.25 / sv_d, 0.0, 0.9999); gl_Position.z = (sv_z01 * 2.0 - 1.0) * gl_Position.w; }\n");
+    } else if (packed_depth_role == 2) {
+        sv_sb_insert_before_last_brace(&sb,
+            "\t{ float sv_v = clamp(floor(sv_FragColor.x + 0.5), 0.0, 16777215.0); float sv_b0 = floor(sv_v * (1.0 / 65536.0)); float sv_rem = sv_v - sv_b0 * 65536.0; float sv_b1 = floor(sv_rem * (1.0 / 256.0)); float sv_b2 = sv_rem - sv_b1 * 256.0; sv_FragColor = vec4(sv_b0 * (1.0 / 255.0), sv_b1 * (1.0 / 255.0), sv_b2 * (1.0 / 255.0), 1.0); }\n");
+    } else if (packed_depth_role == 3) {
+        sv_sb_replace_from(&sb, body_offset, "texture2D(ps_s1,", "sv_unpack_depth_rgba8(ps_s1,");
+    } else if (packed_depth_role == 4) {
+        sv_sb_replace_from(&sb, body_offset, "texture2D(ps_s3,", "sv_unpack_depth_rgba8(ps_s3,");
+    }
+
     if (sb.oom) {
         free(sb.data);
         return NULL;
     }
     return sb.data;
 }
+
+#ifdef SVMONO_GL_SHIM_TEST
+static int g_test_packed_depth_compat = 0;
+void sv_gl_set_packed_depth_compat(int enabled) {
+    g_test_packed_depth_compat = enabled ? 1 : 0;
+}
+int sv_gl_has_r32f_rt(void) {
+    return g_test_packed_depth_compat ? 0 : 1;
+}
+static int sv_should_use_packed_depth_glsl(void) {
+    return g_test_packed_depth_compat;
+}
+#endif
 
 #ifndef SVMONO_GL_SHIM_TEST
 
@@ -1823,6 +1988,8 @@ static int g_has_float_linear = 0;
 static int g_rgba32f_rt_ok = 0;
 static int g_rg32f_rt_ok = 0;
 static int g_r32f_rt_ok = 0;
+static int g_r32f_max_blend_ok = 0;
+static int g_force_packed_depth_override = -1; // -1 = auto from hardware probe
 
 // Persistent on-disk ETC2 texture pre-cache (Documents/svetc2_cache, bounded at 1280 MB for crisp 1x HD sheets).
 #define SV_ETC2_CACHE_MAX_BYTES (1280ULL * 1024ULL * 1024ULL)
@@ -1862,6 +2029,25 @@ void sv_gl_get_shader_compat_stats(int *out_translated, int *out_repaired, int *
     if (out_repaired) *out_repaired = atomic_load(&g_shaders_repaired);
     if (out_failed) *out_failed = atomic_load(&g_shaders_failed);
     if (out_rt_protected) *out_rt_protected = atomic_load(&g_rt_protected_count);
+}
+
+static void ensure_float_rt_caps_probed(void);
+
+__attribute__((visibility("default")))
+void sv_gl_set_packed_depth_compat(int enabled) {
+    g_force_packed_depth_override = enabled ? 1 : 0;
+}
+
+__attribute__((visibility("default")))
+int sv_gl_has_r32f_rt(void) {
+    ensure_float_rt_caps_probed();
+    return (g_r32f_rt_ok && g_r32f_max_blend_ok) ? 1 : 0;
+}
+
+static int sv_should_use_packed_depth_glsl(void) {
+    if (g_force_packed_depth_override >= 0)
+        return g_force_packed_depth_override;
+    return sv_gl_has_r32f_rt() ? 0 : 1;
 }
 
 static int sv_gl_get_max_tex_size(void) {
@@ -2981,6 +3167,7 @@ static void ensure_float_rt_caps_probed(void) {
     g_rg32f_rt_ok = probe_single_fbo_format(GL_RG32F, GL_RG, GL_FLOAT);
     g_r32f_rt_ok = probe_single_fbo_format(GL_R32F, GL_RED, GL_FLOAT);
     int r32f_blend_ok = g_r32f_rt_ok ? probe_r32f_max_blend() : 0;
+    g_r32f_max_blend_ok = r32f_blend_ok;
     int rgba16f_ok = probe_single_fbo_format(GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT);
     int rg16f_ok = probe_single_fbo_format(GL_RG16F, GL_RG, GL_HALF_FLOAT);
     int r16f_ok = probe_single_fbo_format(GL_R16F, GL_RED, GL_HALF_FLOAT);

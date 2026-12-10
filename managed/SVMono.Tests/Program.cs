@@ -249,6 +249,9 @@ try
     // 15. Thermal & frame-pacing suite: WaitForNextTickCore jitter snap / zero-drift debt settlement,
     //     kernel-sleep fallback (no SpinWait), and MonoGameTickPatcher Game.Tick IL rewrite & execution.
     TestThermalFramePacingSuite(tempRoot, fixesPath, Assert);
+
+    // 16. DynamicShader R32F packed depth -> hardware Depth24 + RGBA8 IL rewrite & execution test
+    TestDynamicShaderPackedDepthSuite(tempRoot, fakeGamePath, fixesPath, Assert);
 }
 finally
 {
@@ -1207,6 +1210,222 @@ static void TestThermalFramePacingSuite(string tempRoot, string fixesPath, Actio
             inGameMenuOptions: false, hudZoomButtonJustTapped: false, isSavingOrTransition: true, gameMode: 3)
         == MobileTouchController.ViewScaleSyncAction.None,
         "View-scale drift check waits safely during active save/transition");
+}
+
+static void TestDynamicShaderPackedDepthSuite(string tempRoot, string fakeGamePath, string fixesPath, Action<bool, string> assert)
+{
+    string dsDir = Path.Combine(tempRoot, "mods", "SyntheticDynamicShader");
+    Directory.CreateDirectory(dsDir);
+    string dsPath = Path.Combine(dsDir, "DynamicShader.dll");
+
+    using (var asm = AssemblyDefinition.CreateAssembly(
+        new AssemblyNameDefinition("DynamicShader", new Version(1, 1, 1, 0)),
+        "DynamicShader",
+        ModuleKind.Dll))
+    {
+        ModuleDefinition mod = asm.MainModule;
+        TypeReference objRef = mod.TypeSystem.Object;
+        MethodReference objCtor = mod.ImportReference(typeof(object).GetConstructor(Type.EmptyTypes)!);
+
+        // Minimal Microsoft.Xna.Framework.Graphics stubs matching MonoGame signatures
+        var dssType = new TypeDefinition("Microsoft.Xna.Framework.Graphics", "DepthStencilState",
+            TypeAttributes.Public | TypeAttributes.Class, objRef);
+        mod.Types.Add(dssType);
+        var dssCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+        var dssCtorIl = dssCtor.Body.GetILProcessor();
+        dssCtorIl.Emit(OpCodes.Ldarg_0); dssCtorIl.Emit(OpCodes.Call, objCtor); dssCtorIl.Emit(OpCodes.Ret);
+        dssType.Methods.Add(dssCtor);
+
+        FieldDefinition AddAutoProp(TypeDefinition td, string name, TypeReference ft)
+        {
+            var fld = new FieldDefinition("<" + name + ">k__BackingField", FieldAttributes.Private, ft);
+            td.Fields.Add(fld);
+            var prop = new PropertyDefinition(name, Mono.Cecil.PropertyAttributes.None, ft);
+            var getter = new MethodDefinition("get_" + name, MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.HideBySig, ft);
+            var gil = getter.Body.GetILProcessor();
+            gil.Emit(OpCodes.Ldarg_0); gil.Emit(OpCodes.Ldfld, fld); gil.Emit(OpCodes.Ret);
+            var setter = new MethodDefinition("set_" + name, MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.HideBySig, mod.TypeSystem.Void);
+            setter.Parameters.Add(new ParameterDefinition("value", ParameterAttributes.None, ft));
+            var sil = setter.Body.GetILProcessor();
+            sil.Emit(OpCodes.Ldarg_0); sil.Emit(OpCodes.Ldarg_1); sil.Emit(OpCodes.Stfld, fld); sil.Emit(OpCodes.Ret);
+            prop.GetMethod = getter; prop.SetMethod = setter;
+            td.Methods.Add(getter); td.Methods.Add(setter); td.Properties.Add(prop);
+            return fld;
+        }
+
+        AddAutoProp(dssType, "DepthBufferEnable", mod.TypeSystem.Boolean);
+        AddAutoProp(dssType, "DepthBufferWriteEnable", mod.TypeSystem.Boolean);
+        AddAutoProp(dssType, "DepthBufferFunction", mod.TypeSystem.Int32);
+
+        var bsType = new TypeDefinition("Microsoft.Xna.Framework.Graphics", "BlendState",
+            TypeAttributes.Public | TypeAttributes.Class, objRef);
+        mod.Types.Add(bsType);
+        var bsCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+        var bsCtorIl = bsCtor.Body.GetILProcessor();
+        bsCtorIl.Emit(OpCodes.Ldarg_0); bsCtorIl.Emit(OpCodes.Call, objCtor); bsCtorIl.Emit(OpCodes.Ret);
+        bsType.Methods.Add(bsCtor);
+        AddAutoProp(bsType, "ColorBlendFunction", mod.TypeSystem.Int32);
+        var fOpaque = new FieldDefinition("OpaqueValue", FieldAttributes.Private | FieldAttributes.Static, bsType);
+        bsType.Fields.Add(fOpaque);
+        var getOpaque = new MethodDefinition("get_Opaque", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.HideBySig, bsType);
+        var opIl = getOpaque.Body.GetILProcessor();
+        opIl.Emit(OpCodes.Ldsfld, fOpaque);
+        var notNull = opIl.Create(OpCodes.Ret);
+        opIl.Emit(OpCodes.Dup);
+        opIl.Emit(OpCodes.Brtrue_S, notNull);
+        opIl.Emit(OpCodes.Pop);
+        opIl.Emit(OpCodes.Newobj, bsCtor);
+        opIl.Emit(OpCodes.Stsfld, fOpaque);
+        opIl.Emit(OpCodes.Ldsfld, fOpaque);
+        opIl.Append(notNull);
+        bsType.Methods.Add(getOpaque);
+        bsType.Properties.Add(new PropertyDefinition("Opaque", Mono.Cecil.PropertyAttributes.None, bsType) { GetMethod = getOpaque });
+
+        var rtType = new TypeDefinition("Microsoft.Xna.Framework.Graphics", "RenderTarget2D",
+            TypeAttributes.Public | TypeAttributes.Class, objRef);
+        mod.Types.Add(rtType);
+        var rtFmtFld = new FieldDefinition("CreatedFormat", FieldAttributes.Public, mod.TypeSystem.Int32);
+        var rtDepthFld = new FieldDefinition("CreatedDepth", FieldAttributes.Public, mod.TypeSystem.Int32);
+        rtType.Fields.Add(rtFmtFld);
+        rtType.Fields.Add(rtDepthFld);
+        var rtCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+        for (int p = 0; p < 8; p++)
+            rtCtor.Parameters.Add(new ParameterDefinition("p" + p, ParameterAttributes.None, p == 0 ? objRef : mod.TypeSystem.Int32));
+        var rtIl = rtCtor.Body.GetILProcessor();
+        rtIl.Emit(OpCodes.Ldarg_0); rtIl.Emit(OpCodes.Call, objCtor);
+        rtIl.Emit(OpCodes.Ldarg_0); rtIl.Emit(OpCodes.Ldarg, rtCtor.Parameters[4]); rtIl.Emit(OpCodes.Stfld, rtFmtFld);
+        rtIl.Emit(OpCodes.Ldarg_0); rtIl.Emit(OpCodes.Ldarg, rtCtor.Parameters[5]); rtIl.Emit(OpCodes.Stfld, rtDepthFld);
+        rtIl.Emit(OpCodes.Ret);
+        rtType.Methods.Add(rtCtor);
+
+        var gdType = new TypeDefinition("Microsoft.Xna.Framework.Graphics", "GraphicsDevice",
+            TypeAttributes.Public | TypeAttributes.Class, objRef);
+        mod.Types.Add(gdType);
+        var gdCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+        var gdIl = gdCtor.Body.GetILProcessor(); gdIl.Emit(OpCodes.Ldarg_0); gdIl.Emit(OpCodes.Call, objCtor); gdIl.Emit(OpCodes.Ret);
+        gdType.Methods.Add(gdCtor);
+        var lastClearFld = new FieldDefinition("LastClearOptions", FieldAttributes.Public, mod.TypeSystem.Int32);
+        var lastBlendFld = new FieldDefinition("LastBlend", FieldAttributes.Public, bsType);
+        gdType.Fields.Add(lastClearFld);
+        gdType.Fields.Add(lastBlendFld);
+        var gdClear = new MethodDefinition("Clear", MethodAttributes.Public | MethodAttributes.HideBySig, mod.TypeSystem.Void);
+        gdClear.Parameters.Add(new ParameterDefinition("options", ParameterAttributes.None, mod.TypeSystem.Int32));
+        gdClear.Parameters.Add(new ParameterDefinition("color", ParameterAttributes.None, mod.TypeSystem.Int32));
+        gdClear.Parameters.Add(new ParameterDefinition("depth", ParameterAttributes.None, mod.TypeSystem.Single));
+        gdClear.Parameters.Add(new ParameterDefinition("stencil", ParameterAttributes.None, mod.TypeSystem.Int32));
+        var gdcIl = gdClear.Body.GetILProcessor();
+        gdcIl.Emit(OpCodes.Ldarg_0); gdcIl.Emit(OpCodes.Ldarg_1); gdcIl.Emit(OpCodes.Stfld, lastClearFld); gdcIl.Emit(OpCodes.Ret);
+        gdType.Methods.Add(gdClear);
+        var gdSetBlend = new MethodDefinition("set_BlendState", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName, mod.TypeSystem.Void);
+        gdSetBlend.Parameters.Add(new ParameterDefinition("value", ParameterAttributes.None, bsType));
+        var gdsIl = gdSetBlend.Body.GetILProcessor();
+        gdsIl.Emit(OpCodes.Ldarg_0); gdsIl.Emit(OpCodes.Ldarg_1); gdsIl.Emit(OpCodes.Stfld, lastBlendFld); gdsIl.Emit(OpCodes.Ret);
+        gdType.Methods.Add(gdSetBlend);
+
+        var dofType = new TypeDefinition("DynamicShader.Core.Rendering", "DepthOfFieldRenderer",
+            TypeAttributes.Public | TypeAttributes.Class, objRef);
+        mod.Types.Add(dofType);
+        var dofCtor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+        var dofCtorIl = dofCtor.Body.GetILProcessor(); dofCtorIl.Emit(OpCodes.Ldarg_0); dofCtorIl.Emit(OpCodes.Call, objCtor); dofCtorIl.Emit(OpCodes.Ret);
+        dofType.Methods.Add(dofCtor);
+
+        var fDepth = new FieldDefinition("_depth", FieldAttributes.Public, rtType);
+        var fMark = new FieldDefinition("MarkStanding", FieldAttributes.Public | FieldAttributes.Static, dssType);
+        var fGround = new FieldDefinition("GroundBehindStanding", FieldAttributes.Public | FieldAttributes.Static, dssType);
+        var fMaxBlend = new FieldDefinition("MaxBlend", FieldAttributes.Public | FieldAttributes.Static, bsType);
+        dofType.Fields.Add(fDepth);
+        dofType.Fields.Add(fMark);
+        dofType.Fields.Add(fGround);
+        dofType.Fields.Add(fMaxBlend);
+
+        var cctor = new MethodDefinition(".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+        var ccIl = cctor.Body.GetILProcessor();
+        ccIl.Emit(OpCodes.Newobj, dssCtor);
+        ccIl.Emit(OpCodes.Dup); ccIl.Emit(OpCodes.Ldc_I4_0); ccIl.Emit(OpCodes.Callvirt, dssType.Methods.First(m => m.Name == "set_DepthBufferEnable"));
+        ccIl.Emit(OpCodes.Stsfld, fMark);
+        ccIl.Emit(OpCodes.Newobj, dssCtor);
+        ccIl.Emit(OpCodes.Dup); ccIl.Emit(OpCodes.Ldc_I4_0); ccIl.Emit(OpCodes.Callvirt, dssType.Methods.First(m => m.Name == "set_DepthBufferEnable"));
+        ccIl.Emit(OpCodes.Stsfld, fGround);
+        ccIl.Emit(OpCodes.Newobj, bsCtor);
+        ccIl.Emit(OpCodes.Dup); ccIl.Emit(OpCodes.Ldc_I4_4); ccIl.Emit(OpCodes.Callvirt, bsType.Methods.First(m => m.Name == "set_ColorBlendFunction"));
+        ccIl.Emit(OpCodes.Stsfld, fMaxBlend);
+        ccIl.Emit(OpCodes.Ret);
+        dofType.Methods.Add(cctor);
+
+        var ensureTargets = new MethodDefinition("EnsureTargets", MethodAttributes.Public | MethodAttributes.HideBySig, mod.TypeSystem.Void);
+        ensureTargets.Parameters.Add(new ParameterDefinition("device", ParameterAttributes.None, gdType));
+        var etIl = ensureTargets.Body.GetILProcessor();
+        etIl.Emit(OpCodes.Ldarg_0);
+        etIl.Emit(OpCodes.Ldarg_1);
+        etIl.Emit(OpCodes.Ldc_I4, 640);
+        etIl.Emit(OpCodes.Ldc_I4, 360);
+        etIl.Emit(OpCodes.Ldc_I4_0);
+        etIl.Emit(OpCodes.Ldc_I4_S, (sbyte)13); // SurfaceFormat.Single
+        etIl.Emit(OpCodes.Ldc_I4_3);           // DepthFormat.Depth24Stencil8
+        etIl.Emit(OpCodes.Ldc_I4_0);
+        etIl.Emit(OpCodes.Ldc_I4_1);
+        etIl.Emit(OpCodes.Newobj, rtCtor);
+        etIl.Emit(OpCodes.Stfld, fDepth);
+        etIl.Emit(OpCodes.Ret);
+        dofType.Methods.Add(ensureTargets);
+
+        var drawDepth = new MethodDefinition("DrawDepth", MethodAttributes.Public | MethodAttributes.HideBySig, mod.TypeSystem.Void);
+        drawDepth.Parameters.Add(new ParameterDefinition("device", ParameterAttributes.None, gdType));
+        var ddIl = drawDepth.Body.GetILProcessor();
+        ddIl.Emit(OpCodes.Ldarg_1);
+        ddIl.Emit(OpCodes.Ldc_I4_5); // Target | Stencil
+        ddIl.Emit(OpCodes.Ldc_I4_0);
+        ddIl.Emit(OpCodes.Ldc_R4, 1.0f);
+        ddIl.Emit(OpCodes.Ldc_I4_0);
+        ddIl.Emit(OpCodes.Callvirt, gdClear);
+        ddIl.Emit(OpCodes.Ldarg_1);
+        ddIl.Emit(OpCodes.Ldsfld, fMaxBlend);
+        ddIl.Emit(OpCodes.Callvirt, gdSetBlend);
+        ddIl.Emit(OpCodes.Ret);
+        dofType.Methods.Add(drawDepth);
+
+        asm.Write(dsPath);
+    }
+
+    CompatRewriteResult rw = ModCompatRewriter.PrepareAssembly("Synthetic.DynamicShader", dsPath, fakeGamePath, fixesPath);
+    assert(rw.WasRewritten && rw.RewriteCount >= 5,
+        $"ModCompatRewriter rewrote DynamicShader DepthOfFieldRenderer ({rw.RewriteCount} edits)");
+
+    CompatGraphicsShims.SetPackedRgba8DepthForTesting(true);
+    try
+    {
+        Assembly dsAsm = Assembly.LoadFrom(rw.LoadedPath);
+        Type dofRt = dsAsm.GetType("DynamicShader.Core.Rendering.DepthOfFieldRenderer")!;
+        Type gdRt = dsAsm.GetType("Microsoft.Xna.Framework.Graphics.GraphicsDevice")!;
+        object dofInst = Activator.CreateInstance(dofRt)!;
+        object gdInst = Activator.CreateInstance(gdRt)!;
+
+        dofRt.GetMethod("EnsureTargets")!.Invoke(dofInst, new[] { gdInst });
+        object depthRt = dofRt.GetField("_depth")!.GetValue(dofInst)!;
+        int fmt = (int)depthRt.GetType().GetField("CreatedFormat")!.GetValue(depthRt)!;
+        int dFmt = (int)depthRt.GetType().GetField("CreatedDepth")!.GetValue(depthRt)!;
+        assert(fmt == 0 && dFmt == 3, $"Packed depth mode creates RGBA8 (0) + Depth24Stencil8 (3) RT (got fmt={fmt}, depth={dFmt})");
+
+        object mark = dofRt.GetField("MarkStanding")!.GetValue(null)!;
+        object ground = dofRt.GetField("GroundBehindStanding")!.GetValue(null)!;
+        bool markDepth = (bool)mark.GetType().GetProperty("DepthBufferEnable")!.GetValue(mark)!;
+        int markFn = (int)mark.GetType().GetProperty("DepthBufferFunction")!.GetValue(mark)!;
+        bool gndDepth = (bool)ground.GetType().GetProperty("DepthBufferEnable")!.GetValue(ground)!;
+        assert(markDepth && markFn == 3 && gndDepth,
+            $"MarkStanding & GroundBehindStanding switched to hardware Depth24 LessEqual (mark={markDepth}/{markFn}, gnd={gndDepth})");
+
+        dofRt.GetMethod("DrawDepth")!.Invoke(dofInst, new[] { gdInst });
+        int clearOpts = (int)gdRt.GetField("LastClearOptions")!.GetValue(gdInst)!;
+        object lastBlend = gdRt.GetField("LastBlend")!.GetValue(gdInst)!;
+        object maxBlend = dofRt.GetField("MaxBlend")!.GetValue(null)!;
+        int maxFn = (int)maxBlend.GetType().GetProperty("ColorBlendFunction")!.GetValue(maxBlend)!;
+        assert(clearOpts == 7 && !ReferenceEquals(lastBlend, maxBlend) && maxFn == 4,
+            $"DrawDepth clears DepthBuffer (7) and uses Opaque while preserving MaxBlend (4) for R8 shadows");
+    }
+    finally
+    {
+        CompatGraphicsShims.SetPackedRgba8DepthForTesting(null);
+    }
 }
 
 public class FakeContentManagerBase

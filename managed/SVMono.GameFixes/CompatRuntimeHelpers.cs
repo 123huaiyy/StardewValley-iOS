@@ -587,6 +587,94 @@ public static class CompatGraphicsShims
     [DllImport("__Internal", EntryPoint = "sv_gl_get_shader_compat_stats")]
     private static extern void NativeGetShaderCompatStats(out int translated, out int repaired, out int failed, out int rtProtected);
 
+    [DllImport("__Internal", EntryPoint = "sv_gl_has_r32f_rt")]
+    private static extern int NativeHasR32FRenderTarget();
+
+    private static int r32fRtSupportCached = -1; // -1=unprobed, 0=unsupported, 1=supported
+    private static bool? packedDepthTestOverride;
+
+    public static void SetPackedRgba8DepthForTesting(bool? force)
+    {
+        packedDepthTestOverride = force;
+    }
+
+    public static bool NeedsPackedRgba8Depth()
+    {
+        if (packedDepthTestOverride.HasValue)
+            return packedDepthTestOverride.Value;
+        if (!OperatingSystem.IsIOS())
+            return false;
+        int v = Volatile.Read(ref r32fRtSupportCached);
+        if (v < 0)
+        {
+            try { v = NativeHasR32FRenderTarget() != 0 ? 1 : 0; }
+            catch { v = 0; }
+            Volatile.Write(ref r32fRtSupportCached, v);
+        }
+        return v == 0;
+    }
+
+    /// <summary>
+    /// Returns SurfaceFormat.Color (0, RGBA8) when GL_R32F render targets or GL_MAX float blending
+    /// are unsupported (e.g. Apple iOS EAGL GLES 3.0), or SurfaceFormat.Single (13) otherwise.
+    /// </summary>
+    public static int GetPackedDepthSurfaceFormat()
+    {
+        return NeedsPackedRgba8Depth() ? 0 : 13;
+    }
+
+    /// <summary>
+    /// Returns ClearOptions.Target | ClearOptions.DepthBuffer | ClearOptions.Stencil (7) when
+    /// hardware Depth24 resolves DynamicShader's packed RGBA8 depth buffer, or Target | Stencil (5).
+    /// </summary>
+    public static int GetPackedDepthClearOptions()
+    {
+        return NeedsPackedRgba8Depth() ? 7 : 5;
+    }
+
+    /// <summary>
+    /// Configures DepthStencilState (MarkStanding / GroundBehindStanding) to enable hardware
+    /// Depth24 LessEqual testing when R32F GL_MAX blending is unavailable.
+    /// </summary>
+    public static void ConfigurePackedDepthStencilState(object? depthStencilState)
+    {
+        if (depthStencilState == null || !NeedsPackedRgba8Depth())
+            return;
+        try
+        {
+            Type t = depthStencilState.GetType();
+            t.GetProperty("DepthBufferEnable")?.SetValue(depthStencilState, true);
+            t.GetProperty("DepthBufferWriteEnable")?.SetValue(depthStencilState, true);
+            PropertyInfo? fnProp = t.GetProperty("DepthBufferFunction");
+            if (fnProp != null)
+            {
+                object lessEqual = Enum.ToObject(fnProp.PropertyType, 3); // CompareFunction.LessEqual
+                fnProp.SetValue(depthStencilState, lessEqual);
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Returns BlendState.Opaque when hardware Depth24 resolves packed RGBA8 depth, preserving
+    /// MaxBlend untouched for R8 shadow masks.
+    /// </summary>
+    public static object? GetPackedDepthBlendState(object? defaultMaxBlend)
+    {
+        if (defaultMaxBlend == null || !NeedsPackedRgba8Depth())
+            return defaultMaxBlend;
+        try
+        {
+            return defaultMaxBlend.GetType()
+                .GetProperty("Opaque", BindingFlags.Public | BindingFlags.Static)?
+                .GetValue(null) ?? defaultMaxBlend;
+        }
+        catch
+        {
+            return defaultMaxBlend;
+        }
+    }
+
     public static void SyncShaderRepairSetting()
     {
         if (!OperatingSystem.IsIOS())

@@ -29,6 +29,8 @@ void sv_gl_set_auto_repair_shaders(int enabled);
 int sv_gl_get_auto_repair_shaders(void);
 void sv_gl_mark_render_target(uint32_t tex_id);
 void sv_gl_get_shader_compat_stats(int *out_translated, int *out_repaired, int *out_failed, int *out_rt_protected);
+int sv_gl_has_r32f_rt(void);
+void sv_gl_set_packed_depth_compat(int enabled);
 
 // Intercepted SDL_GL_GetProcAddress entry point for MonoGame DesktopGL -> iOS OpenGL ES 3.0.
 void *sv_gl_get_proc_address(const char *proc_name);

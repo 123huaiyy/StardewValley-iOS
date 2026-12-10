@@ -31,7 +31,7 @@ public sealed class CompatRewriteResult
 /// </summary>
 public static class ModCompatRewriter
 {
-    public const int EngineVersion = 6;
+    public const int EngineVersion = 7;
 
     private static readonly object GameModuleSync = new();
     private static ModuleDefinition? cachedGameModule;
@@ -209,6 +209,7 @@ public static class ModCompatRewriter
             edits += UnifyHarmonyReferences(modModule, result);
             edits += RewritePInvokes(modModule, result);
             edits += RewriteCrossPlatformIoAndDesktop(modModule, fixesModule, result);
+            edits += RewriteDynamicShaderPackedDepth(modModule, fixesModule, result);
             if (gameModule != null)
             {
                 edits += AdaptInheritanceAndOverrides(modModule, gameModule, hostModules, result);
@@ -643,6 +644,165 @@ public static class ModCompatRewriter
                     method.Body.OptimizeMacros();
             }
         }
+        return edits;
+    }
+
+    // ---- Pass 3b: DynamicShader R32F Packed Depth -> Hardware Depth24 + RGBA8 on GLES 3.0 ----
+
+    private static bool TryGetLdcI4(Instruction ins, out int value)
+    {
+        if (ins.OpCode == OpCodes.Ldc_I4 && ins.Operand is int iv) { value = iv; return true; }
+        if (ins.OpCode == OpCodes.Ldc_I4_S && ins.Operand is sbyte sb) { value = sb; return true; }
+        if (ins.OpCode == OpCodes.Ldc_I4_0) { value = 0; return true; }
+        if (ins.OpCode == OpCodes.Ldc_I4_1) { value = 1; return true; }
+        if (ins.OpCode == OpCodes.Ldc_I4_2) { value = 2; return true; }
+        if (ins.OpCode == OpCodes.Ldc_I4_3) { value = 3; return true; }
+        if (ins.OpCode == OpCodes.Ldc_I4_4) { value = 4; return true; }
+        if (ins.OpCode == OpCodes.Ldc_I4_5) { value = 5; return true; }
+        if (ins.OpCode == OpCodes.Ldc_I4_6) { value = 6; return true; }
+        if (ins.OpCode == OpCodes.Ldc_I4_7) { value = 7; return true; }
+        if (ins.OpCode == OpCodes.Ldc_I4_8) { value = 8; return true; }
+        value = 0;
+        return false;
+    }
+
+    private static int RewriteDynamicShaderPackedDepth(
+        ModuleDefinition modModule,
+        ModuleDefinition fixesModule,
+        CompatRewriteResult result)
+    {
+        TypeDefinition? dofType = modModule.GetType("DynamicShader.Core.Rendering.DepthOfFieldRenderer");
+        if (dofType == null)
+            return 0;
+
+        TypeDefinition? shimsType = fixesModule.GetType("SVMono.GameFixes.CompatGraphicsShims");
+        if (shimsType == null)
+            return 0;
+
+        MethodDefinition? getFmtDef = FindMethod(shimsType, "GetPackedDepthSurfaceFormat", 0);
+        MethodDefinition? getClearDef = FindMethod(shimsType, "GetPackedDepthClearOptions", 0);
+        MethodDefinition? cfgDssDef = FindMethod(shimsType, "ConfigurePackedDepthStencilState", 1);
+        MethodDefinition? getBlendDef = FindMethod(shimsType, "GetPackedDepthBlendState", 1);
+        if (getFmtDef == null || getClearDef == null || cfgDssDef == null || getBlendDef == null)
+            return 0;
+
+        MethodReference getFmt = modModule.ImportReference(getFmtDef);
+        MethodReference getClear = modModule.ImportReference(getClearDef);
+        MethodReference cfgDss = modModule.ImportReference(cfgDssDef);
+        MethodReference getBlend = modModule.ImportReference(getBlendDef);
+
+        int edits = 0;
+
+        // 1. EnsureTargets: SurfaceFormat.Single (13) -> GetPackedDepthSurfaceFormat() for _depth RT
+        MethodDefinition? ensureTargets = dofType.Methods.FirstOrDefault(m => m.Name == "EnsureTargets" && m.HasBody);
+        if (ensureTargets != null)
+        {
+            ensureTargets.Body.SimplifyMacros();
+            var instrs = ensureTargets.Body.Instructions;
+            bool modified = false;
+            for (int i = 4; i + 1 < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Newobj &&
+                    instrs[i].Operand is MethodReference ctor &&
+                    ctor.DeclaringType.FullName == "Microsoft.Xna.Framework.Graphics.RenderTarget2D" &&
+                    ctor.Parameters.Count == 8 &&
+                    instrs[i + 1].OpCode == OpCodes.Stfld &&
+                    instrs[i + 1].Operand is FieldReference fld &&
+                    fld.Name == "_depth" &&
+                    TryGetLdcI4(instrs[i - 4], out int fmtVal) && fmtVal == 13 &&
+                    TryGetLdcI4(instrs[i - 3], out int depthVal) && depthVal == 3)
+                {
+                    instrs[i - 4].OpCode = OpCodes.Call;
+                    instrs[i - 4].Operand = getFmt;
+                    edits++;
+                    modified = true;
+                    break;
+                }
+            }
+            if (modified)
+                ensureTargets.Body.OptimizeMacros();
+        }
+
+        // 2. .cctor: enable hardware Depth24 LessEqual on MarkStanding & GroundBehindStanding
+        //    (leave MaxBlend untouched so DrawShadowMask on GL_R8 keeps GL_MAX blending!).
+        MethodDefinition? cctor = dofType.Methods.FirstOrDefault(m => m.Name == ".cctor" && m.HasBody);
+        if (cctor != null)
+        {
+            cctor.Body.SimplifyMacros();
+            ILProcessor il = cctor.Body.GetILProcessor();
+            var instrs = cctor.Body.Instructions;
+            bool modified = false;
+            for (int i = 0; i < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Stsfld &&
+                    instrs[i].Operand is FieldReference sfld &&
+                    (sfld.Name == "MarkStanding" || sfld.Name == "GroundBehindStanding"))
+                {
+                    Instruction target = instrs[i];
+                    il.InsertBefore(target, il.Create(OpCodes.Dup));
+                    il.InsertBefore(target, il.Create(OpCodes.Call, cfgDss));
+                    i += 2;
+                    edits++;
+                    modified = true;
+                }
+            }
+            if (modified)
+                cctor.Body.OptimizeMacros();
+        }
+
+        // 3. DrawDepth: clear DepthBuffer too (7 vs 5) and swap MaxBlend -> BlendState.Opaque
+        MethodDefinition? drawDepth = dofType.Methods.FirstOrDefault(m => m.Name == "DrawDepth" && m.HasBody);
+        if (drawDepth != null)
+        {
+            drawDepth.Body.SimplifyMacros();
+            ILProcessor il = drawDepth.Body.GetILProcessor();
+            var instrs = drawDepth.Body.Instructions;
+            bool modified = false;
+            for (int i = 0; i < instrs.Count; i++)
+            {
+                if (TryGetLdcI4(instrs[i], out int clearVal) && clearVal == 5)
+                {
+                    bool hitsClear = false;
+                    for (int k = i + 1; k < instrs.Count && k <= i + 6; k++)
+                    {
+                        if ((instrs[k].OpCode == OpCodes.Callvirt || instrs[k].OpCode == OpCodes.Call) &&
+                            instrs[k].Operand is MethodReference cm &&
+                            cm.Name == "Clear" &&
+                            cm.Parameters.Count == 4)
+                        {
+                            hitsClear = true;
+                            break;
+                        }
+                    }
+                    if (hitsClear)
+                    {
+                        instrs[i].OpCode = OpCodes.Call;
+                        instrs[i].Operand = getClear;
+                        edits++;
+                        modified = true;
+                    }
+                }
+                else if (instrs[i].OpCode == OpCodes.Ldsfld &&
+                         instrs[i].Operand is FieldReference bfld &&
+                         bfld.Name == "MaxBlend")
+                {
+                    Instruction after = instrs[i];
+                    Instruction callGet = il.Create(OpCodes.Call, getBlend);
+                    Instruction cast = il.Create(OpCodes.Castclass, bfld.FieldType);
+                    il.InsertAfter(after, callGet);
+                    il.InsertAfter(callGet, cast);
+                    i += 2;
+                    edits++;
+                    modified = true;
+                }
+            }
+            if (modified)
+                drawDepth.Body.OptimizeMacros();
+        }
+
+        if (edits > 0)
+            AddUnique(result.Actions, "适配 DynamicShader R32F 深度目标为 GLES 3.0 硬件 Depth24 + RGBA8 24位打包深度");
+
         return edits;
     }
 

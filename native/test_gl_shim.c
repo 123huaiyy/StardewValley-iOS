@@ -505,6 +505,66 @@ int main(void) {
     check(sv_gl_choose_downsample_scale_for_mode(2, 2000, 5000, 3800, 16384) == 4,
           "Mode 2 (Memory Saver): giant sheets still 4x-downsample for 500+ mod packs");
 
+    // 16. GLSL NaN guards (sv_safe_log2 / sv_safe_invsqrt) and DynamicShader packed RGBA8 depth compat
+    sv_gl_set_packed_depth_compat(1);
+    const char *ds_depth_vs =
+        "#ifdef GL_ES\nprecision highp float;\n#endif\n"
+        "uniform vec4 vs_uniforms_vec4[5];\nuniform vec4 posFixup;\n"
+        "const vec4 vs_c5 = vec4(1.0, 0.0, -2.0, 0.0);\n"
+        "#define vs_c0 vs_uniforms_vec4[0]\n"
+        "attribute vec4 vs_v0;\n#define vs_o0 gl_Position\n"
+        "varying vec4 vTexCoord1;\n#define vs_o2 vTexCoord1\n"
+        "void main() {\n"
+        "  vs_o2.x = vs_c5.z * vs_v0.z;\n"
+        "  gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;\n"
+        "}\n";
+    char *tds_vs = sv_sanitize_glsl_for_gles(ds_depth_vs, 0);
+    check(tds_vs != NULL &&
+          strstr(tds_vs, "sv_z01 = clamp(1.0 - 0.25 / sv_d") != NULL &&
+          strstr(tds_vs, "gl_Position.z = (sv_z01 * 2.0 - 1.0) * gl_Position.w;") != NULL,
+          "DynamicShader DepthVS writes monotonic hardware Depth24 Z when R32F unavailable");
+    free(tds_vs);
+
+    const char *ds_depth_ps =
+        "#ifdef GL_ES\nprecision mediump float;\n#endif\n"
+        "const vec4 ps_c0 = vec4(-0.5, -0.25, 1024.0, 4096.0);\n"
+        "const vec4 ps_c2 = vec4(16.0, 8.0, 0.0, 2048.0);\n"
+        "const vec4 ps_c3 = vec4(0.0, 1.0, 0.0, 0.0);\n"
+        "vec4 ps_r0;\n#define ps_oC0 gl_FragColor\n"
+        "void main() {\n"
+        "  ps_oC0.x = ps_r0.z + ps_r0.x;\n"
+        "  ps_oC0.yzw = ps_c3.xxy;\n"
+        "}\n";
+    char *tds_ps = sv_sanitize_glsl_for_gles(ds_depth_ps, 1);
+    check(tds_ps != NULL &&
+          strstr(tds_ps, "sv_b0 = floor(sv_v * (1.0 / 65536.0))") != NULL &&
+          strstr(tds_ps, "sv_FragColor = vec4(sv_b0 * (1.0 / 255.0)") != NULL,
+          "DynamicShader DepthPS packs 24-bit integer depth into RGBA8 bytes cleanly");
+    free(tds_ps);
+
+    const char *ds_composite_ps =
+        "#ifdef GL_ES\nprecision mediump float;\n#endif\n"
+        "const vec4 ps_c34 = vec4(0.125, 0.0625, 8.0, 16.0);\n"
+        "const vec4 ps_c35 = vec4(-0.2, 5.0, 0.2, 1024.0);\n"
+        "const vec4 ps_c40 = vec4(0.2126, 0.7152, 0.0722, 1.428571);\n"
+        "vec4 ps_r0, ps_r5;\n"
+        "uniform sampler2D ps_s0;\nuniform sampler2D ps_s3;\nuniform sampler2D ps_s7;\n"
+        "#define ps_oC0 gl_FragColor\n"
+        "void main() {\n"
+        "  ps_r0.x = log2(max(ps_r0.x, 0.0));\n"
+        "  ps_r5 = texture2D(ps_s3, ps_r5.xy);\n"
+        "  ps_oC0 = vec4(1.0 / inversesqrt(ps_r0.x));\n"
+        "}\n";
+    char *tds_comp = sv_sanitize_glsl_for_gles(ds_composite_ps, 1);
+    check(tds_comp != NULL &&
+          strstr(tds_comp, "sv_safe_log2") != NULL &&
+          strstr(tds_comp, "sv_safe_invsqrt") != NULL &&
+          strstr(tds_comp, "sv_unpack_depth_rgba8(sampler2D s, vec2 uv)") != NULL &&
+          strstr(tds_comp, "ps_r5 = sv_unpack_depth_rgba8(ps_s3, ps_r5.xy);") != NULL,
+          "DynamicShader ScreenComposite unpacks RGBA8 depth & guards log2/inversesqrt against NaN");
+    free(tds_comp);
+    sv_gl_set_packed_depth_compat(0);
+
     printf(failures == 0 ? "\nALL GL_SHIM TESTS PASSED!\n" : "\n%d GL_SHIM TEST(S) FAILED!\n", failures);
     return failures == 0 ? 0 : 1;
 }
