@@ -648,7 +648,9 @@ public static class CompatGraphicsShims
             PropertyInfo? fnProp = t.GetProperty("DepthBufferFunction");
             if (fnProp != null)
             {
-                object lessEqual = Enum.ToObject(fnProp.PropertyType, 3); // CompareFunction.LessEqual
+                object lessEqual = fnProp.PropertyType.IsEnum
+                    ? Enum.ToObject(fnProp.PropertyType, 3) // CompareFunction.LessEqual
+                    : 3;
                 fnProp.SetValue(depthStencilState, lessEqual);
             }
         }
