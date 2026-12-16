@@ -40,6 +40,8 @@ void sv_touch_set_menu_active(int active);
 int sv_touch_get_menu_active(void);
 void sv_touch_set_menu_right_tap_mode(int enabled);
 int sv_touch_get_menu_right_tap_mode(void);
+int sv_touch_consume_smart_right_tap(int *out_x, int *out_y);
+void sv_touch_rewrite_latched_right_to_left(void);
 
 // Live target FPS mode:
 //   0 = 60 FPS standard (60Hz logic + 60Hz VSync draw)

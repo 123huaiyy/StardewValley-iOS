@@ -61,6 +61,7 @@ static _Atomic int g_menu_pending_click = 0; // 0=none, 1=pending deciding, 2=le
 static uint32_t g_menu_pending_start_ticks = 0;
 static float g_menu_pending_start_x = 0.0f;
 static float g_menu_pending_start_y = 0.0f;
+static uint32_t g_menu_smart_right_latch = 0;
 static _Atomic int g_target_fps_mode = 0; // 0=60 FPS, 1=120 FPS, 2=40 FPS, 3=30 FPS
 static _Atomic int g_auto_thermal_guard = 1; // 1=Auto cap FPS on Serious/Critical thermal state
 static _Atomic int g_thermal_state = 0;      // 0=Nominal, 1=Fair, 2=Serious, 3=Critical
@@ -272,6 +273,9 @@ void sv_input_push_mouse_button(int button, int pressed, int use_current_pos, fl
         g_mouse_latch_x = g_mouse_x;
         g_mouse_latch_y = g_mouse_y;
         g_mouse_latch_swaps = 0;
+        if (button == SDL_BUTTON_LEFT) {
+            g_menu_smart_right_latch = 0;
+        }
     } else {
         g_mouse_buttons &= ~mask;
     }
@@ -283,6 +287,7 @@ void sv_input_consume_frame_latches(void) {
     g_logic_frame_counter++;
     g_mouse_latch_mask = 0;
     g_mouse_latch_swaps = 0;
+    g_menu_smart_right_latch = 0;
     for (int i = 0; i < g_deferred_keyup_count; i++) {
         synth_push_locked(&g_deferred_keyups[i]);
     }
@@ -447,6 +452,34 @@ void sv_touch_set_menu_right_tap_mode(int enabled) {
 }
 int sv_touch_get_menu_right_tap_mode(void) {
     return atomic_load_explicit(&g_menu_right_tap_mode, memory_order_acquire);
+}
+int sv_touch_consume_smart_right_tap(int *out_x, int *out_y) {
+    int hit = 0;
+    int rx = 0, ry = 0;
+    pthread_mutex_lock(&g_input_lock);
+    if (g_menu_smart_right_latch != 0 && (g_mouse_latch_mask & SDL_BUTTON(SDL_BUTTON_RIGHT)) != 0) {
+        g_menu_smart_right_latch = 0;
+        rx = g_mouse_latch_x;
+        ry = g_mouse_latch_y;
+        hit = 1;
+    } else {
+        g_menu_smart_right_latch = 0;
+    }
+    pthread_mutex_unlock(&g_input_lock);
+    if (hit) {
+        if (out_x) *out_x = rx;
+        if (out_y) *out_y = ry;
+    }
+    return hit;
+}
+void sv_touch_rewrite_latched_right_to_left(void) {
+    pthread_mutex_lock(&g_input_lock);
+    if (g_mouse_latch_mask & SDL_BUTTON(SDL_BUTTON_RIGHT)) {
+        g_mouse_latch_mask &= ~SDL_BUTTON(SDL_BUTTON_RIGHT);
+        g_mouse_latch_mask |= SDL_BUTTON(SDL_BUTTON_LEFT);
+    }
+    g_menu_smart_right_latch = 0;
+    pthread_mutex_unlock(&g_input_lock);
 }
 static uint64_t sv_monotonic_ns(void) {
     struct timespec ts;
@@ -1179,6 +1212,7 @@ static void sv_reset_touch_state(void) {
     g_mouse_buttons = 0;
     g_mouse_latch_mask = 0;
     g_mouse_latch_swaps = 0;
+    g_menu_smart_right_latch = 0;
     for (int i = 0; i < g_deferred_keyup_count; i++) {
         synth_push_locked(&g_deferred_keyups[i]);
     }
@@ -1288,6 +1322,15 @@ static float two_finger_mid_y(void) {
     return 0.5f * (g_fingers[idx[0]].cur_y + g_fingers[idx[1]].cur_y);
 }
 
+static float normalized_touch_dist_min_axis(float x1, float y1, float x2, float y2) {
+    float w = (g_drawable_w > 0) ? (float)g_drawable_w : 1280.0f;
+    float h = (g_drawable_h > 0) ? (float)g_drawable_h : 720.0f;
+    float min_dim = (w < h) ? w : h;
+    float dx_px = (x2 - x1) * w;
+    float dy_px = (y2 - y1) * h;
+    return hypotf(dx_px, dy_px) / min_dim;
+}
+
 static void check_menu_long_press(void) {
     if (atomic_load_explicit(&g_menu_pending_click, memory_order_acquire) != 1)
         return;
@@ -1298,7 +1341,7 @@ static void check_menu_long_press(void) {
     if (count_active_fingers() != 1 || g_pinch_active)
         return;
     uint32_t held_ms = SDL_GetTicks() - g_menu_pending_start_ticks;
-    if (held_ms >= 260u) {
+    if (held_ms >= 240u) {
         atomic_store_explicit(&g_menu_pending_click, 3, memory_order_release);
         sv_input_push_mouse_button(SDL_BUTTON_RIGHT, 1, 0, g_menu_pending_start_x, g_menu_pending_start_y);
         sv_overlay_haptic_light();
@@ -1394,11 +1437,25 @@ static void handle_finger_event(const SDL_Event *ev) {
         if (active == 1 && !g_pinch_active) {
             int pending = atomic_load_explicit(&g_menu_pending_click, memory_order_acquire);
             if (pending == 1) {
-                float drag_dist = hypotf(ev->tfinger.x - g_menu_pending_start_x, ev->tfinger.y - g_menu_pending_start_y);
-                if (drag_dist >= 0.015f) {
+                float drag_dist = normalized_touch_dist_min_axis(g_menu_pending_start_x, g_menu_pending_start_y, ev->tfinger.x, ev->tfinger.y);
+                int right_tap_mode = (atomic_load_explicit(&g_menu_right_tap_mode, memory_order_acquire) != 0);
+                float drag_threshold = right_tap_mode ? 0.070f : 0.045f;
+                if (drag_dist >= drag_threshold) {
                     atomic_store_explicit(&g_menu_pending_click, 2, memory_order_release);
                     g_fingers[slot].moved_beyond_deadzone = 1;
                     sv_input_push_mouse_button(SDL_BUTTON_LEFT, 1, 0, g_menu_pending_start_x, g_menu_pending_start_y);
+                    sv_input_push_mouse_move(ev->tfinger.x, ev->tfinger.y);
+                }
+            } else if (pending == 3) {
+                // Keep right-hold pinned to the initial item slot against fingertip wobble;
+                // only move the cursor if the finger deliberately slides >= 4.5% of screen height.
+                if (!g_fingers[slot].moved_beyond_deadzone) {
+                    float move_dist = normalized_touch_dist_min_axis(g_menu_pending_start_x, g_menu_pending_start_y, ev->tfinger.x, ev->tfinger.y);
+                    if (move_dist >= 0.045f) {
+                        g_fingers[slot].moved_beyond_deadzone = 1;
+                    }
+                }
+                if (g_fingers[slot].moved_beyond_deadzone) {
                     sv_input_push_mouse_move(ev->tfinger.x, ev->tfinger.y);
                 }
             } else {
@@ -1471,6 +1528,11 @@ static void handle_finger_event(const SDL_Event *ev) {
                 int use_right = (atomic_load_explicit(&g_menu_right_tap_mode, memory_order_acquire) != 0);
                 int btn = use_right ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
                 sv_input_push_mouse_button(btn, 1, 0, g_menu_pending_start_x, g_menu_pending_start_y);
+                if (use_right) {
+                    pthread_mutex_lock(&g_input_lock);
+                    g_menu_smart_right_latch = 1;
+                    pthread_mutex_unlock(&g_input_lock);
+                }
                 sv_input_push_mouse_button(btn, 0, 1, 0, 0);
             } else if (pending == 3) {
                 if (moved)

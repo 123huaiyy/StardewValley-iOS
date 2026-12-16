@@ -67,6 +67,9 @@ struct SVRootOverlayView: View {
                                 Button {
                                     SVTouchLayoutStore.shared.fireLightHaptic()
                                     state.isMenuRightTapMode.toggle()
+                                    if state.isMenuRightTapMode {
+                                        state.showToast("单拿已开启：点物品每次拿1个，点空位/按钮正常操作", duration: 2.2)
+                                    }
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: state.isMenuRightTapMode ? "1.circle.fill" : "hand.tap")

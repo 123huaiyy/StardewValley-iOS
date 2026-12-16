@@ -252,6 +252,11 @@ try
 
     // 16. DynamicShader R32F packed depth -> hardware Depth24 + RGBA8 IL rewrite & execution test
     TestDynamicShaderPackedDepthSuite(tempRoot, fakeGamePath, fixesPath, Assert);
+
+    // 17. Smart single-item tap menu routing suite ("单拿:开"):
+    //     Unwraps child menus & GameMenu pages, preserves Right-Click on occupied slots / shop items /
+    //     recipes / custom mod grids, and routes empty slots / tabs / close & utility buttons to Left-Click.
+    SVMono.Tests.SmartMenuTapTests.Run(Assert);
 }
 finally
 {
@@ -1265,21 +1270,14 @@ static void TestDynamicShaderPackedDepthSuite(string tempRoot, string fakeGamePa
         bsCtorIl.Emit(OpCodes.Ldarg_0); bsCtorIl.Emit(OpCodes.Call, objCtor); bsCtorIl.Emit(OpCodes.Ret);
         bsType.Methods.Add(bsCtor);
         AddAutoProp(bsType, "ColorBlendFunction", mod.TypeSystem.Int32);
-        var fOpaque = new FieldDefinition("OpaqueValue", FieldAttributes.Private | FieldAttributes.Static, bsType);
+        var fOpaque = new FieldDefinition("Opaque", FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.InitOnly, bsType);
         bsType.Fields.Add(fOpaque);
-        var getOpaque = new MethodDefinition("get_Opaque", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.HideBySig, bsType);
-        var opIl = getOpaque.Body.GetILProcessor();
-        opIl.Emit(OpCodes.Ldsfld, fOpaque);
-        var notNull = opIl.Create(OpCodes.Ret);
-        opIl.Emit(OpCodes.Dup);
-        opIl.Emit(OpCodes.Brtrue_S, notNull);
-        opIl.Emit(OpCodes.Pop);
+        var bsCctor = new MethodDefinition(".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void);
+        var opIl = bsCctor.Body.GetILProcessor();
         opIl.Emit(OpCodes.Newobj, bsCtor);
         opIl.Emit(OpCodes.Stsfld, fOpaque);
-        opIl.Emit(OpCodes.Ldsfld, fOpaque);
-        opIl.Append(notNull);
-        bsType.Methods.Add(getOpaque);
-        bsType.Properties.Add(new PropertyDefinition("Opaque", Mono.Cecil.PropertyAttributes.None, bsType) { GetMethod = getOpaque });
+        opIl.Emit(OpCodes.Ret);
+        bsType.Methods.Add(bsCctor);
 
         var rtType = new TypeDefinition("Microsoft.Xna.Framework.Graphics", "RenderTarget2D",
             TypeAttributes.Public | TypeAttributes.Class, objRef);
@@ -1418,8 +1416,9 @@ static void TestDynamicShaderPackedDepthSuite(string tempRoot, string fakeGamePa
         int clearOpts = (int)gdRt.GetField("LastClearOptions")!.GetValue(gdInst)!;
         object lastBlend = gdRt.GetField("LastBlend")!.GetValue(gdInst)!;
         object maxBlend = dofRt.GetField("MaxBlend")!.GetValue(null)!;
+        object opaque = maxBlend.GetType().GetField("Opaque")!.GetValue(null)!;
         int maxFn = (int)maxBlend.GetType().GetProperty("ColorBlendFunction")!.GetValue(maxBlend)!;
-        assert(clearOpts == 7 && !ReferenceEquals(lastBlend, maxBlend) && maxFn == 4,
+        assert(clearOpts == 7 && ReferenceEquals(lastBlend, opaque) && maxFn == 4,
             $"DrawDepth clears DepthBuffer (7) and uses Opaque while preserving MaxBlend (4) for R8 shadows");
     }
     finally

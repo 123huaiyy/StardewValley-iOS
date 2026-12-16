@@ -578,6 +578,85 @@ public static class CompatDesktopStubs
 /// </summary>
 public static class CompatGraphicsShims
 {
+    private const string OpenGLES = "/System/Library/Frameworks/OpenGLES.framework/OpenGLES";
+    private const int SdlSyswmUIKit = 5;
+    private const uint GlRenderbuffer = 0x8D41;
+    private const uint GlRenderbufferBinding = 0x8CA7;
+    private static SdlVersion sdlVersion;
+    private static bool drawablePresentUnavailable;
+    private static bool reportedDrawableRebind;
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct SdlVersion
+    {
+        public byte Major, Minor, Patch;
+    }
+
+    // SDL2's arm64 SDL_SysWMinfo has an eight-byte header and a 64-byte union.
+    // The UIKit member starts with a UIWindow pointer, then the framebuffer and color renderbuffer IDs.
+    [StructLayout(LayoutKind.Explicit, Size = 72)]
+    private struct SdlUIKitWindowInfo
+    {
+        [FieldOffset(0)] public SdlVersion Version;
+        [FieldOffset(4)] public int Subsystem;
+        [FieldOffset(20)] public uint ColorRenderbuffer;
+    }
+
+    [DllImport("__Internal", EntryPoint = "SDL_GL_GetCurrentWindow")]
+    private static extern IntPtr GetCurrentSdlGlWindow();
+
+    [DllImport("__Internal", EntryPoint = "SDL_GetVersion")]
+    private static extern void GetSdlVersion(out SdlVersion version);
+
+    [DllImport("__Internal", EntryPoint = "SDL_GetWindowWMInfo")]
+    private static extern int GetSdlWindowInfo(IntPtr window, ref SdlUIKitWindowInfo info);
+
+    [DllImport(OpenGLES, EntryPoint = "glGetIntegerv")]
+    private static extern void GetGlInteger(uint parameter, out uint value);
+
+    [DllImport(OpenGLES, EntryPoint = "glBindRenderbuffer")]
+    private static extern void BindRenderbuffer(uint target, uint buffer);
+
+    internal static void PrepareDrawablePresent()
+    {
+        if (!OperatingSystem.IsIOS() || drawablePresentUnavailable)
+            return;
+
+        try
+        {
+            IntPtr window = GetCurrentSdlGlWindow();
+            if (window == IntPtr.Zero)
+                return;
+
+            if (sdlVersion.Major == 0)
+                GetSdlVersion(out sdlVersion);
+            if (sdlVersion.Major != 2)
+                return;
+
+            var info = new SdlUIKitWindowInfo { Version = sdlVersion };
+            if (GetSdlWindowInfo(window, ref info) == 0 || info.Subsystem != SdlSyswmUIKit || info.ColorRenderbuffer == 0)
+                return;
+
+            // SDL's UIKit swap presents whichever renderbuffer is bound. Offscreen depth
+            // allocation can leave that renderbuffer bound even after switching back to the window's FBO.
+            GetGlInteger(GlRenderbufferBinding, out uint bound);
+            if (bound == info.ColorRenderbuffer)
+                return;
+            BindRenderbuffer(GlRenderbuffer, info.ColorRenderbuffer);
+
+            if (!reportedDrawableRebind)
+            {
+                reportedDrawableRebind = true;
+                Console.WriteLine($"[SVMono.Display] Restored SDL drawable color renderbuffer {info.ColorRenderbuffer} before present (was {bound}).");
+            }
+        }
+        catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException)
+        {
+            drawablePresentUnavailable = true;
+            Console.WriteLine($"[SVMono.Display] Drawable rebind unavailable ({error.GetType().Name}).");
+        }
+    }
+
     [DllImport("__Internal", EntryPoint = "sv_gl_mark_render_target")]
     private static extern void NativeMarkRenderTarget(uint texId);
 
@@ -667,9 +746,11 @@ public static class CompatGraphicsShims
             return defaultMaxBlend;
         try
         {
-            return defaultMaxBlend.GetType()
-                .GetProperty("Opaque", BindingFlags.Public | BindingFlags.Static)?
-                .GetValue(null) ?? defaultMaxBlend;
+            Type type = defaultMaxBlend.GetType();
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
+            return type.GetField("Opaque", flags)?.GetValue(null)
+                ?? type.GetProperty("Opaque", flags)?.GetValue(null)
+                ?? defaultMaxBlend;
         }
         catch
         {

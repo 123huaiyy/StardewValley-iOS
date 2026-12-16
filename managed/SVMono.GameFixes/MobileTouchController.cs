@@ -82,6 +82,12 @@ public static class MobileTouchController
     [DllImport("__Internal", EntryPoint = "sv_touch_set_menu_active")]
     private static extern void NativeSetMenuActive(int active);
 
+    [DllImport("__Internal", EntryPoint = "sv_touch_consume_smart_right_tap")]
+    private static extern int NativeConsumeSmartRightTap(out int x, out int y);
+
+    [DllImport("__Internal", EntryPoint = "sv_touch_rewrite_latched_right_to_left")]
+    private static extern void NativeRewriteLatchedRightToLeft();
+
     private const long Ticks60Hz = 166_667L;
     private const long Ticks120Hz = 83_333L;
 
@@ -204,6 +210,16 @@ public static class MobileTouchController
     private static int autoAttackCooldown;
     private static int frameTickCounter;
     private static FieldInfo? gameMenuCurrentTabField;
+    private static FieldInfo? gameMenuPagesField;
+    private static FieldInfo? gameMenuTabsField;
+    private static MethodInfo? getChildMenuMethod;
+    private static Type? menuWithInventoryType;
+    private static MethodInfo? invGetPosOfClickMethod;
+    private static MethodInfo? invGetItemAtMethod;
+    private static MethodInfo? ccContainsPointMethod;
+    private static readonly Dictionary<Type, bool> itemStackMenuTypeCache = new();
+    private static readonly Dictionary<Type, FieldInfo[]> inventoryMenuFieldsCache = new();
+    private static readonly Dictionary<Type, MethodInfo?> containsPointCache = new();
     private static int lastReportedMenuActive = -1;
     private static int visibleFramesDuringTransition;
     private static int prolongedBlackFrames;
@@ -518,6 +534,7 @@ public static class MobileTouchController
     /// </summary>
     public static void OnAfterGameDraw()
     {
+        CompatGraphicsShims.PrepareDrawablePresent();
         if (!isDrawInterpolated)
             return;
 
@@ -788,14 +805,15 @@ public static class MobileTouchController
                 }
             }
 
-            // 2. Smooth pinch-to-zoom -> Game1.options.zoomLevel + debounced persistent save
+            // Consume pending gestures in every mode so they cannot carry into a newly loaded map.
             if ((frameTickCounter & 1) == 0)
             {
                 float zoomDelta = NativeConsumeZoomDelta();
-                if (MathF.Abs(zoomDelta) > 0.001f)
+                if (curMode == 3 && !isSavingNow && !SmapiRuntimeHooks.InGameTransitionActive &&
+                    float.IsFinite(zoomDelta) && MathF.Abs(zoomDelta) > 0.001f)
                 {
-                    object? options = GetGameOptions();
-                    if (options != null)
+                    object? menu = getActiveMenuFast != null ? getActiveMenuFast() : activeMenuProp?.GetValue(null);
+                    if (menu == null && GetGameOptions() is object options)
                         AdjustZoom(options, zoomDelta);
                 }
             }
@@ -821,12 +839,26 @@ public static class MobileTouchController
             //     and toolbar hit-state never stay stuck requiring a second tap on blank space.
             SyncTouchCursorLifecycle();
 
-            object? tickActiveMenu = getActiveMenuFast != null ? getActiveMenuFast() : activeMenuProp?.GetValue(null);
+            object? rawActiveMenu = getActiveMenuFast != null ? getActiveMenuFast() : activeMenuProp?.GetValue(null);
+            object? tickActiveMenu = ResolveEffectiveMenu(rawActiveMenu);
             int menuActiveFlag = IsItemStackMenu(tickActiveMenu, curMode) ? 1 : 0;
             if (menuActiveFlag != lastReportedMenuActive)
             {
                 lastReportedMenuActive = menuActiveFlag;
                 NativeSetMenuActive(menuActiveFlag);
+            }
+
+            if (NativeConsumeSmartRightTap(out int smartRx, out int smartRy) != 0)
+            {
+                object? opts = GetGameOptions();
+                float uiScale = opts != null ? GetFloat(opts, effectiveUiScaleProp, uiScaleField, 1.0f) : 1.0f;
+                if (uiScale <= 0.1f) uiScale = 1.0f;
+                int uiX = (int)(smartRx / uiScale);
+                int uiY = (int)(smartRy / uiScale);
+                if (ShouldSmartSingleTapUseLeftClick(tickActiveMenu, uiX, uiY))
+                {
+                    NativeRewriteLatchedRightToLeft();
+                }
             }
 
             // 4. Instant joystick override over stale Tap-to-Move + optional Tap-to-Move
@@ -891,6 +923,13 @@ public static class MobileTouchController
         Type? clickableMenuType = svAsm.GetType("StardewValley.Menus.IClickableMenu");
         isWithinBoundsMethod = clickableMenuType?.GetMethod("isWithinBounds", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
         performHoverActionMethod = clickableMenuType?.GetMethod("performHoverAction", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
+        getChildMenuMethod = clickableMenuType?.GetMethod("GetChildMenu", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+        menuWithInventoryType = svAsm.GetType("StardewValley.Menus.MenuWithInventory");
+        Type? invMenuType = svAsm.GetType("StardewValley.Menus.InventoryMenu");
+        invGetPosOfClickMethod = invMenuType?.GetMethod("getInventoryPositionOfClick", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
+        invGetItemAtMethod = invMenuType?.GetMethod("getItemAt", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
+        Type? ccType = svAsm.GetType("StardewValley.Menus.ClickableComponent");
+        ccContainsPointMethod = ccType?.GetMethod("containsPoint", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
 
         Type? gdmType = graphicsField?.FieldType;
         if (gdmType != null)
@@ -1363,11 +1402,14 @@ public static class MobileTouchController
 
     private static void AdjustZoom(object options, float delta)
     {
-        float cur = ReadRawOptionFloat(options, spZoomField, zoomLevelProp, zoomLevelField, 1.0f);
+        float cur = GetFloat(options, zoomLevelProp, spZoomField, 1.0f);
         float next = Math.Clamp(cur + delta, 0.75f, 2.0f);
-        spZoomField?.SetValue(options, next);
-        SetFloat(options, zoomLevelProp, zoomLevelField, next);
-        zoomLevelField?.SetValue(options, next);
+        if (next == cur)
+            return;
+
+        // Game1 updates baseZoomLevel itself and recreates the viewport and render targets
+        // when that value differs from the requested zoom.
+        SetFloat(options, zoomLevelProp, spZoomField, next);
 
         if (expectedAppliedUi < 0.70f)
             expectedAppliedUi = ReadRawOptionFloat(options, spUiScaleField, uiScaleProp, uiScaleField, 1.0f);
@@ -1542,14 +1584,40 @@ public static class MobileTouchController
         }
     }
 
-    private static bool IsItemStackMenu(object? activeMenu, int curMode)
+    public static object? ResolveEffectiveMenu(object? rootMenu)
+    {
+        object? cur = rootMenu;
+        for (int depth = 0; cur != null && depth < 8; depth++)
+        {
+            MethodInfo? getChild = (getChildMenuMethod != null && getChildMenuMethod.DeclaringType != null && getChildMenuMethod.DeclaringType.IsInstanceOfType(cur))
+                ? getChildMenuMethod
+                : cur.GetType().GetMethod("GetChildMenu", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (getChild == null)
+                break;
+            object? child = getChild.Invoke(cur, null);
+            if (child == null || ReferenceEquals(child, cur))
+                break;
+            cur = child;
+        }
+        return cur;
+    }
+
+    public static bool IsItemStackMenu(object? activeMenu, int curMode)
     {
         if (curMode != 3 || activeMenu == null)
+            return false;
+
+        activeMenu = ResolveEffectiveMenu(activeMenu);
+        if (activeMenu == null)
             return false;
 
         string typeName = activeMenu.GetType().Name;
         if (string.Equals(typeName, "GameMenu", StringComparison.Ordinal))
         {
+            object? page = GetGameMenuCurrentPage(activeMenu);
+            if (page != null)
+                return IsItemStackPageOrMenu(page);
+
             gameMenuCurrentTabField ??= activeMenu.GetType().GetField("currentTab", BindingFlags.Public | BindingFlags.Instance);
             if (gameMenuCurrentTabField?.GetValue(activeMenu) is int tab)
             {
@@ -1559,8 +1627,59 @@ public static class MobileTouchController
             return true;
         }
 
+        return IsItemStackPageOrMenu(activeMenu);
+    }
+
+    private static object? GetGameMenuCurrentPage(object gameMenu)
+    {
+        Type gmType = gameMenu.GetType();
+        FieldInfo? tabField = (gameMenuCurrentTabField != null && gameMenuCurrentTabField.DeclaringType == gmType)
+            ? gameMenuCurrentTabField
+            : gmType.GetField("currentTab", BindingFlags.Public | BindingFlags.Instance);
+        FieldInfo? pagesField = (gameMenuPagesField != null && gameMenuPagesField.DeclaringType == gmType)
+            ? gameMenuPagesField
+            : gmType.GetField("pages", BindingFlags.Public | BindingFlags.Instance);
+        if (gmType.Namespace == "StardewValley.Menus")
+        {
+            gameMenuCurrentTabField ??= tabField;
+            gameMenuPagesField ??= pagesField;
+        }
+
+        if (tabField?.GetValue(gameMenu) is int tab && pagesField?.GetValue(gameMenu) is System.Collections.IList pages)
+        {
+            if (tab >= 0 && tab < pages.Count)
+                return pages[tab];
+        }
+        return null;
+    }
+
+    private static bool IsItemStackPageOrMenu(object menu)
+    {
+        Type t = menu.GetType();
+        if (itemStackMenuTypeCache.TryGetValue(t, out bool cached))
+            return cached;
+
+        bool result = ComputeIsItemStackPageOrMenu(t);
+        itemStackMenuTypeCache[t] = result;
+        return result;
+    }
+
+    private static bool ComputeIsItemStackPageOrMenu(Type t)
+    {
+        if (menuWithInventoryType != null && menuWithInventoryType.IsAssignableFrom(t))
+            return true;
+
+        for (Type? b = t.BaseType; b != null; b = b.BaseType)
+        {
+            if (string.Equals(b.Name, "MenuWithInventory", StringComparison.Ordinal))
+                return true;
+        }
+
+        string typeName = t.Name;
         if (string.Equals(typeName, "ItemGrabMenu", StringComparison.Ordinal)
             || string.Equals(typeName, "ShopMenu", StringComparison.Ordinal)
+            || string.Equals(typeName, "InventoryPage", StringComparison.Ordinal)
+            || string.Equals(typeName, "CraftingPage", StringComparison.Ordinal)
             || string.Equals(typeName, "ForgeMenu", StringComparison.Ordinal)
             || string.Equals(typeName, "GeodeMenu", StringComparison.Ordinal)
             || string.Equals(typeName, "TailoringMenu", StringComparison.Ordinal)
@@ -1571,12 +1690,241 @@ public static class MobileTouchController
             return true;
         }
 
-        return typeName.Contains("Chest", StringComparison.OrdinalIgnoreCase)
+        if (typeName.Contains("Chest", StringComparison.OrdinalIgnoreCase)
             || typeName.Contains("Inventory", StringComparison.OrdinalIgnoreCase)
             || typeName.Contains("Shop", StringComparison.OrdinalIgnoreCase)
             || typeName.Contains("Storage", StringComparison.OrdinalIgnoreCase)
             || typeName.Contains("Craft", StringComparison.OrdinalIgnoreCase)
-            || typeName.Contains("ItemMenu", StringComparison.OrdinalIgnoreCase);
+            || typeName.Contains("ItemMenu", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("ItemSpawner", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Shipping", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Bundle", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Fridge", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return GetInventoryMenuFields(t).Length > 0;
+    }
+
+    /// <summary>
+    /// When single-item tap mode ("单拿:开") is active, quick taps on non-empty item slots,
+    /// shop items, or crafting recipes keep Right-Click (pick up / transfer / buy / craft 1).
+    /// Taps on empty slots (e.g. dropping held items), GameMenu tabs, close buttons, trash can,
+    /// organize/fill-stacks buttons, or scroll arrows automatically route to Left-Click so the
+    /// player can both split items AND place them / navigate / close without toggling modes.
+    /// </summary>
+    public static bool ShouldSmartSingleTapUseLeftClick(object? activeMenu, int uiX, int uiY)
+    {
+        activeMenu = ResolveEffectiveMenu(activeMenu);
+        if (activeMenu == null)
+            return true;
+
+        object targetMenu = activeMenu;
+        if (string.Equals(activeMenu.GetType().Name, "GameMenu", StringComparison.Ordinal))
+        {
+            if (IsPointInComponent(GetFieldValue(activeMenu, "upperRightCloseButton"), uiX, uiY))
+                return true;
+
+            Type gmType = activeMenu.GetType();
+            FieldInfo? tabsField = (gameMenuTabsField != null && gameMenuTabsField.DeclaringType == gmType)
+                ? gameMenuTabsField
+                : gmType.GetField("tabs", BindingFlags.Public | BindingFlags.Instance);
+            if (gmType.Namespace == "StardewValley.Menus")
+                gameMenuTabsField ??= tabsField;
+
+            if (tabsField?.GetValue(activeMenu) is System.Collections.IEnumerable tabs)
+            {
+                foreach (object? tab in tabs)
+                {
+                    if (IsPointInComponent(tab, uiX, uiY))
+                        return true;
+                }
+            }
+
+            object? page = GetGameMenuCurrentPage(activeMenu);
+            if (page != null)
+                targetMenu = page;
+        }
+
+        if (IsPointInComponent(GetFieldValue(targetMenu, "upperRightCloseButton"), uiX, uiY))
+            return true;
+
+        foreach (FieldInfo invField in GetInventoryMenuFields(targetMenu.GetType()))
+        {
+            object? invMenu = invField.GetValue(targetMenu);
+            if (invMenu == null)
+                continue;
+            if (TryCheckInventoryMenuTap(invMenu, uiX, uiY, out bool useLeftClick))
+                return useLeftClick;
+        }
+
+        if (GetFieldValue(targetMenu, "forSaleButtons") is System.Collections.IList forSaleButtons)
+        {
+            System.Collections.IList? forSale = GetFieldValue(targetMenu, "forSale") as System.Collections.IList;
+            int currentIdx = GetFieldValue(targetMenu, "currentItemIndex") is int ci ? ci : 0;
+            for (int i = 0; i < forSaleButtons.Count; i++)
+            {
+                if (IsPointInComponent(forSaleButtons[i], uiX, uiY))
+                {
+                    if (forSale != null)
+                    {
+                        int saleIdx = currentIdx + i;
+                        return saleIdx < 0 || saleIdx >= forSale.Count || forSale[saleIdx] == null;
+                    }
+                    return false;
+                }
+            }
+        }
+
+        if (GetFieldValue(targetMenu, "pagesOfCraftingRecipes") is System.Collections.IList recipePages)
+        {
+            int pageIdx = GetFieldValue(targetMenu, "currentCraftingPage") is int cp ? cp : 0;
+            if (pageIdx >= 0 && pageIdx < recipePages.Count && recipePages[pageIdx] is System.Collections.IDictionary recipeDict)
+            {
+                foreach (object? key in recipeDict.Keys)
+                {
+                    if (IsPointInComponent(key, uiX, uiY))
+                        return false;
+                }
+            }
+        }
+
+        // Known vanilla container menus route non-item clicks (empty margins, buttons,
+        // bundle/forge/tailoring slots, scrollbars) to Left-Click; unrecognized mod menus
+        // stay Right-Click outside InventoryMenu/close button so custom item grids keep single-item pick.
+        return IsKnownVanillaSmartLeftFallback(targetMenu.GetType().Name);
+    }
+
+    private static bool IsKnownVanillaSmartLeftFallback(string typeName)
+    {
+        return string.Equals(typeName, "ItemGrabMenu", StringComparison.Ordinal) ||
+               string.Equals(typeName, "InventoryPage", StringComparison.Ordinal) ||
+               string.Equals(typeName, "CraftingPage", StringComparison.Ordinal) ||
+               string.Equals(typeName, "ShopMenu", StringComparison.Ordinal) ||
+               string.Equals(typeName, "ForgeMenu", StringComparison.Ordinal) ||
+               string.Equals(typeName, "GeodeMenu", StringComparison.Ordinal) ||
+               string.Equals(typeName, "TailoringMenu", StringComparison.Ordinal) ||
+               string.Equals(typeName, "JunimoNoteMenu", StringComparison.Ordinal) ||
+               string.Equals(typeName, "FieldOfficeMenu", StringComparison.Ordinal);
+    }
+
+    private static bool TryCheckInventoryMenuTap(object invMenu, int uiX, int uiY, out bool useLeftClick)
+    {
+        useLeftClick = false;
+        Type t = invMenu.GetType();
+        MethodInfo? posMethod = (invGetPosOfClickMethod != null && invGetPosOfClickMethod.DeclaringType == t)
+            ? invGetPosOfClickMethod
+            : t.GetMethod("getInventoryPositionOfClick", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
+        MethodInfo? itemAtMethod = (invGetItemAtMethod != null && invGetItemAtMethod.DeclaringType == t)
+            ? invGetItemAtMethod
+            : t.GetMethod("getItemAt", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
+
+        if (posMethod != null)
+        {
+            if (posMethod.Invoke(invMenu, new object[] { uiX, uiY }) is int slotIdx && slotIdx >= 0)
+            {
+                object? item = itemAtMethod != null
+                    ? itemAtMethod.Invoke(invMenu, new object[] { uiX, uiY })
+                    : GetInventoryItemAtIndex(GetFieldValue(invMenu, "actualInventory"), slotIdx);
+                useLeftClick = (item == null);
+                return true;
+            }
+            return false;
+        }
+
+        if (GetFieldValue(invMenu, "inventory") is System.Collections.IEnumerable slots)
+        {
+            object? actualInv = GetFieldValue(invMenu, "actualInventory");
+            foreach (object? cc in slots)
+            {
+                if (!IsPointInComponent(cc, uiX, uiY))
+                    continue;
+                string? nameStr = GetFieldValue(cc!, "name") as string;
+                if (int.TryParse(nameStr, out int slotIdx) && slotIdx >= 0)
+                {
+                    object? item = GetInventoryItemAtIndex(actualInv, slotIdx);
+                    useLeftClick = (item == null);
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static object? GetInventoryItemAtIndex(object? actualInv, int idx)
+    {
+        if (actualInv == null || idx < 0)
+            return null;
+        if (actualInv is System.Collections.IList list)
+            return idx < list.Count ? list[idx] : null;
+        if (actualInv is System.Collections.IEnumerable enumerable)
+        {
+            int i = 0;
+            foreach (object? entry in enumerable)
+            {
+                if (i == idx)
+                    return entry;
+                i++;
+            }
+        }
+        return null;
+    }
+
+    private static FieldInfo[] GetInventoryMenuFields(Type t)
+    {
+        if (inventoryMenuFieldsCache.TryGetValue(t, out FieldInfo[]? cached))
+            return cached;
+
+        var fields = new List<FieldInfo>();
+        // Prioritize ItemsToGrabMenu before player inventory just in case.
+        FieldInfo? grabField = t.GetField("ItemsToGrabMenu", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        if (grabField != null)
+            fields.Add(grabField);
+
+        for (Type? cur = t; cur != null && cur != typeof(object); cur = cur.BaseType)
+        {
+            foreach (FieldInfo f in cur.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            {
+                if (fields.Contains(f))
+                    continue;
+                if (string.Equals(f.FieldType.Name, "InventoryMenu", StringComparison.Ordinal))
+                    fields.Add(f);
+            }
+        }
+
+        FieldInfo[] arr = fields.ToArray();
+        inventoryMenuFieldsCache[t] = arr;
+        return arr;
+    }
+
+    private static object? GetFieldValue(object obj, string fieldName)
+    {
+        for (Type? t = obj.GetType(); t != null && t != typeof(object); t = t.BaseType)
+        {
+            FieldInfo? f = t.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+            if (f != null)
+                return f.GetValue(obj);
+        }
+        return null;
+    }
+
+    private static bool IsPointInComponent(object? comp, int uiX, int uiY)
+    {
+        if (comp == null)
+            return false;
+        if (ccContainsPointMethod != null && ccContainsPointMethod.DeclaringType != null && ccContainsPointMethod.DeclaringType.IsInstanceOfType(comp))
+            return ccContainsPointMethod.Invoke(comp, new object[] { uiX, uiY }) is true;
+
+        Type t = comp.GetType();
+        if (!containsPointCache.TryGetValue(t, out MethodInfo? mi))
+        {
+            mi = t.GetMethod("containsPoint", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
+            containsPointCache[t] = mi;
+        }
+        return mi != null && mi.Invoke(comp, new object[] { uiX, uiY }) is true;
     }
 
     private static void SyncTouchCursorLifecycle()
